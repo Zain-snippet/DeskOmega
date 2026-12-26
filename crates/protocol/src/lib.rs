@@ -17,5 +17,6 @@ pub use framing::{
 };
 pub use messages::{
     channel_of, max_payload_for, msg_type, AudioHeader, Channel, Message, Permissions,
-    SessionGrantPayload, VideoHeader,
+    SessionGrantPayload, VideoHeader, MAX_AUDIO_PAYLOAD, MAX_CONTROL_PAYLOAD, MAX_INPUT_PAYLOAD,
+    MAX_VIDEO_PAYLOAD,
 };
