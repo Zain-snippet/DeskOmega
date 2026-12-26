@@ -1,0 +1,231 @@
+//! Minimal raw Win32 FFI bindings used by the overlay layer.
+//!
+//! No external crates: only the documented `user32`, `kernel32` and `ntdll`
+//! entry points needed for style/opacity/capture-exclusion and window hosting.
+
+#![allow(non_snake_case, non_camel_case_types)]
+
+use core::ffi::c_void;
+
+pub type Hwnd = isize;
+pub type Hmodule = *mut c_void;
+pub type Hicon = *mut c_void;
+pub type Hcursor = *mut c_void;
+pub type Hbrush = *mut c_void;
+pub type Wparam = usize;
+pub type Lparam = isize;
+pub type Lresult = isize;
+
+pub const GWL_EXSTYLE: i32 = -20;
+
+// Extended window styles
+pub const WS_EX_TOPMOST: isize = 0x0000_0008;
+pub const WS_EX_TRANSPARENT: isize = 0x0000_0020;
+pub const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+pub const WS_EX_LAYERED: isize = 0x0008_0000;
+
+// Layered window attribute flags
+pub const LWA_ALPHA: u32 = 0x0000_0002;
+
+// Display affinity (capture exclusion) values
+pub const WDA_NONE: u32 = 0x0000_0000;
+pub const WDA_MONITOR: u32 = 0x0000_0001;
+pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+
+/// First Windows build supporting `WDA_EXCLUDEFROMCAPTURE` (Win10 2004).
+pub const OS_BUILD_WDA_EXCLUDEFROMCAPTURE: u32 = 19041;
+
+// ShowWindow commands
+pub const SW_HIDE: i32 = 0;
+pub const SW_SHOWNOACTIVATE: i32 = 4;
+
+// Window styles
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_VISIBLE: u32 = 0x1000_0000;
+
+// Window messages
+pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_HOTKEY: u32 = 0x0312;
+
+// PeekMessage flags
+pub const PM_REMOVE: u32 = 0x0001;
+
+// SetWindowPos
+pub const SWP_NOSIZE: u32 = 0x0001;
+pub const SWP_NOMOVE: u32 = 0x0002;
+pub const SWP_NOACTIVATE: u32 = 0x0010;
+
+// Hotkey modifiers
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_NOREPEAT: u32 = 0x4000;
+
+// Virtual-key codes
+pub const VK_UP: u32 = 0x26;
+pub const VK_DOWN: u32 = 0x28;
+pub const VK_O: u32 = 0x4F;
+pub const VK_T: u32 = 0x54;
+pub const VK_H: u32 = 0x48;
+
+#[repr(C)]
+pub struct WndClassExW {
+    pub cbSize: u32,
+    pub style: u32,
+    pub lpfnWndProc: Option<WndProc>,
+    pub cbClsExtra: i32,
+    pub cbWndExtra: i32,
+    pub hInstance: Hmodule,
+    pub hIcon: Hicon,
+    pub hCursor: Hcursor,
+    pub hbrBackground: Hbrush,
+    pub lpszMenuName: *const u16,
+    pub lpszClassName: *const u16,
+    pub hIconSm: Hicon,
+}
+
+pub type WndProc = unsafe extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Msg {
+    pub hwnd: Hwnd,
+    pub message: u32,
+    pub wParam: Wparam,
+    pub lParam: Lparam,
+    pub time: u32,
+    pub pt: Point,
+}
+
+impl Msg {
+    pub fn zeroed() -> Self {
+        Self {
+            hwnd: 0,
+            message: 0,
+            wParam: 0,
+            lParam: 0,
+            time: 0,
+            pt: Point { x: 0, y: 0 },
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsVersionInfoW {
+    pub dwOSVersionInfoSize: u32,
+    pub dwMajorVersion: u32,
+    pub dwMinorVersion: u32,
+    pub dwBuildNumber: u32,
+    pub dwPlatformId: u32,
+    pub szCSDVersion: [u16; 128],
+}
+
+impl OsVersionInfoW {
+    pub fn zeroed() -> Self {
+        Self {
+            dwOSVersionInfoSize: core::mem::size_of::<OsVersionInfoW>() as u32,
+            dwMajorVersion: 0,
+            dwMinorVersion: 0,
+            dwBuildNumber: 0,
+            dwPlatformId: 0,
+            szCSDVersion: [0u16; 128],
+        }
+    }
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn IsWindow(hwnd: *mut c_void) -> i32;
+    pub fn GetWindowLongPtrW(hwnd: *mut c_void, nindex: i32) -> isize;
+    pub fn SetWindowLongPtrW(hwnd: *mut c_void, nindex: i32, new_long: isize) -> isize;
+    pub fn GetLayeredWindowAttributes(
+        hwnd: *mut c_void,
+        pcr_key: *mut u32,
+        pb_alpha: *mut u8,
+        pdw_flags: *mut u32,
+    ) -> i32;
+    pub fn SetLayeredWindowAttributes(
+        hwnd: *mut c_void,
+        cr_key: u32,
+        b_alpha: u8,
+        dw_flags: u32,
+    ) -> i32;
+    pub fn SetWindowDisplayAffinity(hwnd: *mut c_void, dw_affinity: u32) -> i32;
+    pub fn GetWindowDisplayAffinity(hwnd: *mut c_void, pdw_affinity: *mut u32) -> i32;
+    pub fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+    pub fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    pub fn SetWindowPos(
+        hwnd: *mut c_void,
+        hwnd_insert_after: *mut c_void,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+    pub fn RegisterHotKey(
+        hwnd: *mut c_void,
+        id: i32,
+        fs_modifiers: u32,
+        vk: u32,
+    ) -> i32;
+    pub fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
+    pub fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+    pub fn UnregisterClassW(lpclass_name: *const u16, hinstance: Hmodule) -> i32;
+    pub fn CreateWindowExW(
+        dw_ex_style: u32,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: u32,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        hwnd_parent: *mut c_void,
+        h_menu: *mut c_void,
+        h_instance: Hmodule,
+        lp_param: *mut c_void,
+    ) -> *mut c_void;
+    pub fn DefWindowProcW(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: Wparam,
+        lparam: Lparam,
+    ) -> Lresult;
+    pub fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    pub fn GetMessageW(
+        lp_msg: *mut Msg,
+        hwnd: *mut c_void,
+        wmsg_filter_min: u32,
+        wmsg_filter_max: u32,
+    ) -> i32;
+    pub fn PeekMessageW(
+        lp_msg: *mut Msg,
+        hwnd: *mut c_void,
+        wmsg_filter_min: u32,
+        wmsg_filter_max: u32,
+        w_remove_msg: u32,
+    ) -> i32;
+    pub fn TranslateMessage(lp_msg: *const Msg) -> i32;
+    pub fn DispatchMessageW(lp_msg: *const Msg) -> Lresult;
+    pub fn PostQuitMessage(n_exit_code: i32);
+    pub fn GetSystemMetrics(n_index: i32) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GetModuleHandleW(lp_module_name: *const u16) -> Hmodule;
+    pub fn GetLastError() -> u32;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    pub fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+}
