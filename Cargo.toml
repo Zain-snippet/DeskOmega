@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/security", "crates/overlay_win32", "crates/networking"]
+members = ["crates/protocol", "crates/security", "crates/overlay_win32", "crates/networking", "crates/capture", "crates/encoder", "crates/input", "crates/ipc"]
 
 [workspace.package]
 version = "0.1.0"

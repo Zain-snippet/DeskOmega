@@ -1,0 +1,6 @@
+[package]
+name = "capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega frame capture trait, Windows monitor enumeration and DXGI capability probe"
