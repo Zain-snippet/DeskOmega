@@ -1,0 +1,348 @@
+# DeskOmega — Build Report
+
+**Repository:** <https://github.com/Zain-snippet/DeskOmega> (public, branch `main`)  
+**Workspace root:** `E:\DeskOmega`  
+**Report date:** 2026-12-27  
+**Scope:** Clean-room Rust workspace implementing the DeskOmega architecture execution plan: versioned wire protocol, Ed25519 device identity + capability-based `SessionGrant` enforcement, Win32 stealth overlay layer (`overlay_win32`), Quinn QUIC transport + opaque relay, capture/encoder/input/ipc modules, viewer/agent/relay_server/service app skeletons, and protocol/loopback/overlay tests.
+
+> Clean-room note: nothing in `E:\DeskOmega\anydesk\` was modified, overwritten, deleted, or committed. `anydesk/` is listed in `.gitignore` (line 26) and none of its files are tracked by git. The implementation uses only public documentation and raw documented Win32/Media Foundation/DXGI entry points; there are no packers, no RWX/self-modifying code, no kernel drivers, and no process-hiding hooks.
+
+---
+
+## 1. Commit history (all pushed to `origin/main`)
+
+| # | Hash | Message |
+|---|------|---------|
+| 1 | `d74abbe` | `chore: init Cargo workspace and .gitignore` |
+| 2 | `ac9b398` | `feat(protocol): add versioned wire schemas and message framing` |
+| 3 | `622f098` | `feat(security): add device identity and SessionGrant enforcement` |
+| 4 | `68afec2` | `feat(overlay_win32): add Win32 stealth overlay layer (opacity, toolwindow, WDA_EXCLUDEFROMCAPTURE)` |
+| 5 | `c179e78` | `feat(networking): add Quinn QUIC transport and relay client` |
+| 6 | `926ce61` | `feat(capture,encoder,input,ipc): add DXGI, MFT, SendInput, and ACL'd named pipe modules` |
+| 7 | `fbe5014` | `feat(apps): wire viewer, agent, relay_server, and service skeletons` |
+| 8 | `adb3cf5` | `test: add protocol, loopback, and overlay smoke tests` |
+| 9 | *(this docs commit — see `git log -1 --format=%H`)* | `docs: add BUILD_REPORT.md with exact build/test results and launch commands` |
+
+Notes:
+- Commits 1–8 were each pushed immediately after creation; at the time of writing, `origin/main` was `adb3cf5428957741448273cdfd47bde48bf7e507` (commit 8). Commit 9 adds this file and is pushed last. A commit cannot contain its own hash, so commit 9's hash is reported in the push output / `git log -1`.
+- `Cargo.lock` is tracked; `target/`, `anydesk/`, `*.exe`, `*.pdb`, `*.key`, `*.pem`, `.env`, `*.trace`, `*.log` are ignored.
+
+---
+
+## 2. Toolchain and environment
+
+| Item | Value |
+|------|-------|
+| OS | Windows 10 (10.0, build **19045**) |
+| Shell used | Windows PowerShell 5.1 |
+| Rust | `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
+| Cargo | `cargo 1.100.0 (3acc79c0c 2026-11-05)` |
+| Git | `git version 2.56.0.windows.4` |
+| GitHub CLI | `gh 2.104.0` (account `Zain-snippet`) |
+| Editor | None required |
+
+Key external crates: `ed25519-dalek 2` + `rand_core 0.6` (security), `quinn 0.11` + `rustls 0.23` + `rcgen 0.13` + `tokio 1` (networking), `tracing`/`tracing-subscriber` (telemetry). Win32/DXGI/MFT/advapi32 access is raw FFI with no `windows` crate.
+
+---
+
+## 3. Created workspace members
+
+Workspace: virtual Cargo workspace, `resolver = "2"`, version `0.1.0`, edition 2021, license `MIT OR Apache-2.0`; release profile uses `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`.
+
+### Crates (`crates/`)
+
+| Crate | Summary |
+|-------|---------|
+| `protocol` | Pure-std bounds-checked LE codec; 16-byte header (`protocol_version u16`, `session_epoch u64`, `msg_type u16`, `payload_len u32`); `Message` enum covering control, input, video and audio messages; per-channel payload caps: control 64 KiB, input 512 B, video 1 MiB, audio 16 KiB; `Permissions` bitfield (`SCREEN_VIEW`, `KEYBOARD_INPUT`, `MOUSE_INPUT`, `AUDIO`, `CLIPBOARD`, `FILE_TRANSFER`, `TCP_TUNNEL`, `ADMIN`); checked arithmetic and length-prefix validation before any slice/allocation. |
+| `security` | Ed25519 `DeviceIdentity` (`generate`, `from_seed`, `sign`, `verify`, deterministic `device_id`, no secret material in `Debug`) and `SessionGrant` wrapping `protocol::SessionGrantPayload`. Validates grant structure on construction (non-zero session id, `expires > issued`, non-empty permissions); `require(now_ms, epoch, capability)` returns distinct errors for `GrantNotYetValid`, `GrantExpired`, `EpochMismatch`, `PermissionDenied`; `authorize` checks multiple capabilities. |
+| `overlay_win32` | Raw Win32 FFI (`user32`, `kernel32`, `ntdll`). `OverlayConfig` + `apply_overlay_styles`: `WS_EX_TOPMOST`, `WS_EX_TOOLWINDOW`, `WS_EX_LAYERED` (`0x80088` combined), optional `WS_EX_TRANSPARENT`, `SetLayeredWindowAttributes(..., LWA_ALPHA)` at alpha 160, `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE = 0x11)` only when OS build (via `RtlGetVersion`) ≥ 19041, otherwise logs a warning and falls back to `WDA_MONITOR`. Topmost ordering is applied with `SetWindowPos(HWND_TOPMOST)` because Windows ignores `WS_EX_TOPMOST` in `SetWindowLongPtrW`. Opacity stepping (`next_alpha`, ±15, clamped 0..=255), click-through toggle, hide/show (`SW_HIDE` / `SW_SHOWNOACTIVATE`), hotkey defaults (`Ctrl+Alt+Up/Down/O/T/H`) and registration helpers, window class/creation/message-pump helpers. |
+| `networking` | Quinn QUIC transport: `QuicServer::bind`, `QuicClient::bind_any/connect`, reliable bi-stream frame helpers (`send_message`, `recv_message`, `request`, `accept_message`, `write_frame_to_stream`, `write_frame_and_wait`), QUIC DATAGRAM send/recv for lossy media, dev self-signed cert generation (`rcgen`) and a **test-only** certificate verifier (`client_config_insecure`). `RelayPacket` bounded opaque framing (4-byte length + 16-byte session tag + ≤64 KiB payload), `RelayClient` (`connect` sends an empty registration probe, `send_opaque`, `recv_opaque`) and `RelayHub` (forwards packets verbatim to other connections sharing the tag; never inspects payload). |
+| `capture` | `FrameCapture` trait, geometry/monitor types, real `EnumDisplayMonitors`/`GetMonitorInfoW` enumeration, DXGI capability probe (`CreateDXGIFactory1` → adapters/outputs via COM vtable FFI), `DxgiCapture` constructor/probe (live `AcquireNextFrame` isolated, returns a hardware-dependent error), deterministic `SimulatedCapture` for pipeline tests. |
+| `encoder` | `VideoEncoder` trait, codec selection order AV1 → HEVC → H.264, `AdaptiveQualityController` (bitrate/FPS/scale/dependency depth/stale-frame drop from RTT, jitter, loss, encoder/GPU time, queue depth), Media Foundation runtime probe (`MFStartup`/`MFShutdown`), `MftEncoder` constructor (live encode isolated), `SimulatedEncoder` with keyframe-on-request support. |
+| `input` | Win32 `SendInput` FFI backend (`Win32InputSink`: scan-code keys, absolute mouse moves normalized with `GetSystemMetrics`, buttons, wheel), `InputSink` trait, injectable `RecordingSink` test sink, and `InputDispatcher` which calls `SessionGrant::require` for **every** action (`KeyboardInput` or `MouseInput`), enforces strictly increasing sequence numbers and session epoch, tracks held keys, releases all held keys on `InputReset` and on disconnect. |
+| `ipc` | ACL'd local message-mode named pipes. Builds protected SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;<current-user-SID>)` (current user SID resolved via `OpenProcessToken`/`GetTokenInformation`/`ConvertSidToStringSidW`), converts via `ConvertStringSecurityDescriptorToSecurityDescriptorW`, creates pipes with `PIPE_REJECT_REMOTE_CLIENTS` and `FILE_FLAG_FIRST_PIPE_INSTANCE`, session-scoped names `\\.\pipe\deskomega-<session>-<suffix>`, message cap `MAX_IPC_MESSAGE = 64 KiB`, live DACL readback (`active_dacl_sddl`) used by tests to verify no `WD`/Everyone/Anonymous/Authenticated-Users grants. No null-ACL shared memory anywhere. |
+| `audio` | Bounded Opus packet jitter buffer (`MAX_OPUS_PACKET = 16 KiB`), reorder, duplicate drop, stale window rejection, capacity eviction, 32-bit sequence wraparound handling, gap concealment, `clear`. Hardware capture isolated. |
+| `clipboard` | Bounded UTF-8 `ClipboardPayload` (≤64 KiB, length-prefixed encode/decode, hostile length rejected before allocation) and `ClipboardMonitor` polling `GetClipboardSequenceNumber` (side-effect-free). Live clipboard read/write isolated. |
+| `file_transfer` | Chunked file manifests (`MAX_CHUNK_SIZE = 32 KiB`, ≤8 GiB), bare file-name validation, bounds-checked `chunk`, count/size/length/FNV-1a-64 checksum verification in `reassemble`. |
+| `telemetry` | `init_tracing` helper (stderr plain-text `tracing-subscriber`, `RUST_LOG` override, fallback `info`). |
+
+### Apps (`apps/`)
+
+| Binary | Summary |
+|--------|---------|
+| `viewer` | Hosts the Win32 stealth overlay window, applies `OverlayConfig::default()`, registers default global hotkeys and handles `WM_HOTKEY` for opacity ±15, preset toggle 160 ↔ 255, click-through toggle, hide/show. `--smoke` runs an automated 10-check self-test on a real window. `--help`, `--version`. |
+| `agent` | Receiving endpoint. `--probe` prints real OS build / WDA support / monitor enumeration / DXGI probe / MF probe / constructor results. Normal mode listens on QUIC (`--listen`, default `127.0.0.1:4433`), answers `Hello` → `HelloAck`, validates `SessionGrant` → `PermissionUpdate`, echoes `Heartbeat`, and routes every input message through `InputDispatcher` + `SessionGrant::require` (missing grant → `Goodbye{1}`, bad grant → `{2}`, permission denied → `{3}`, invalid/expired grant → `{4}`, epoch mismatch → `{5}`, stale sequence → `{6}`). Input sink is a dry-run logger by default; `--allow-input` opts into live `Win32InputSink` (still grant-gated). Runs an ACL'd session control pipe answering `ping` → `pong`, `status` → `agent: ok`. `--no-control-pipe` disables it. |
+| `relay_server` | Opaque QUIC relay. `--listen` default `0.0.0.0:4434`; accepts connections and runs `RelayHub::serve_connection`; only parses `RelayPacket` framing (bounded 64 KiB), never inspects/decrypts payloads. Dev self-signed cert; logs address and framing cap. |
+| `system_service` | Foreground user-mode service skeleton using the ACL'd control pipe. Default mode serves `ping`/`status`/`stop`; `--status` connects to the agent/control pipe and prints OK on `pong`; `--sddl` prints the resolved protected SDDL; no SCM registration is performed (elevation required; intentionally skeleton only). |
+| `privileged_helper` | Inert helper skeleton. `--check` reports token elevation using `OpenProcessToken` + `GetTokenInformation(TokenElevation)`; performs no installation, service, driver, or privileged actions. |
+
+### Test crates (`tests/`)
+
+| Crate | Tests | Coverage |
+|-------|-------|----------|
+| `protocol_roundtrip` | 10 | Round-trip of all 15 message variants with header metadata check; version mismatch rejection (v0/v2); unknown message type; hostile declared lengths on all four channels rejected before allocation; truncated/trailing frames and payloads; invalid bool and invalid UTF-8 payloads; field caps on encode (auth response, device id, version count); `SessionGrant` wire round-trip and capability/window/epoch enforcement; malformed grants rejected; Ed25519 sign/verify/tamper. |
+| `networking_loopback` | 3 | Real loopback QUIC: `Hello` handshake, view-only grant denied keyboard input with `Goodbye{3}`, full grant accepts `KeyEvent`/`MouseMove`, wrong epoch frame rejected with `Goodbye{5}` (input routed through real `InputDispatcher` + `RecordingSink`); QUIC DATAGRAM echo; opaque relay with two peers sharing a tag, verbatim forwarding including NUL/non-UTF-8 bytes, no cross-tag leakage, malformed relay framing rejected. |
+| `overlay_smoke` | 3 | Pure alpha clamp/constants/hotkey checks; real Win32 window test verifying `exstyle & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED) == 0x80088`, no `WS_EX_TRANSPARENT` by default, layered alpha 160, ±15 stepping, click-through toggle preserving other bits, `GetWindowDisplayAffinity == 0x11` (`WDA_EXCLUDEFROMCAPTURE`; `WDA_MONITOR` on builds < 19041), hide/show roundtrip, best-effort hotkey registration. Skips gracefully if no interactive desktop exists. |
+
+---
+
+## 4. Exact verification results
+
+All commands were run from `E:\DeskOmega` on 2026-12-27. Exit codes are cargo/process exit codes.
+
+| Command | Exit code | Result |
+|---------|-----------|--------|
+| `cargo check --workspace` | **0** | `Finished 'dev' profile [unoptimized + debuginfo] target(s) in 1.88s`; 0 Rust warnings/errors |
+| `cargo test --workspace` | **0** | `Finished 'test' profile [unoptimized + debuginfo] target(s) in 13.93s`; **90 passed; 0 failed; 0 ignored** across 35 test suites (20 packages + doc-tests) |
+| `cargo build --workspace` | **0** | `Finished 'dev' profile [unoptimized + debuginfo] target(s) in 0.34s`; binaries `viewer.exe`, `agent.exe`, `relay_server.exe`, `system_service.exe`, `privileged_helper.exe` present in `target\debug\` |
+| `cargo build --workspace --release` | **0** | `Finished 'release' profile [optimized] target(s) in 4m 01s`; same 5 binaries present in `target\release\` |
+| `cargo test -p protocol_roundtrip -p networking_loopback -p overlay_smoke` | **0** | 16 integration tests passed (10 + 3 + 3) |
+| `target\debug\viewer.exe --smoke` | **0** | **10 passed, 0 failed** (exact output below) |
+| `target\debug\agent.exe --probe` | **0** | Real hardware probes printed (below) |
+| `target\debug\system_service.exe --sddl` | **0** | `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;S-1-5-21-389519456-3800775403-1264607658-1001)` |
+| `target\debug\system_service.exe --status` (against running agent) | **0** | `[system_service] status: OK (pong from \\.\pipe\deskomega-1-control)` |
+| `target\debug\privileged_helper.exe --check` | **0** | `elevation: standard user (not elevated)` + `skeleton only: no privileged action performed` |
+| `target\debug\relay_server.exe --listen 127.0.0.1:4444` (2 s liveness check) | alive | `[relay_server] listening on 127.0.0.1:4444 (QUIC dev cert, opaque forwarding)` |
+| `target\debug\viewer.exe` (2 s liveness check) | alive | started, logged `display affinity: 0x11`, `opacity: 160/255`, `hotkeys registered` |
+
+### Test counts per crate/suite (`cargo test --workspace`)
+
+| Suite | Passed |
+|-------|--------|
+| `protocol` | 5 |
+| `security` | 10 |
+| `overlay_win32` | 5 |
+| `networking` | 4 |
+| `capture` | 3 |
+| `encoder` | 9 |
+| `input` | 11 |
+| `ipc` | 5 |
+| `audio` | 9 |
+| `clipboard` | 5 |
+| `file_transfer` | 6 |
+| `telemetry` | 2 |
+| `protocol_roundtrip` (integration) | 10 |
+| `networking_loopback` (integration) | 3 |
+| `overlay_smoke` (integration) | 3 |
+| `viewer`, `agent`, `relay_server`, `system_service`, `privileged_helper` (binaries) | 0 each |
+| **Total** | **90 passed, 0 failed, 0 ignored** |
+
+### Exact `viewer --smoke` output (Windows 10 build 19045)
+
+```text
+[viewer] smoke PASS apply_overlay_styles: result=Ok(())
+[viewer] smoke PASS exstyle_topmost_toolwindow_layered: exstyle=0x80088 required=0x80088
+[viewer] smoke PASS not_click_through_by_default: WS_EX_TRANSPARENT bit set = false
+[viewer] smoke PASS initial_opacity_160: alpha=Ok(160)
+[viewer] smoke PASS opacity_up_step_15: step returned Ok(175), current Ok(175)
+[viewer] smoke PASS opacity_down_step_15: step returned Ok(160)
+[viewer] smoke PASS click_through_enable_sets_WS_EX_TRANSPARENT: result=Ok(()) exstyle=0x800A8
+[viewer] smoke PASS click_through_disable_clears_WS_EX_TRANSPARENT: result=Ok(())
+[viewer] smoke PASS capture_exclusion_affinity: build=Some(19045) os_supported=true affinity="0x11" expected=0x11
+[viewer] smoke PASS visibility_toggle_hide_show: before=true hidden=Ok(false) after_hide=false shown=Ok(true) after_show=true
+[viewer] smoke INFO hotkeys: registered all 5 default hotkeys, then unregistered
+[viewer] smoke summary: 10 passed, 0 failed
+```
+
+### Exact `agent --probe` output on this host
+
+```text
+[agent] probe OS build=Some(19045) WDA_EXCLUDEFROMCAPTURE_supported=true (min build 19041)
+[agent] probe monitors count=1 [\\.\DISPLAY1 1536x864 @(0,0) primary=true]
+[agent] probe DXGI factory_available=true adapters=["Intel(R) HD Graphics 620", "Microsoft Basic Render Driver"] outputs=["\\\\.\\DISPLAY1"] desktop_duplication_supported=true note="DXGI factory OK: 2 adapter(s), 1 output(s)"
+[agent] probe MediaFoundation MFStartup_ok=true
+[agent] probe DxgiCapture constructed: 1 monitor(s); live AcquireNextFrame is hardware-session dependent
+[agent] probe MftEncoder constructed codec=H.264 (live GPU encode isolated)
+```
+
+### Live end-to-end checks performed
+
+- Started `agent.exe --listen 127.0.0.1:4443` and ran `system_service.exe --status`: received `pong` over the ACL'd session pipe `\\.\pipe\deskomega-1-control`. Agent logged the protected SDDL and exit code 0.
+- Started `relay_server.exe --listen 127.0.0.1:4444`: server stayed alive and logged its listening address. Relay forwarding itself is exercised in-process by `networking_loopback` (two `RelayClient`s + `RelayHub` over real loopback QUIC).
+- Started `viewer.exe`: window created, styles/affinity applied (`display affinity: 0x11`), opacity `160/255`, all 5 hotkeys registered; process stayed alive until terminated after the check.
+- All binaries were also built successfully in release mode.
+
+---
+
+## 5. Working vs. blocked / limitations
+
+### Working (implemented and verified here)
+
+- **Protocol**: explicit version header check, per-channel caps enforced before allocation, all 15 message variants round-trip, hostile lengths/truncations/trailing bytes/invalid fields rejected, checked arithmetic. 5 unit + 10 integration tests.
+- **Security**: Ed25519 device identity sign/verify (deterministic from seed, tamper/wrong-key rejected), `SessionGrant` construction validation + expiry/not-yet-valid/epoch/capability enforcement on every action. Unit + integration tests.
+- **Overlay**: real Win32 window created on this host; `exstyle = 0x80088` (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED`), layered alpha 160 via `SetLayeredWindowAttributes(..., LWA_ALPHA)`, ±15 stepping, `WS_EX_TRANSPARENT` click-through toggle, hide/show, `WS_EX_TOOLWINDOW` hides from taskbar/Alt+Tab, `WDA_EXCLUDEFROMCAPTURE` (`0x11`) applied and read back on build 19045; OS-build gate ≥ 19041 present with `WDA_MONITOR` fallback and warning path.
+- **QUIC networking**: real loopback QUIC handshakes, reliable bi-stream request/response, stream delivery wait before connection close (`write_frame_and_wait`), QUIC DATAGRAM echo, opaque relay forwarding by 16-byte session tag without inspecting payloads, cross-tag isolation, oversize/truncated relay framing rejected.
+- **Input gating**: `InputDispatcher` calls `SessionGrant::require` before any sink invocation; missing permission, expired grant, wrong epoch, out-of-order/replayed sequence numbers all rejected without touching the sink; held keys tracked and released on `InputReset`/disconnect; `SendInput` struct layout and flag mapping tested; real `SendInput` FFI backend compiled.
+- **IPC**: protected SDDL DACL applied and verified on the live pipe handle via `GetSecurityInfo` + `ConvertSecurityDescriptorToStringSecurityDescriptorW`; current-user SID resolved; round-trip messages; oversize rejected before write; second listener rejected (`FILE_FLAG_FIRST_PIPE_INSTANCE`); end-to-end `system_service --status` against the agent's control pipe returned `pong`.
+- **Support logic**: AQC policy, jitter buffer, clipboard payload/monitor logic, file chunking/checksums all unit-tested; MFStartup/DXGI/monitor probes ran successfully on this host.
+- **Workspace health**: `cargo check`, `cargo test` (90/90), debug and release builds all exit 0 with zero Rust warnings on the final pass.
+
+### Blocked or intentionally isolated (hardware / external / MVP skeleton)
+
+1. **Live GPU capture (`IDXGIOutput1::DuplicateOutput` / `AcquireNextFrame`)** — not implemented. `DxgiCapture::acquire_frame` returns `CaptureError::Hardware(...)`; the DXGI factory/adapter/output probe is real and succeeded here (Intel HD Graphics 620 + Microsoft Basic Render Driver, 1 output). A complete live capture loop needs a GPU-backed interactive desktop session, DXGI duplication setup, cursor composition and dirty-rect tracking; tests use `SimulatedCapture`.
+2. **Live hardware MFT encode (`MFTEnumEx` + `IMFTransform`)** — not implemented. `MftEncoder::encode` returns `EncoderError::HardwareUnavailable(...)`; `MFStartup` probe succeeds here. Real encoding requires GPU/desktop session and MFT configuration/bitstream handling; pipeline tests use `SimulatedEncoder`.
+3. **Live AV pipeline (viewer ↔ agent video/audio)** — not wired. `viewer` currently hosts the stealth overlay window and hotkeys; it does not yet run the QUIC client, render remote framebuffers, or negotiate sessions from a UI. `agent` handles protocol control + grant-gated input; no live capture→encode→datagram→decode→present loop exists yet. `relay_server` forwarding is complete and tested in-process, but no real remote deployment/NAT traversal was tested.
+4. **Live `SendInput` injection run** — deliberately not exercised by automated tests or the live check to avoid injecting keystrokes/mouse input into the host desktop. The dry-run sink and `RecordingSink` are used instead; real `Win32InputSink` is compiled and reachable via `agent --allow-input` once a client presents a valid grant.
+5. **Production QUIC authentication** — `networking` uses freshly generated dev self-signed certificates and a test-only `SkipServerVerification` verifier. The Ed25519 `DeviceIdentity` exists and is tested but is not yet pinned/bound into the QUIC handshake or auth challenge-response flow. Do not deploy the dev verifier in production.
+6. **Windows service registration (SCM)** — `system_service` is a foreground user-mode skeleton; `CreateServiceW` installation/elevation is intentionally not performed. `privileged_helper` is inert and only reports elevation status.
+7. **Audio / clipboard hardware paths** — WASAPI loopback capture and real Win32 clipboard get/set are not implemented; `audio` and `clipboard` provide the bounded packet/buffer logic and `GetClipboardSequenceNumber` polling only. File transfer is a manifest/chunk/checksum layer, not a full network file-transfer session.
+8. **Older-OS WDA fallback runtime path** — the host is Windows 10 build 19045, so the `< 19041` warning + `WDA_MONITOR` fallback branch was not exercised on real hardware; the gate and constant are covered by unit logic (`OS_BUILD_WDA_EXCLUDEFROMCAPTURE = 19041`, `WDA_MONITOR = 0x1`).
+9. **Interactive hotkey press verification** — hotkey registration/unregistration was verified live (viewer logs `hotkeys registered`; smoke test registers then unregisters all 5). Actual keypress delivery (`WM_HOTKEY` → opacity/click-through/visibility actions) requires a human pressing the keys; the handler is implemented in `apps/viewer/src/main.rs`. Manual steps are below.
+10. **Overlay content** — the overlay window is a blank layered popup host (no painted remote screen/window controls); it validates the stealth style/affinity/opacity/hotkey contract only.
+11. **Out-of-scope plan features** — TCP tunneling, admin elevation workflows, remote audio streaming, session recording, and production packaging/signing are not implemented in this MVP; only the crates/skeletons listed above exist.
+
+---
+
+## 6. Exact launch commands
+
+Run all commands from `E:\DeskOmega` in PowerShell.
+
+### Build / test
+
+```powershell
+cd E:\DeskOmega
+cargo check --workspace
+cargo test --workspace
+cargo build --workspace
+cargo build --workspace --release
+# Release binaries land in .\target\release\ ; debug in .\target\debug\
+```
+
+### Viewer (overlay host)
+
+```powershell
+# Interactive overlay host + global hotkeys (console stays attached for logs; exit with Ctrl+C)
+cargo run -p viewer
+# or: .\target\debug\viewer.exe
+
+# Automated self-test (exits 0 on 10/10 checks)
+cargo run -p viewer -- --smoke
+# or: .\target\debug\viewer.exe --smoke
+
+cargo run -p viewer -- --help
+cargo run -p viewer -- --version
+```
+
+### Agent (receiving endpoint)
+
+```powershell
+# Hardware / runtime probes only (exits 0)
+cargo run -p agent -- --probe
+
+# Listen for QUIC clients (default 127.0.0.1:4433), dry-run input logger, ACL'd control pipe enabled
+cargo run -p agent -- --listen 127.0.0.1:4433
+
+# Opt into live Win32 SendInput for authorized sessions (still requires a valid SessionGrant on every action)
+cargo run -p agent -- --listen 127.0.0.1:4433 --allow-input
+
+# Disable the session control pipe
+cargo run -p agent -- --listen 127.0.0.1:4433 --no-control-pipe
+```
+
+From a second terminal (while the agent is running):
+
+```powershell
+cargo run -p system_service -- --status   # -> [system_service] status: OK (pong from \\.\pipe\deskomega-<session>-control)
+```
+
+### Relay server (opaque QUIC forwarding)
+
+```powershell
+# Loopback (recommended for local testing)
+cargo run -p relay_server -- --listen 127.0.0.1:4434
+# or: .\target\debug\relay_server.exe --listen 127.0.0.1:4434
+
+# All interfaces (default)
+cargo run -p relay_server -- --listen 0.0.0.0:4434
+```
+
+Relay forwarding is exercised by:
+
+```powershell
+cargo test -p networking_loopback
+```
+
+### Service / helper skeletons
+
+```powershell
+cargo run -p system_service -- --sddl      # print protected control-pipe DACL SDDL
+cargo run -p system_service -- --status    # ping the running control pipe
+cargo run -p system_service                # foreground skeleton serving ping/status/stop
+cargo run -p privileged_helper -- --check  # report token elevation (inert skeleton)
+```
+
+### Integration tests only
+
+```powershell
+cargo test -p protocol_roundtrip -p networking_loopback -p overlay_smoke
+cargo test -p overlay_smoke -- --nocapture   # see skip INFO if no interactive desktop
+```
+
+---
+
+## 7. Overlay hotkey test instructions
+
+Prerequisites: interactive Windows desktop session, Windows 10 build ≥ 19041 for `WDA_EXCLUDEFROMCAPTURE` (host tested: 19045). The viewer console must stay open for logs; it prints the window handle, OS build, WDA support, display affinity, opacity and hotkey registration status at startup.
+
+1. Run `cargo run -p viewer` (or `.\target\debug\viewer.exe`). An expected startup banner is:
+
+   ```text
+   [viewer] DeskOmega overlay host running (hwnd=0x...)
+   [viewer] Windows build: Some(19045) | WDA_EXCLUDEFROMCAPTURE supported: true (requires >= 19041)
+   [viewer] display affinity: 0x11
+   [viewer] opacity: 160/255
+   [viewer] hotkeys registered: Ctrl+Alt+Up/Down opacity +-15, Ctrl+Alt+O preset, Ctrl+Alt+T click-through, Ctrl+Alt+H hide/show
+   ```
+
+2. **Tool window / taskbar hiding**: confirm the overlay does not appear in the taskbar or the Alt+Tab switcher while it is visible (`WS_EX_TOOLWINDOW`). It is a normal process in Task Manager (no process hiding).
+3. **Opacity ±15** (`WS_EX_LAYERED` + `SetLayeredWindowAttributes(..., LWA_ALPHA)`):
+   - Press `Ctrl+Alt+Up`: console logs `[viewer] opacity -> 175`; press again → `190`.
+   - Press `Ctrl+Alt+Down`: `175`, then `160`. Alpha clamps to `0..=255`.
+4. **Opacity preset toggle**: press `Ctrl+Alt+O` → `[viewer] opacity preset -> 255` (or `160` if currently 255); press again toggles back.
+5. **Click-through toggle** (`WS_EX_TRANSPARENT`):
+   - Press `Ctrl+Alt+T` → console logs `[viewer] click-through enabled`. Mouse clicks over the overlay now pass through to windows underneath. Press again → `click-through disabled` and the overlay receives mouse input normally.
+6. **Hide / show**: press `Ctrl+Alt+H` → `[viewer] overlay hidden`; press again → `[viewer] overlay visible`. Show is non-activating (`SW_SHOWNOACTIVATE`).
+7. **Capture exclusion** (`SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE = 0x11)`, guarded to OS build ≥ 19041):
+   - Keep the 640×200 overlay region covered while capturing that screen region with Snipping Tool, Xbox Game Bar, or an OBS Display Capture; the overlay should be omitted from the captured content.
+   - On builds older than 19041 the viewer logs a warning and falls back to `WDA_MONITOR` (window appears as a black box in captures).
+   - Programmatic check: `cargo run -p viewer -- --smoke` must report `capture_exclusion_affinity` PASS with `affinity="0x11" expected=0x11` on this OS.
+8. **Automated check** (no manual keypress needed for styles/alpha/affinity):
+
+   ```powershell
+   .\target\debug\viewer.exe --smoke
+   ```
+
+   Expected summary: `[viewer] smoke summary: 10 passed, 0 failed` (exit code 0). The smoke test registers all 5 hotkeys and immediately unregisters them as a best-effort check.
+9. Stop the interactive viewer with `Ctrl+C` in its console.
+
+---
+
+## 8. Security and clean-room checklist
+
+- **No `anydesk/` modifications:** `anydesk/PLAN.md`, `deskomega-master-architecture-execution-plan.md`, `anydesk_architecture_reverse_engineering_and_clean_room_blueprint.md`, `anydesk_map.json`, `ARCHITECTURE_REPORT.md` were read-only inputs and remain untracked/ignored.
+- **Bounded allocations and checked arithmetic:** protocol length prefixes validated against channel caps before slicing; protocol/relay/clipboard/file-transfer arithmetic uses checked operations; `MAX_*` caps exist for every channel, relay payload, IPC message, audio packet, clipboard text, chunk size and MFT/auth field.
+- **Explicit versioned headers:** 16-byte frame header with `protocol_version`; wrong versions rejected; unknown message types rejected.
+- **Receiving-endpoint `SessionGrant` enforcement on every action:** agent and loopback server route every input message through `InputDispatcher`, which calls `SessionGrant::require(now_ms, epoch, capability)` before touching the sink; tests prove denied/expired/wrong-epoch/stale actions never reach the sink.
+- **ACL'd named pipes, no null-ACL shared memory:** protected SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;<current user SID>)`, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, session-scoped pipe names, live DACL readback verified in tests. No shared-memory sections are created anywhere in the codebase.
+- **No packers / RWX / kernel drivers / process hiding:** plain Rust binaries, `strip = "symbols"` in release only, no self-modifying code, no driver components, overlay hidden from taskbar/Alt+Tab via documented `WS_EX_TOOLWINDOW` and excluded from capture via documented `WDA_EXCLUDEFROMCAPTURE`; Task Manager still shows the process.
+- **Secrets:** `DeviceIdentity` never prints its seed in `Debug`; private keys are never written to disk by this codebase; no keys/passwords/tokens are committed (see `.gitignore`).
+
+---
+
+## 9. Repository layout (top level)
+
+```text
+E:\DeskOmega
+├── Cargo.toml / Cargo.lock
+├── .gitignore
+├── BUILD_REPORT.md            <- this file
+├── anydesk/                   <- read-only inputs, gitignored, untouched
+├── crates/
+│   ├── protocol/  security/  overlay_win32/  networking/
+│   ├── capture/   encoder/   input/          ipc/
+│   └── audio/     clipboard/ file_transfer/  telemetry/
+├── apps/
+│   ├── viewer/  agent/  relay_server/  system_service/  privileged_helper/
+└── tests/
+    ├── protocol_roundtrip/  networking_loopback/  overlay_smoke/
+```
