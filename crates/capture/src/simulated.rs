@@ -1,6 +1,8 @@
 //! Deterministic simulated capture backend for hardware-independent tests.
 
-use crate::{CapturedFrame, CaptureError, CursorInfo, FrameCapture, MonitorInfo, Rect};
+use crate::{
+    CaptureError, CapturePixelFormat, CapturedFrame, CursorInfo, FrameCapture, MonitorInfo, Rect,
+};
 
 #[derive(Debug, Clone)]
 pub struct SimulatedCapture {
@@ -50,6 +52,17 @@ impl FrameCapture for SimulatedCapture {
         let x = (id as i32 * 7) % (w / 2).max(1);
         let y = (id as i32 * 5) % (h / 2).max(1);
         let dirty = Rect::new(x, y, (x + 64).min(w), (y + 48).min(h));
+        let mut pixels = vec![0u8; CapturedFrame::expected_buffer_len(self.width, self.height).unwrap_or(0)];
+        // Deterministic BGRA test pattern (opaque, moving marker at the cursor).
+        for row in 0..self.height {
+            for col in 0..self.width {
+                let off = ((row * self.width + col) * 4) as usize;
+                pixels[off] = (col & 0xFF) as u8;
+                pixels[off + 1] = (row & 0xFF) as u8;
+                pixels[off + 2] = ((col ^ row) & 0xFF) as u8;
+                pixels[off + 3] = 0xFF;
+            }
+        }
         Ok(CapturedFrame {
             monitor_id: 0,
             width: self.width,
@@ -63,6 +76,9 @@ impl FrameCapture for SimulatedCapture {
             }),
             timestamp_us: id as u64 * 16_667,
             gpu_backed: false,
+            pixel_format: CapturePixelFormat::Bgra8,
+            stride: self.width * 4,
+            pixels,
         })
     }
 }

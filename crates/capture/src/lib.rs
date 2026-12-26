@@ -72,7 +72,18 @@ pub struct MonitorInfo {
     pub hmonitor: isize,
 }
 
+/// Pixel layout of the CPU-readable frame buffer returned by a capture backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturePixelFormat {
+    /// Packed 32-bit BGRA (byte order B, G, R, A), matching DXGI
+    /// `DXGI_FORMAT_B8G8R8A8_UNORM`.
+    Bgra8,
+}
+
 /// A captured desktop frame or update.
+///
+/// `pixels` holds tightly packed rows (`stride = width * 4` for `Bgra8`) so
+/// the frame can be handed directly to an encoder or converted to NV12.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedFrame {
     pub monitor_id: u32,
@@ -83,6 +94,18 @@ pub struct CapturedFrame {
     pub cursor: Option<CursorInfo>,
     pub timestamp_us: u64,
     pub gpu_backed: bool,
+    pub pixel_format: CapturePixelFormat,
+    pub stride: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl CapturedFrame {
+    /// Expected byte length of the tightly packed CPU pixel buffer.
+    pub fn expected_buffer_len(width: u32, height: u32) -> Option<usize> {
+        (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
