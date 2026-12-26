@@ -268,24 +268,47 @@ fn print_probe() {
 
     let mft = encoder::probe_mft_runtime();
     println!("[agent] probe MediaFoundation MFStartup_ok={mft}");
+    for probe in encoder::probe_mft_codecs() {
+        println!(
+            "[agent] probe MFT encoders codec={} hardware={:?} software={:?}",
+            probe.codec.as_str(),
+            probe.hardware_mfts,
+            probe.software_mfts
+        );
+    }
 
     match capture::DxgiCapture::new() {
-        Ok(cap) => {
+        Ok(mut cap) => {
             use capture::FrameCapture;
             println!(
-                "[agent] probe DxgiCapture constructed: {} monitor(s); live AcquireNextFrame is hardware-session dependent",
+                "[agent] probe DxgiCapture constructed: {} monitor(s)",
                 cap.monitors().len()
             );
+            match cap.acquire_frame(250) {
+                Ok(frame) => println!(
+                    "[agent] probe live capture frame {}x{} stride={} pixels={} gpu_backed={}",
+                    frame.width,
+                    frame.height,
+                    frame.stride,
+                    frame.pixels.len(),
+                    frame.gpu_backed
+                ),
+                Err(e) => println!("[agent] probe live capture unavailable: {e}"),
+            }
         }
         Err(e) => println!("[agent] probe DxgiCapture unavailable: {e}"),
     }
 
-    match encoder::MftEncoder::new(encoder::Codec::H264) {
+    match encoder::MftEncoder::select_best() {
         Ok(enc) => {
             use encoder::VideoEncoder;
             println!(
-                "[agent] probe MftEncoder constructed codec={} (live GPU encode isolated)",
-                enc.codec().as_str()
+                "[agent] probe MftEncoder selected codec={} name='{}' hardware={} async={} force_keyframe={}",
+                enc.codec().as_str(),
+                enc.mft_name(),
+                enc.is_hardware(),
+                enc.is_async(),
+                enc.force_keyframe_supported()
             );
         }
         Err(e) => println!("[agent] probe MftEncoder unavailable: {e}"),

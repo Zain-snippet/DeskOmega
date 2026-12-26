@@ -1,11 +1,15 @@
 //! Encoder trait, codec capability selection and errors.
 
 pub mod aqc;
+pub mod convert;
 pub mod mft;
 pub mod simulated;
 
 pub use aqc::{AdaptiveQualityController, AqcConfig, AqcSample, QualitySettings};
-pub use mft::{probe_mft_runtime, MftEncoder};
+pub use convert::{align16, align2, bgra_to_nv12, repack_nv12, Nv12Frame};
+pub use mft::{
+    probe_mft_codecs, probe_mft_runtime, MftCodecProbe, MftEncoder, MftEncoderOptions,
+};
 pub use simulated::SimulatedEncoder;
 
 use core::fmt;
@@ -27,18 +31,54 @@ impl Codec {
     }
 }
 
+/// Pixel layout of an uncompressed input frame handed to the encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
+    /// Planar YUV 4:2:0 with interleaved U/V chroma (Y plane then UV plane).
     Nv12,
+    /// Packed 32-bit BGRA8 (as produced by `capture` / DXGI).
     Bgra8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An uncompressed source frame.
+///
+/// `data` contains the pixel buffer described by `pixel_format` and `stride`
+/// (row stride in bytes; `0` means tightly packed for the format: `width * 4`
+/// for `Bgra8`, `width` for `Nv12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFrame {
     pub width: u32,
     pub height: u32,
     pub timestamp_us: u64,
     pub pixel_format: PixelFormat,
+    pub stride: u32,
+    pub data: Vec<u8>,
+}
+
+impl RawFrame {
+    /// Build a tightly packed BGRA8 frame.
+    pub fn bgra8(width: u32, height: u32, timestamp_us: u64, data: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            timestamp_us,
+            pixel_format: PixelFormat::Bgra8,
+            stride: width.saturating_mul(4),
+            data,
+        }
+    }
+
+    /// Build a tightly packed NV12 frame.
+    pub fn nv12(width: u32, height: u32, timestamp_us: u64, data: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            timestamp_us,
+            pixel_format: PixelFormat::Nv12,
+            stride: width,
+            data,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +88,10 @@ pub struct EncodedFrame {
     pub is_keyframe: bool,
     pub data: Vec<u8>,
     pub timestamp_us: u64,
+    /// Encoded picture width (16-pixel aligned for real MFT output).
+    pub width: u32,
+    /// Encoded picture height (16-pixel aligned for real MFT output).
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

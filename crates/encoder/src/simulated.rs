@@ -61,6 +61,8 @@ impl VideoEncoder for SimulatedEncoder {
             is_keyframe,
             data,
             timestamp_us: frame.timestamp_us,
+            width: frame.width,
+            height: frame.height,
         })
     }
 }
@@ -68,15 +70,15 @@ impl VideoEncoder for SimulatedEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PixelFormat;
-
     fn raw(ts: u64) -> RawFrame {
-        RawFrame {
-            width: 640,
-            height: 360,
-            timestamp_us: ts,
-            pixel_format: PixelFormat::Nv12,
-        }
+        let width = 640u32;
+        let height = 360u32;
+        RawFrame::nv12(
+            width,
+            height,
+            ts,
+            vec![128u8; (width * height * 3 / 2) as usize],
+        )
     }
 
     #[test]
