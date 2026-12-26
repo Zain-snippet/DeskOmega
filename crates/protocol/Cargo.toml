@@ -1,0 +1,6 @@
+[package]
+name = "protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega versioned wire schemas and bounded message framing (no external deps)"

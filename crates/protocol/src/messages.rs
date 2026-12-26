@@ -1,0 +1,455 @@
+//! Typed protocol messages with explicit message-type codes and bounded
+//! per-field caps.
+
+use crate::codec::{Reader, Writer};
+use crate::error::ProtocolError;
+
+/// Message type codes (u16 on the wire).
+pub mod msg_type {
+    // Control plane
+    pub const HELLO: u16 = 1;
+    pub const HELLO_ACK: u16 = 2;
+    pub const AUTH_CHALLENGE: u16 = 3;
+    pub const AUTH_RESPONSE: u16 = 4;
+    pub const SESSION_GRANT: u16 = 5;
+    pub const PERMISSION_UPDATE: u16 = 6;
+    pub const HEARTBEAT: u16 = 7;
+    pub const GOODBYE: u16 = 8;
+    // Input plane
+    pub const KEY_EVENT: u16 = 10;
+    pub const MOUSE_MOVE: u16 = 11;
+    pub const MOUSE_BUTTON: u16 = 12;
+    pub const MOUSE_WHEEL: u16 = 13;
+    pub const INPUT_RESET: u16 = 14;
+    // Media datagram planes
+    pub const VIDEO_DATAGRAM: u16 = 20;
+    pub const AUDIO_DATAGRAM: u16 = 30;
+}
+
+/// Logical channel a message type belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Control,
+    Input,
+    Video,
+    Audio,
+    Unknown,
+}
+
+// ---- Field caps (enforced on encode and decode) ----
+pub const MAX_DEVICE_ID_LEN: usize = 255;
+pub const MAX_VERSIONS: usize = 16;
+pub const MAX_AUTH_RESPONSE_LEN: usize = 1024;
+pub const MAX_AUTH_SIGNATURE_LEN: usize = 1024;
+pub const MAX_VIDEO_PAYLOAD: usize = 1024 * 1024;
+pub const MAX_AUDIO_PAYLOAD: usize = 16 * 1024;
+pub const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
+pub const MAX_INPUT_PAYLOAD: usize = 512;
+
+/// Capability bitfield shared with the security crate.
+///
+/// `Permissions` is a plain `u8` bitfield; capability checks are performed by
+/// the receiving endpoint on every action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Permissions(pub u8);
+
+impl Permissions {
+    pub const SCREEN_VIEW: u8 = 1 << 0;
+    pub const KEYBOARD_INPUT: u8 = 1 << 1;
+    pub const MOUSE_INPUT: u8 = 1 << 2;
+    pub const AUDIO: u8 = 1 << 3;
+    pub const CLIPBOARD: u8 = 1 << 4;
+    pub const FILE_TRANSFER: u8 = 1 << 5;
+    pub const TCP_TUNNEL: u8 = 1 << 6;
+    pub const ADMIN: u8 = 1 << 7;
+
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, capability: u8) -> bool {
+        (self.0 & capability) == capability
+    }
+
+    pub const fn with(self, capability: u8) -> Self {
+        Self(self.0 | capability)
+    }
+
+    pub const fn all() -> Self {
+        Self(0xFF)
+    }
+
+    pub const fn view_only() -> Self {
+        Self(Self::SCREEN_VIEW)
+    }
+}
+
+/// Wire representation of a session grant, carried in a `SessionGrant` message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGrantPayload {
+    pub session_id: [u8; 16],
+    pub session_epoch: u64,
+    pub permissions: Permissions,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Video datagram header (QUIC DATAGRAM channel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoHeader {
+    pub frame_id: u32,
+    pub ref_frame_id: u32,
+    pub fragment_idx: u16,
+    pub fragment_count: u16,
+    pub is_keyframe: bool,
+    pub timestamp_us: u64,
+}
+
+/// Audio datagram header (QUIC DATAGRAM channel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioHeader {
+    pub seq: u32,
+    pub timestamp_us: u64,
+    pub opus_len: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    // ---- Control ----
+    Hello {
+        device_id: String,
+        versions: Vec<u16>,
+    },
+    HelloAck {
+        accepted: bool,
+    },
+    AuthChallenge {
+        nonce: [u8; 32],
+    },
+    AuthResponse {
+        response: Vec<u8>,
+        signature: Vec<u8>,
+    },
+    SessionGrant(SessionGrantPayload),
+    PermissionUpdate {
+        permissions: Permissions,
+        expires_at_ms: u64,
+    },
+    Heartbeat {
+        seq: u64,
+    },
+    Goodbye {
+        reason: u16,
+    },
+    // ---- Input ----
+    KeyEvent {
+        seq: u64,
+        scan_code: u16,
+        key_down: bool,
+    },
+    MouseMove {
+        seq: u64,
+        x: i32,
+        y: i32,
+    },
+    MouseButton {
+        seq: u64,
+        button: u8,
+        down: bool,
+    },
+    MouseWheel {
+        seq: u64,
+        delta_x: i16,
+        delta_y: i16,
+    },
+    InputReset {
+        seq: u64,
+    },
+    // ---- Media ----
+    VideoDatagram(VideoHeader),
+    AudioDatagram(AudioHeader),
+}
+
+impl Message {
+    pub fn type_code(&self) -> u16 {
+        use msg_type::*;
+        match self {
+            Message::Hello { .. } => HELLO,
+            Message::HelloAck { .. } => HELLO_ACK,
+            Message::AuthChallenge { .. } => AUTH_CHALLENGE,
+            Message::AuthResponse { .. } => AUTH_RESPONSE,
+            Message::SessionGrant(_) => SESSION_GRANT,
+            Message::PermissionUpdate { .. } => PERMISSION_UPDATE,
+            Message::Heartbeat { .. } => HEARTBEAT,
+            Message::Goodbye { .. } => GOODBYE,
+            Message::KeyEvent { .. } => KEY_EVENT,
+            Message::MouseMove { .. } => MOUSE_MOVE,
+            Message::MouseButton { .. } => MOUSE_BUTTON,
+            Message::MouseWheel { .. } => MOUSE_WHEEL,
+            Message::InputReset { .. } => INPUT_RESET,
+            Message::VideoDatagram(_) => VIDEO_DATAGRAM,
+            Message::AudioDatagram(_) => AUDIO_DATAGRAM,
+        }
+    }
+
+    pub fn encode_payload(&self, w: &mut Writer) -> Result<(), ProtocolError> {
+        match self {
+            Message::Hello {
+                device_id,
+                versions,
+            } => {
+                if device_id.len() > MAX_DEVICE_ID_LEN {
+                    return Err(ProtocolError::PayloadTooLarge {
+                        len: device_id.len(),
+                        max: MAX_DEVICE_ID_LEN,
+                    });
+                }
+                if versions.len() > MAX_VERSIONS {
+                    return Err(ProtocolError::PayloadTooLarge {
+                        len: versions.len(),
+                        max: MAX_VERSIONS,
+                    });
+                }
+                w.bytes_capped(device_id.as_bytes(), MAX_DEVICE_ID_LEN)?;
+                w.u16(versions.len() as u16);
+                for v in versions {
+                    w.u16(*v);
+                }
+            }
+            Message::HelloAck { accepted } => w.bool(*accepted),
+            Message::AuthChallenge { nonce } => w.raw(nonce),
+            Message::AuthResponse {
+                response,
+                signature,
+            } => {
+                w.bytes_capped(response, MAX_AUTH_RESPONSE_LEN)?;
+                w.bytes_capped(signature, MAX_AUTH_SIGNATURE_LEN)?;
+            }
+            Message::SessionGrant(g) => {
+                w.raw(&g.session_id);
+                w.u64(g.session_epoch);
+                w.u8(g.permissions.bits());
+                w.u64(g.issued_at_ms);
+                w.u64(g.expires_at_ms);
+            }
+            Message::PermissionUpdate {
+                permissions,
+                expires_at_ms,
+            } => {
+                w.u8(permissions.bits());
+                w.u64(*expires_at_ms);
+            }
+            Message::Heartbeat { seq } => w.u64(*seq),
+            Message::Goodbye { reason } => w.u16(*reason),
+            Message::KeyEvent {
+                seq,
+                scan_code,
+                key_down,
+            } => {
+                w.u64(*seq);
+                w.u16(*scan_code);
+                w.bool(*key_down);
+            }
+            Message::MouseMove { seq, x, y } => {
+                w.u64(*seq);
+                w.i32(*x);
+                w.i32(*y);
+            }
+            Message::MouseButton {
+                seq,
+                button,
+                down,
+            } => {
+                w.u64(*seq);
+                w.u8(*button);
+                w.bool(*down);
+            }
+            Message::MouseWheel {
+                seq,
+                delta_x,
+                delta_y,
+            } => {
+                w.u64(*seq);
+                w.i16(*delta_x);
+                w.i16(*delta_y);
+            }
+            Message::InputReset { seq } => w.u64(*seq),
+            Message::VideoDatagram(h) => {
+                w.u32(h.frame_id);
+                w.u32(h.ref_frame_id);
+                w.u16(h.fragment_idx);
+                w.u16(h.fragment_count);
+                w.bool(h.is_keyframe);
+                w.u64(h.timestamp_us);
+            }
+            Message::AudioDatagram(h) => {
+                w.u32(h.seq);
+                w.u64(h.timestamp_us);
+                w.u16(h.opus_len);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode_payload(code: u16, r: &mut Reader<'_>) -> Result<Message, ProtocolError> {
+        use msg_type::*;
+        let msg = match code {
+            HELLO => {
+                let device_id = r.string_capped(MAX_DEVICE_ID_LEN)?;
+                let count = r.u16()? as usize;
+                if count > MAX_VERSIONS {
+                    return Err(ProtocolError::PayloadTooLarge {
+                        len: count,
+                        max: MAX_VERSIONS,
+                    });
+                }
+                let mut versions = Vec::with_capacity(count);
+                for _ in 0..count {
+                    versions.push(r.u16()?);
+                }
+                Message::Hello {
+                    device_id,
+                    versions,
+                }
+            }
+            HELLO_ACK => Message::HelloAck {
+                accepted: r.bool()?,
+            },
+            AUTH_CHALLENGE => {
+                let b = r.raw(32)?;
+                let mut nonce = [0u8; 32];
+                nonce.copy_from_slice(b);
+                Message::AuthChallenge { nonce }
+            }
+            AUTH_RESPONSE => {
+                let response = r.bytes_capped(MAX_AUTH_RESPONSE_LEN)?.to_vec();
+                let signature = r.bytes_capped(MAX_AUTH_SIGNATURE_LEN)?.to_vec();
+                Message::AuthResponse {
+                    response,
+                    signature,
+                }
+            }
+            SESSION_GRANT => {
+                let sid = r.raw(16)?;
+                let mut session_id = [0u8; 16];
+                session_id.copy_from_slice(sid);
+                let session_epoch = r.u64()?;
+                let permissions = Permissions::from_bits(r.u8()?);
+                let issued_at_ms = r.u64()?;
+                let expires_at_ms = r.u64()?;
+                Message::SessionGrant(SessionGrantPayload {
+                    session_id,
+                    session_epoch,
+                    permissions,
+                    issued_at_ms,
+                    expires_at_ms,
+                })
+            }
+            PERMISSION_UPDATE => {
+                let permissions = Permissions::from_bits(r.u8()?);
+                let expires_at_ms = r.u64()?;
+                Message::PermissionUpdate {
+                    permissions,
+                    expires_at_ms,
+                }
+            }
+            HEARTBEAT => Message::Heartbeat { seq: r.u64()? },
+            GOODBYE => Message::Goodbye { reason: r.u16()? },
+            KEY_EVENT => {
+                let seq = r.u64()?;
+                let scan_code = r.u16()?;
+                let key_down = r.bool()?;
+                Message::KeyEvent {
+                    seq,
+                    scan_code,
+                    key_down,
+                }
+            }
+            MOUSE_MOVE => {
+                let seq = r.u64()?;
+                let x = r.i32()?;
+                let y = r.i32()?;
+                Message::MouseMove { seq, x, y }
+            }
+            MOUSE_BUTTON => {
+                let seq = r.u64()?;
+                let button = r.u8()?;
+                let down = r.bool()?;
+                Message::MouseButton { seq, button, down }
+            }
+            MOUSE_WHEEL => {
+                let seq = r.u64()?;
+                let delta_x = r.i16()?;
+                let delta_y = r.i16()?;
+                Message::MouseWheel {
+                    seq,
+                    delta_x,
+                    delta_y,
+                }
+            }
+            INPUT_RESET => Message::InputReset { seq: r.u64()? },
+            VIDEO_DATAGRAM => {
+                let frame_id = r.u32()?;
+                let ref_frame_id = r.u32()?;
+                let fragment_idx = r.u16()?;
+                let fragment_count = r.u16()?;
+                let is_keyframe = r.bool()?;
+                let timestamp_us = r.u64()?;
+                Message::VideoDatagram(VideoHeader {
+                    frame_id,
+                    ref_frame_id,
+                    fragment_idx,
+                    fragment_count,
+                    is_keyframe,
+                    timestamp_us,
+                })
+            }
+            AUDIO_DATAGRAM => {
+                let seq = r.u32()?;
+                let timestamp_us = r.u64()?;
+                let opus_len = r.u16()?;
+                Message::AudioDatagram(AudioHeader {
+                    seq,
+                    timestamp_us,
+                    opus_len,
+                })
+            }
+            other => return Err(ProtocolError::InvalidMessageType(other)),
+        };
+        Ok(msg)
+    }
+}
+
+/// Channel classification for a message-type code.
+pub fn channel_of(code: u16) -> Channel {
+    use msg_type::*;
+    match code {
+        HELLO | HELLO_ACK | AUTH_CHALLENGE | AUTH_RESPONSE | SESSION_GRANT | PERMISSION_UPDATE
+        | HEARTBEAT | GOODBYE => Channel::Control,
+        KEY_EVENT | MOUSE_MOVE | MOUSE_BUTTON | MOUSE_WHEEL | INPUT_RESET => Channel::Input,
+        VIDEO_DATAGRAM => Channel::Video,
+        AUDIO_DATAGRAM => Channel::Audio,
+        _ => Channel::Unknown,
+    }
+}
+
+/// Maximum payload size for a message-type code, or `None` if unknown.
+pub fn max_payload_for(code: u16) -> Option<usize> {
+    use msg_type::*;
+    match code {
+        HELLO | HELLO_ACK | AUTH_CHALLENGE | AUTH_RESPONSE | SESSION_GRANT | PERMISSION_UPDATE
+        | HEARTBEAT | GOODBYE => Some(MAX_CONTROL_PAYLOAD),
+        KEY_EVENT | MOUSE_MOVE | MOUSE_BUTTON | MOUSE_WHEEL | INPUT_RESET => Some(MAX_INPUT_PAYLOAD),
+        VIDEO_DATAGRAM => Some(MAX_VIDEO_PAYLOAD),
+        AUDIO_DATAGRAM => Some(MAX_AUDIO_PAYLOAD),
+        _ => None,
+    }
+}
