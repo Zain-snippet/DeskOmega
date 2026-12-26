@@ -1,0 +1,11 @@
+[package]
+name = "security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega device identity (Ed25519) and capability-based SessionGrant enforcement"
+
+[dependencies]
+protocol = { path = "../protocol" }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
