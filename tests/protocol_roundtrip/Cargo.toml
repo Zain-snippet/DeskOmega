@@ -1,0 +1,10 @@
+[package]
+name = "protocol_roundtrip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega protocol round-trip, versioning, bounds and grant-enforcement tests"
+
+[dev-dependencies]
+protocol = { path = "../../crates/protocol" }
+security = { path = "../../crates/security" }

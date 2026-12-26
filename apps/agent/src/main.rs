@@ -205,7 +205,12 @@ async fn handle_connection(conn: quinn::Connection, allow_input: bool) {
             }
         };
         let (reply, close) = process_frame(epoch, msg, &mut grant, &mut dispatcher);
-        if let Err(e) = networking::write_frame_to_stream(&mut send, epoch, &reply).await {
+        let write_result = if close {
+            networking::write_frame_and_wait(&mut send, epoch, &reply).await
+        } else {
+            networking::write_frame_to_stream(&mut send, epoch, &reply).await
+        };
+        if let Err(e) = write_result {
             eprintln!("[agent] failed to write reply: {e}");
             break;
         }

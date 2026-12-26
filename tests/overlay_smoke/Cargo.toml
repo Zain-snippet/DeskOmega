@@ -1,0 +1,9 @@
+[package]
+name = "overlay_smoke"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega Win32 overlay smoke tests (styles, opacity, click-through, WDA_EXCLUDEFROMCAPTURE)"
+
+[dev-dependencies]
+overlay_win32 = { path = "../../crates/overlay_win32" }

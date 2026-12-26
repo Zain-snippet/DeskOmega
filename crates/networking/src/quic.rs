@@ -204,6 +204,19 @@ pub async fn write_frame_to_stream(
     Ok(())
 }
 
+/// Write one protocol frame and wait until the peer acknowledges all stream
+/// data. Use this for a final reply right before closing/dropping a connection
+/// (e.g. `Goodbye`), otherwise dropping the connection can race the reply.
+pub async fn write_frame_and_wait(
+    send: &mut SendStream,
+    session_epoch: u64,
+    msg: &Message,
+) -> Result<(), NetworkingError> {
+    write_frame_to_stream(send, session_epoch, msg).await?;
+    let _ = send.stopped().await;
+    Ok(())
+}
+
 /// Read one protocol frame from a receive stream (bounded by channel cap).
 pub async fn read_frame_from_stream(
     recv: &mut RecvStream,
