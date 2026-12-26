@@ -1,0 +1,6 @@
+[package]
+name = "privileged_helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega privileged helper skeleton (reports elevation status; performs no privileged action)"

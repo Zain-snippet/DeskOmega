@@ -238,6 +238,43 @@ pub async fn recv_message(conn: &Connection) -> Result<(u64, Message), Networkin
     read_frame_from_stream(&mut recv).await
 }
 
+/// Accept the next bi-directional stream and read one reliable message,
+/// returning the send handle so a reply can be written on the same stream.
+pub async fn accept_message(
+    conn: &Connection,
+) -> Result<(SendStream, RecvStream, u64, Message), NetworkingError> {
+    let (send, mut recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| NetworkingError::Stream(format!("accept_bi: {e}")))?;
+    let bytes = recv
+        .read_to_end(MAX_STREAM_FRAME)
+        .await
+        .map_err(|e| NetworkingError::Stream(format!("read_to_end: {e}")))?;
+    let frame = decode_frame(&bytes)?;
+    Ok((send, recv, frame.session_epoch, frame.message))
+}
+
+/// Client-side request/response: open a bi stream, send one message, finish
+/// the send side and read the single reply frame.
+pub async fn request(
+    conn: &Connection,
+    session_epoch: u64,
+    msg: &Message,
+) -> Result<(u64, Message), NetworkingError> {
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| NetworkingError::Stream(format!("open_bi: {e}")))?;
+    write_frame_to_stream(&mut send, session_epoch, msg).await?;
+    let bytes = recv
+        .read_to_end(MAX_STREAM_FRAME)
+        .await
+        .map_err(|e| NetworkingError::Stream(format!("read_to_end reply: {e}")))?;
+    let frame = decode_frame(&bytes)?;
+    Ok((frame.session_epoch, frame.message))
+}
+
 /// Send a QUIC DATAGRAM (lossy, for video/audio).
 pub fn send_datagram(conn: &Connection, payload: &[u8]) -> Result<(), NetworkingError> {
     conn.send_datagram(Bytes::copy_from_slice(payload))

@@ -17,6 +17,8 @@ pub mod window;
 use core::ffi::c_void;
 use ffi::*;
 
+pub use ffi::OS_BUILD_WDA_EXCLUDEFROMCAPTURE;
+
 pub type Hwnd = ffi::Hwnd;
 
 /// Configuration for [`apply_overlay_styles`].
@@ -134,11 +136,9 @@ pub fn apply_overlay_styles(hwnd: Hwnd, config: &OverlayConfig) -> Result<(), Ov
     ensure_window(hwnd)?;
     let mut ex = get_ex_style(hwnd)?;
 
-    if config.topmost {
-        ex |= WS_EX_TOPMOST;
-    } else {
-        ex &= !WS_EX_TOPMOST;
-    }
+    // `WS_EX_TOPMOST` is not settable through SetWindowLongPtrW (Windows
+    // ignores it there); topmost ordering is owned by SetWindowPos below.
+    ex &= !WS_EX_TOPMOST;
     if config.tool_window {
         ex |= WS_EX_TOOLWINDOW;
     } else {
@@ -154,9 +154,10 @@ pub fn apply_overlay_styles(hwnd: Hwnd, config: &OverlayConfig) -> Result<(), Ov
 
     set_ex_style_checked(hwnd, ex)?;
 
-    // Re-assert topmost ordering via SetWindowPos.
+    // Assert topmost ordering via SetWindowPos (HWND_TOPMOST / HWND_NOTOPMOST),
+    // then verify the resulting extended style bit.
     let insert_after: isize = if config.topmost { -1 } else { -2 }; // HWND_TOPMOST / HWND_NOTOPMOST
-    unsafe {
+    let z_ok = unsafe {
         SetWindowPos(
             hwnd as *mut c_void,
             insert_after as *mut c_void,
@@ -165,7 +166,16 @@ pub fn apply_overlay_styles(hwnd: Hwnd, config: &OverlayConfig) -> Result<(), Ov
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        )
+    };
+    if z_ok == 0 {
+        return Err(OverlayError::last("SetWindowPos(topmost)"));
+    }
+    let actual = get_ex_style(hwnd)?;
+    let want_topmost = config.topmost;
+    let is_topmost = (actual & WS_EX_TOPMOST) != 0;
+    if want_topmost != is_topmost {
+        return Err(OverlayError::last("verify WS_EX_TOPMOST"));
     }
 
     set_opacity(hwnd, config.initial_alpha)?;

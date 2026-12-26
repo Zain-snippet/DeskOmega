@@ -8,7 +8,11 @@ use crate::error::NetworkingError;
 use crate::quic::{client_config_insecure, install_crypto_provider};
 use protocol::{Reader, Writer};
 use quinn::{Connection, Endpoint};
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex};
 
 /// Hard cap for an opaque relayed payload.
 pub const MAX_RELAY_PAYLOAD: usize = 64 * 1024;
@@ -88,6 +92,20 @@ impl RelayClient {
             .map_err(|e| NetworkingError::Relay(format!("connect: {e}")))?
             .await
             .map_err(|e| NetworkingError::Relay(format!("handshake: {e}")))?;
+        // Register the session tag with the relay via an empty opaque payload.
+        let register = RelayPacket {
+            session_tag,
+            payload: Vec::new(),
+        }
+        .encode()?;
+        let (mut send, _recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NetworkingError::Relay(format!("register open_bi: {e}")))?;
+        send.write_all(&register)
+            .await
+            .map_err(|e| NetworkingError::Relay(format!("register write: {e}")))?;
+        let _ = send.finish();
         Ok(Self {
             endpoint,
             conn,
@@ -141,9 +159,142 @@ impl RelayClient {
     }
 }
 
+/// Read one opaque [`RelayPacket`] sent on a fresh bi-directional stream by a
+/// relay client.
+pub async fn read_relay_packet(conn: &Connection) -> Result<RelayPacket, NetworkingError> {
+    let (_send, mut recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| NetworkingError::Relay(format!("accept_bi: {e}")))?;
+    let bytes = recv
+        .read_to_end(4 + 16 + MAX_RELAY_PAYLOAD)
+        .await
+        .map_err(|e| NetworkingError::Relay(format!("read: {e}")))?;
+    RelayPacket::decode(&bytes)
+}
+
+/// Forward one opaque [`RelayPacket`] to a client on a fresh bi-directional
+/// stream. The relay never inspects or modifies `packet.payload`.
+pub async fn write_relay_packet(
+    conn: &Connection,
+    packet: &RelayPacket,
+) -> Result<(), NetworkingError> {
+    let bytes = packet.encode()?;
+    let (mut send, _recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| NetworkingError::Relay(format!("open_bi: {e}")))?;
+    send.write_all(&bytes)
+        .await
+        .map_err(|e| NetworkingError::Relay(format!("write: {e}")))?;
+    let _ = send.finish();
+    Ok(())
+}
+
+type RouteEntry = (u64, mpsc::Sender<RelayPacket>);
+
+/// Opaque relay hub: tracks connections per 16-byte session tag and forwards
+/// each bounded [`RelayPacket`] verbatim to every *other* connection with the
+/// same tag. Empty payloads are treated as registration probes and are not
+/// forwarded.
+#[derive(Default)]
+pub struct RelayHub {
+    next_conn_id: AtomicU64,
+    routes: Mutex<HashMap<[u8; 16], Vec<RouteEntry>>>,
+}
+
+impl RelayHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Serve one accepted relay-client connection until it disconnects.
+    pub async fn serve_connection(self: &Arc<Self>, conn: Connection) {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::channel::<RelayPacket>(64);
+        let writer_conn = conn.clone();
+        let writer = tokio::spawn(async move {
+            while let Some(packet) = rx.recv().await {
+                if write_relay_packet(&writer_conn, &packet).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut registered_tag: Option<[u8; 16]> = None;
+        loop {
+            let packet = match read_relay_packet(&conn).await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            let tag = packet.session_tag;
+            if registered_tag != Some(tag) {
+                if let Some(old) = registered_tag.take() {
+                    self.remove_route(old, conn_id).await;
+                }
+                let mut routes = self.routes.lock().await;
+                routes.entry(tag).or_default().push((conn_id, tx.clone()));
+                drop(routes);
+                registered_tag = Some(tag);
+            }
+            if packet.payload.is_empty() {
+                continue; // registration probe only
+            }
+            let routes = self.routes.lock().await;
+            if let Some(peers) = routes.get(&tag) {
+                for (peer_id, peer_tx) in peers {
+                    if *peer_id != conn_id {
+                        let _ = peer_tx.try_send(packet.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(tag) = registered_tag {
+            self.remove_route(tag, conn_id).await;
+        }
+        drop(tx);
+        // Closing the connection unblocks any writer waiting on open_bi.
+        conn.close(quinn::VarInt::from_u32(0), b"relay-bye");
+        let _ = writer.await;
+    }
+
+    async fn remove_route(&self, tag: [u8; 16], conn_id: u64) {
+        let mut routes = self.routes.lock().await;
+        if let Some(peers) = routes.get_mut(&tag) {
+            peers.retain(|(id, _)| *id != conn_id);
+            if peers.is_empty() {
+                routes.remove(&tag);
+            }
+        }
+    }
+
+    /// Number of connections currently registered for `tag` (diagnostics/tests).
+    pub async fn route_count(&self, tag: &[u8; 16]) -> usize {
+        self.routes
+            .lock()
+            .await
+            .get(tag)
+            .map(|v| v.len())
+            .unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_hub_empty_initially() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let hub = RelayHub::new();
+            assert_eq!(hub.route_count(&[0u8; 16]).await, 0);
+        });
+    }
 
     #[test]
     fn relay_packet_roundtrip() {

@@ -1,0 +1,10 @@
+[package]
+name = "system_service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega user-mode service skeleton with ACL'd control pipe"
+
+[dependencies]
+ipc = { path = "../../crates/ipc" }
+telemetry = { path = "../../crates/telemetry" }

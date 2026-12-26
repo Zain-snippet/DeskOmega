@@ -1,0 +1,6 @@
+[package]
+name = "file_transfer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega file transfer chunking, bounded manifest and integrity verification"

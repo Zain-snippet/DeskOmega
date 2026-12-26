@@ -1,0 +1,19 @@
+[package]
+name = "agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega agent: capability-gated QUIC endpoint, hardware probes and ACL'd control pipe"
+
+[dependencies]
+protocol = { path = "../../crates/protocol" }
+security = { path = "../../crates/security" }
+networking = { path = "../../crates/networking" }
+capture = { path = "../../crates/capture" }
+encoder = { path = "../../crates/encoder" }
+input = { path = "../../crates/input" }
+overlay_win32 = { path = "../../crates/overlay_win32" }
+ipc = { path = "../../crates/ipc" }
+telemetry = { path = "../../crates/telemetry" }
+quinn = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }

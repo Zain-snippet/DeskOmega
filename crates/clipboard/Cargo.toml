@@ -1,0 +1,6 @@
+[package]
+name = "clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega clipboard synchronization: bounded UTF-8 payload and Win32 sequence monitor"

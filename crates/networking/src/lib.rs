@@ -6,8 +6,10 @@ pub mod relay;
 
 pub use error::NetworkingError;
 pub use quic::{
-    client_config_insecure, install_crypto_provider, recv_datagram, recv_message,
-    read_frame_from_stream, self_signed, send_datagram, send_message, server_config,
-    write_frame_to_stream, QuicClient, QuicServer,
+    accept_message, client_config_insecure, install_crypto_provider, recv_datagram,
+    recv_message, read_frame_from_stream, request, self_signed, send_datagram, send_message,
+    server_config, write_frame_to_stream, QuicClient, QuicServer,
 };
-pub use relay::{RelayClient, RelayPacket, MAX_RELAY_PAYLOAD};
+pub use relay::{
+    read_relay_packet, write_relay_packet, RelayClient, RelayHub, RelayPacket, MAX_RELAY_PAYLOAD,
+};

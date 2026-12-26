@@ -1,6 +1,24 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/security", "crates/overlay_win32", "crates/networking", "crates/capture", "crates/encoder", "crates/input", "crates/ipc"]
+members = [
+    "crates/protocol",
+    "crates/security",
+    "crates/overlay_win32",
+    "crates/networking",
+    "crates/capture",
+    "crates/encoder",
+    "crates/input",
+    "crates/ipc",
+    "crates/audio",
+    "crates/clipboard",
+    "crates/file_transfer",
+    "crates/telemetry",
+    "apps/viewer",
+    "apps/agent",
+    "apps/relay_server",
+    "apps/system_service",
+    "apps/privileged_helper",
+]
 
 [workspace.package]
 version = "0.1.0"
