@@ -518,3 +518,16 @@ Design and implementation of WASAPI audio capture/playback with Opus encoding, c
   - Printer tests (`cargo test -p virtual_printer`): 3 passed / 0 failed - `spool_writes_verified_bounded_document`, `spool_rejects_bad_names_checksum_size_and_avoids_overwrite`, `capture_and_processed_spool_helpers`.
 - **Build and workspace verification:** `cargo build -p agent -p viewer` succeeds; `cargo test --workspace` exit 0: **213 passed / 0 failed** (46 groups).
 - **Known limits:** the tunnel is an isolated grant-gated TCP forwarder (not a full VPN), loopback-only unless explicitly allowed; both endpoints enforce `Capability::TcpTunnel`; virtual printer redirection is bounded to `MAX_PRINT_JOB_BYTES` / `MAX_PRINT_DOCUMENT_BYTES` and gated by `Capability::FileTransfer`; no physical printer hardware is exercised (spool-file verification only).
+
+### Continuation verification (2026-12-27)
+
+The earlier phase results above are historical snapshots. The new service, lint, Windows packaging, and CI/fuzz workflow slices were pushed as `c0317f6`, `e3fdeb3`, `c29caa1`, and `9e89c59`. Fresh verification after that work:
+
+- `cargo fmt --all -- --check` and fuzz-manifest formatting check passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed cleanly.
+- `cargo test --workspace --all-targets` and `cargo test --workspace` passed; **224 tests passed, 0 failed**.
+- `cargo build --workspace --release` passed.
+- `packaging/windows/Build-Release.ps1` built and packaged the three release executables. The ZIP was expanded, required contents checked, internal binary hashes listed, and the `.sha256` sidecar verified against the archive.
+- PowerShell AST parsing passed for both Windows packaging scripts. Git for Windows Bash `-n` syntax validation passed for `fuzz/run-campaign.sh`.
+
+The installer was not run because elevated SCM/file-system mutation is unavailable in this validation context. A coverage-guided campaign and GitHub Actions workflow run have not yet been observed. The supported-campaign runner and CI/release workflows are documented in their own files. No new two-machine or cross-network testing was performed; continue to defer both until renewed instruction. Virtual-printer functionality is verified spool-file redirection only, not printer-driver support.

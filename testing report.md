@@ -88,4 +88,40 @@ This is a workstream status, not a claim that the product is release-ready:
 - `2cb1575 fix: resolve fuzz linking errors by ensuring consistent sanitizer symbol availability`
 - `f31a8d0 fix(clipboard): retry transient Win32 contention and keep sessions alive on local apply failure`
 
-This report itself is intended to be committed as a separate documentation commit. No two-machine or cross-network tests were run for this report.
+This report itself was originally intended to be committed as a separate documentation commit. The continuation below supersedes the older “latest pushed code” and pending local verification statements where they conflict. No two-machine or cross-network tests were run for this report.
+
+## Continuation verification — 2026-12-27
+
+**Current pushed baseline:** `9e89c59 ci: add Windows checks and Linux fuzz campaigns`, after `c29caa1 feat(packaging): add Windows release installer`, `e3fdeb3 chore: format workspace and clear clippy warnings`, and `c0317f6 feat(service): manage startup recovery and graceful SCM shutdown`. The two feature/workflow slices are pushed; this report update remains to be committed separately.
+
+Fresh local checks on the Windows host:
+
+- `cargo fmt --all -- --check` and `cargo fmt --manifest-path fuzz/Cargo.toml -- --check`: passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed with no warnings.
+- `cargo test --workspace --all-targets`: passed, **224 passed / 0 failed**.
+- `cargo test --workspace`: passed, including doc-test groups (zero doc tests present).
+- `cargo build --workspace --release`: passed.
+- `Build-Release.ps1` under `powershell.exe -ExecutionPolicy Bypass`: built the release executables, created `DeskOmega-0.1.0-windows-x64.zip`, and generated a matching SHA-256 sidecar. The ZIP was expanded and checked for the required executables, installer, README, config templates and binary checksum manifest; the sidecar digest matched the archive.
+- PowerShell parser checks passed for both packaging scripts; `bash -n fuzz/run-campaign.sh` passed using Git for Windows Bash; `git diff --check` passed.
+
+The Windows installer was **not executed** because its install/uninstall path requires Administrator rights and mutates SCM state. No real coverage-guided campaign was run locally (the host's Windows MinGW/libFuzzer toolchain limitation remains); the new Ubuntu CI job has not yet run. Elevated service install/recovery/boot/reboot behavior remains unverified. The test run above is same-host validation only; two-machine LAN and cross-network tests remain deferred and must not be started without renewed instruction. Virtual-printer support remains spool-file redirection, not a Windows printer driver.
+
+### Current completion snapshot
+
+| Workstream | Current status |
+|---|---|
+| Workspace formatting, warnings and Clippy | Fresh checks pass; `-D warnings` clean |
+| Workspace tests and release build | Fresh local checks pass; 224 tests, full workspace release build |
+| Windows release packaging | Package and checksum verified; privileged installation/upgrade/uninstall not executed |
+| CI workflows | Added; GitHub Actions run not yet observed |
+| Coverage-guided fuzzing | Runner and CI job added; no local campaign run; await supported Ubuntu CI result |
+| SCM lifecycle/recovery and reboot | Code/tests present; privileged lifecycle and reboot checks outstanding |
+| Two-machine/cross-network | Deferred by instruction; not performed |
+
+## Additional commits pushed
+
+- `c0317f6 feat(service): manage startup recovery and graceful SCM shutdown`
+- `e3fdeb3 chore: format workspace and clear clippy warnings`
+- `c29caa1 feat(packaging): add Windows release installer`
+- `9e89c59 ci: add Windows checks and Linux fuzz campaigns`
+- This report continuation is being committed separately.
