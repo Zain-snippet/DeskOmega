@@ -315,19 +315,8 @@ fn unix_ms() -> u64 {
 /// Write clipboard text, retrying briefly when another process holds the
 /// clipboard open (Win32 clipboard contention is normal and transient).
 fn write_local_clipboard(text: &str) -> Result<(), String> {
-    let mut last = String::new();
-    for attempt in 0..8 {
-        match clipboard::write_clipboard_text(text) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last = e.to_string();
-                if attempt < 7 {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
-        }
-    }
-    Err(last)
+    clipboard::write_clipboard_text_with_retry(text, 20, Duration::from_millis(25))
+        .map_err(|e| e.to_string())
 }
 
 async fn feature_request(
@@ -1248,8 +1237,14 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                     if !changed {
                         continue;
                     }
-                    let text = match clipboard::read_clipboard_text() {
+                    let text = match clipboard::read_clipboard_text_with_retry(
+                        5,
+                        Duration::from_millis(20),
+                    ) {
                         Ok(t) => t,
+                        // Empty clipboard or non-text contents is a normal
+                        // state, not an error worth logging on every change.
+                        Err(clipboard::ClipboardError::Empty) => continue,
                         Err(e) => {
                             eprintln!("[agent] clipboard sync read skipped: {e}");
                             continue;
@@ -1274,7 +1269,7 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                     )
                     .await
                     {
-                        Ok(Message::Heartbeat { .. }) => {
+                        Ok(Message::Heartbeat { seq: 0 }) => {
                             let epoch_s = epoch.to_string();
                             let len_s = text.len().to_string();
                             audit2.record(
@@ -1288,6 +1283,27 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                             eprintln!(
                                 "[agent] clipboard synced to viewer (text_len={} bytes; contents not logged)",
                                 text.len()
+                            );
+                        }
+                        Ok(Message::Heartbeat { seq }) => {
+                            // Non-zero ack: the viewer accepted the message
+                            // under a valid grant but could not apply it to
+                            // its local clipboard. Keep the session running.
+                            let epoch_s = epoch.to_string();
+                            let len_s = text.len().to_string();
+                            audit2.record(
+                                "clipboard.rejected",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("text_len", len_s.as_str()),
+                                    ("granted", "true"),
+                                    ("applied", "false"),
+                                    ("reason", "viewer_local_apply_failed"),
+                                    ("ack_seq", seq.to_string().as_str()),
+                                ],
+                            );
+                            eprintln!(
+                                "[agent] clipboard not applied by viewer (ack seq={seq}); session continues"
                             );
                         }
                         Ok(Message::Goodbye { reason }) => {
@@ -1756,20 +1772,26 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                             reply = Message::Heartbeat { seq: 0 };
                             close = false;
                         } else {
+                            // Authorized but the local desktop clipboard could
+                            // not be updated (e.g. persistently held open by
+                            // another process). Report a non-zero ack so the
+                            // peer can audit it, but do not tear down the
+                            // remote session over a local clipboard failure.
                             policy.audit.record(
                                 "clipboard.rejected",
                                 &[
                                     ("session_epoch", epoch_s.as_str()),
                                     ("text_len", text_len.as_str()),
                                     ("granted", "true"),
+                                    ("applied", "false"),
                                     ("reason", apply_error.as_str()),
                                 ],
                             );
-                            eprintln!("[agent] clipboard local apply failed: {apply_error}");
-                            reply = Message::Goodbye {
-                                reason: GOODBYE_UNSUPPORTED,
-                            };
-                            close = true;
+                            eprintln!(
+                                "[agent] clipboard local apply failed (session continues): {apply_error}"
+                            );
+                            reply = Message::Heartbeat { seq: 1 };
+                            close = false;
                         }
                     }
                     Err(e) => {

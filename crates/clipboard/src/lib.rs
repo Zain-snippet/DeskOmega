@@ -6,6 +6,7 @@
 //! into/out of `HGLOBAL` memory with explicit size checks.
 
 use core::fmt;
+use std::time::Duration;
 
 pub const MAX_CLIPBOARD_TEXT: usize = 64 * 1024;
 
@@ -113,7 +114,9 @@ pub fn read_clipboard_text() -> Result<String, ClipboardError> {
     let _guard = open_clipboard()?;
     let handle = unsafe { raw::GetClipboardData(CF_UNICODETEXT) };
     if handle.is_null() {
-        return Err(ClipboardError::Win32("GetClipboardData"));
+        // A clipboard that holds no Unicode text (empty, or only bitmaps/files/
+        // other formats) is a normal no-text state, not an I/O failure.
+        return Err(ClipboardError::Empty);
     }
     let byte_len = unsafe { raw::GlobalSize(handle) };
     if byte_len == 0 {
@@ -188,6 +191,50 @@ pub fn write_clipboard_text(text: &str) -> Result<(), ClipboardError> {
     }
     // On success the clipboard owns h_global; it must not be freed here.
     Ok(())
+}
+
+/// Read the clipboard, retrying transient Win32 failures (another process
+/// holding the clipboard open is normal on Windows). `ClipboardError::Empty`
+/// is returned immediately: it means there is simply no Unicode text.
+pub fn read_clipboard_text_with_retry(
+    attempts: usize,
+    delay: Duration,
+) -> Result<String, ClipboardError> {
+    let attempts = attempts.max(1);
+    let mut last = ClipboardError::Empty;
+    for attempt in 0..attempts {
+        match read_clipboard_text() {
+            Ok(text) => return Ok(text),
+            Err(e @ ClipboardError::Empty) => return Err(e),
+            Err(e) => last = e,
+        }
+        if attempt + 1 < attempts && !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+    Err(last)
+}
+
+/// Write the clipboard, retrying transient Win32 failures with a bounded
+/// delay. Validation errors (`TooLarge`) are returned immediately.
+pub fn write_clipboard_text_with_retry(
+    text: &str,
+    attempts: usize,
+    delay: Duration,
+) -> Result<(), ClipboardError> {
+    validate_text(text)?;
+    let attempts = attempts.max(1);
+    let mut last = ClipboardError::Win32("write");
+    for attempt in 0..attempts {
+        match write_clipboard_text(text) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+        if attempt + 1 < attempts && !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+    Err(last)
 }
 
 /// Bounded UTF-8 clipboard text with explicit length-prefixed encoding.
@@ -424,17 +471,31 @@ mod tests {
         let _ = m.observe(seq);
     }
 
+    // Both live clipboard tests run against the one shared desktop clipboard;
+    // serialize them so they cannot observe each other's intermediate state.
+    static LIVE_CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn win32_read_write_fails_gracefully_without_desktop() {
+        let _guard = LIVE_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // On a real interactive desktop this may succeed; in a service/CI
         // session it returns a Win32 error. It must never panic or allocate
         // out of bounds.
-        let result = write_clipboard_text("deskomega clipboard self-test ✓");
+        let text = "deskomega clipboard self-test ✓";
+        let result = write_clipboard_text_with_retry(text, 8, Duration::from_millis(25));
         if result.is_ok() {
-            let read = read_clipboard_text().unwrap();
-            assert_eq!(read, "deskomega clipboard self-test ✓");
+            let read = read_clipboard_text_with_retry(8, Duration::from_millis(25)).unwrap();
+            assert_eq!(read, text);
         } else {
-            assert!(matches!(result.unwrap_err(), ClipboardError::Win32(_)));
+            assert!(
+                matches!(
+                    result.unwrap_err(),
+                    ClipboardError::Win32(_) | ClipboardError::Empty
+                ),
+                "unexpected error"
+            );
         }
     }
     #[test]
@@ -450,4 +511,38 @@ mod tests {
         assert!(g.is_suppressed("other", std::time::Duration::from_secs(5)));
     }
 
+    #[test]
+    fn retry_helpers_reject_oversize_without_touching_clipboard() {
+        let big = "a".repeat(MAX_CLIPBOARD_TEXT + 1);
+        assert!(matches!(
+            write_clipboard_text_with_retry(&big, 3, Duration::from_millis(1)).unwrap_err(),
+            ClipboardError::TooLarge { .. }
+        ));
+    }
+
+    #[test]
+    fn win32_retry_write_and_read_roundtrip() {
+        let _guard = LIVE_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Runs against the real desktop clipboard when one is available; in a
+        // headless service session the Win32 calls fail and must be surfaced
+        // as typed errors rather than panicking.
+        let first = "deskomega clipboard retry roundtrip ✓ 1";
+        match write_clipboard_text_with_retry(first, 8, Duration::from_millis(25)) {
+            Ok(()) => {
+                let read = read_clipboard_text_with_retry(8, Duration::from_millis(25)).unwrap();
+                assert_eq!(read, first);
+                // Second consecutive write exercises EmptyClipboard + realloc.
+                let second = "deskomega clipboard retry roundtrip ✓ 2";
+                write_clipboard_text_with_retry(second, 8, Duration::from_millis(25)).unwrap();
+                let read = read_clipboard_text_with_retry(8, Duration::from_millis(25)).unwrap();
+                assert_eq!(read, second);
+            }
+            Err(e) => assert!(
+                matches!(e, ClipboardError::Win32(_) | ClipboardError::Empty),
+                "unexpected error: {e:?}"
+            ),
+        }
+    }
 }

@@ -360,19 +360,8 @@ fn unix_ms() -> u64 {
 }
 
 fn write_local_clipboard(text: &str) -> Result<(), String> {
-    let mut last = String::new();
-    for attempt in 0..8 {
-        match clipboard::write_clipboard_text(text) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last = e.to_string();
-                if attempt < 7 {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
-        }
-    }
-    Err(last)
+    clipboard::write_clipboard_text_with_retry(text, 20, Duration::from_millis(25))
+        .map_err(|e| e.to_string())
 }
 
 unsafe extern "system" fn overlay_wndproc(
@@ -1297,8 +1286,12 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                     if !changed {
                         continue;
                     }
-                    let text = match clipboard::read_clipboard_text() {
+                    let text = match clipboard::read_clipboard_text_with_retry(
+                        5,
+                        Duration::from_millis(20),
+                    ) {
                         Ok(t) => t,
+                        Err(clipboard::ClipboardError::Empty) => continue,
                         Err(e) => {
                             eprintln!("[viewer] clipboard sync read skipped: {e}");
                             continue;
@@ -1322,7 +1315,7 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                     )
                     .await
                     {
-                        Ok(Ok((_, Message::Heartbeat { .. }))) => {
+                        Ok(Ok((_, Message::Heartbeat { seq: 0 }))) => {
                             let epoch_s = epoch.to_string();
                             let len_s = text.len().to_string();
                             sync_audit.record(
@@ -1336,6 +1329,24 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                             eprintln!(
                                 "[viewer] clipboard synced to agent (text_len={} bytes; contents not logged)",
                                 text.len()
+                            );
+                        }
+                        Ok(Ok((_, Message::Heartbeat { seq }))) => {
+                            let epoch_s = epoch.to_string();
+                            let len_s = text.len().to_string();
+                            sync_audit.record(
+                                "clipboard.rejected",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("text_len", len_s.as_str()),
+                                    ("granted", "true"),
+                                    ("applied", "false"),
+                                    ("reason", "agent_local_apply_failed"),
+                                    ("ack_seq", seq.to_string().as_str()),
+                                ],
+                            );
+                            eprintln!(
+                                "[viewer] clipboard not applied by agent (ack seq={seq}); session continues"
                             );
                         }
                         Ok(Ok((_, Message::Goodbye { reason }))) => {
@@ -2158,23 +2169,28 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                                 }
                                 match failure {
                                     Some(reason) => {
+                                        // Authorized but local clipboard apply
+                                        // failed: audit and report a non-zero
+                                        // ack, keep the session alive.
                                         audit.record(
                                             "clipboard.rejected",
                                             &[
                                                 ("session_epoch", epoch_s.as_str()),
                                                 ("text_len", len_s.as_str()),
                                                 ("granted", "true"),
+                                                ("applied", "false"),
                                                 ("reason", reason.as_str()),
                                             ],
                                         );
-                                        eprintln!("[viewer] clipboard local apply failed: {reason}");
+                                        eprintln!(
+                                            "[viewer] clipboard local apply failed (session continues): {reason}"
+                                        );
                                         let _ = networking::write_frame_to_stream(
                                             &mut send,
                                             epoch,
-                                            &Message::Goodbye { reason: 7 },
+                                            &Message::Heartbeat { seq: 1 },
                                         )
                                         .await;
-                                        return Err(format!("clipboard apply failed: {reason}"));
                                     }
                                     None => {
                                         audit.record(
