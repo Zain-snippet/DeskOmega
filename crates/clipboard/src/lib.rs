@@ -5,7 +5,6 @@
 //! text is exchanged as null-terminated UTF-16 (`CF_UNICODETEXT`) and copied
 //! into/out of `HGLOBAL` memory with explicit size checks.
 
-use core::ffi::c_void;
 use core::fmt;
 
 pub const MAX_CLIPBOARD_TEXT: usize = 64 * 1024;

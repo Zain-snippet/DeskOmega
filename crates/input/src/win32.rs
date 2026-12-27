@@ -233,6 +233,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 fn input_struct_size() -> usize {
     core::mem::size_of::<raw::Input>()
 }

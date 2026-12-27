@@ -31,6 +31,7 @@
 use capture::{enumerate_monitors, probe_dxgi, CaptureError, DxgiCapture, FrameCapture};
 use chat::dispatch_chat_text;
 use encoder::{Codec, MftEncoder, RawFrame, VideoEncoder};
+use file_transfer::{FileManifest, TransferQuota, TransferReceiver};
 use input::{InputDispatcher, InputError, InputSink, Win32InputSink};
 use ipc::service::{
     self, AgentRegistration, Heartbeat, Registered, ServiceRequest, HeartbeatAck,
@@ -332,19 +333,25 @@ struct Policy {
     audit: Arc<AuditLog>,
     /// Shared lockout state for unattended password authentication.
     auth_limiter: Arc<Mutex<AuthLimiter>>,
+    /// Destination directory for grant-gated incoming file transfers.
+    receive_dir: PathBuf,
+}
+
+fn goodbye_reason_security(err: &SecurityError) -> u16 {
+    match err {
+        SecurityError::PermissionDenied(_) => GOODBYE_PERMISSION,
+        SecurityError::EpochMismatch { .. } => GOODBYE_EPOCH,
+        SecurityError::GrantExpired { .. }
+        | SecurityError::GrantNotYetValid { .. }
+        | SecurityError::InvalidGrant(_)
+        | SecurityError::Crypto(_) => GOODBYE_GRANT_INVALID,
+    }
 }
 
 fn goodbye_reason(err: &InputError) -> u16 {
     match err {
-        InputError::Security(SecurityError::PermissionDenied(_)) => GOODBYE_PERMISSION,
-        InputError::Security(
-            SecurityError::GrantExpired { .. }
-            | SecurityError::GrantNotYetValid { .. }
-            | SecurityError::InvalidGrant(_)
-            | SecurityError::Crypto(_),
-        ) => GOODBYE_GRANT_INVALID,
-        InputError::Security(SecurityError::EpochMismatch { .. })
-        | InputError::EpochMismatch { .. } => GOODBYE_EPOCH,
+        InputError::Security(e) => goodbye_reason_security(e),
+        InputError::EpochMismatch { .. } => GOODBYE_EPOCH,
         InputError::StaleSequence { .. } => GOODBYE_STALE_SEQ,
         InputError::UnsupportedMessage(_) => GOODBYE_UNSUPPORTED,
         InputError::SendFailed(_) | InputError::Sink(_) | InputError::ClipboardError(_) => GOODBYE_UNSUPPORTED,
@@ -835,6 +842,9 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     let mut input_revoked = false;
     let mut seen_revocation = issued_generation;
     let mut seen_release = policy.signals.release_generation();
+    let mut file_receiver: Option<TransferReceiver> = None;
+    let mut file_transfer_id: Option<u32> = None;
+    let mut file_quota = TransferQuota::default();
     loop {
         enum ControlEvent {
             Message(Result<(quinn::SendStream, quinn::RecvStream, u64, Message), networking::NetworkingError>),
@@ -1010,6 +1020,272 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                         close = true;
                     }
                 }
+            }
+            Message::FileOffer {
+                transfer_id,
+                ref name,
+                total_len,
+                chunk_size,
+                chunk_count,
+                checksum,
+            } => {
+                let epoch_s = grant.session_epoch().to_string();
+                let tid_s = transfer_id.to_string();
+                let total_s = total_len.to_string();
+                match grant.require(now, frame_epoch, security::Capability::FileTransfer) {
+                    Err(e) => {
+                        let reason = e.to_string();
+                        policy.audit.record(
+                            "file.offer_rejected",
+                            &[
+                                ("session_epoch", epoch_s.as_str()),
+                                ("transfer_id", tid_s.as_str()),
+                                ("granted", "false"),
+                                ("reason", reason.as_str()),
+                            ],
+                        );
+                        reply = Message::Goodbye {
+                            reason: goodbye_reason_security(&e),
+                        };
+                        close = true;
+                    }
+                    Ok(()) => {
+                        if file_receiver.is_some() {
+                            let reason = "another transfer is already active";
+                            policy.audit.record(
+                                "file.offer_rejected",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("transfer_id", tid_s.as_str()),
+                                    ("granted", "true"),
+                                    ("reason", reason),
+                                ],
+                            );
+                            reply = Message::FileResult {
+                                transfer_id,
+                                ok: false,
+                                detail: reason.into(),
+                            };
+                            close = false;
+                        } else {
+                            let manifest = FileManifest {
+                                name: name.clone(),
+                                total_len,
+                                chunk_size,
+                                chunk_count,
+                                checksum,
+                            };
+                            match TransferReceiver::begin(
+                                &policy.receive_dir,
+                                manifest,
+                                &file_quota,
+                                transfer_id,
+                            ) {
+                                Ok(rx) => {
+                                    file_receiver = Some(rx);
+                                    file_transfer_id = Some(transfer_id);
+                                    policy.audit.record(
+                                        "file.offer_accepted",
+                                        &[
+                                            ("session_epoch", epoch_s.as_str()),
+                                            ("transfer_id", tid_s.as_str()),
+                                            ("name", name.as_str()),
+                                            ("total_len", total_s.as_str()),
+                                            ("granted", "true"),
+                                        ],
+                                    );
+                                    reply = Message::FileResult {
+                                        transfer_id,
+                                        ok: true,
+                                        detail: "offer accepted".into(),
+                                    };
+                                    close = false;
+                                }
+                                Err(e) => {
+                                    let reason = e.to_string();
+                                    policy.audit.record(
+                                        "file.offer_rejected",
+                                        &[
+                                            ("session_epoch", epoch_s.as_str()),
+                                            ("transfer_id", tid_s.as_str()),
+                                            ("name", name.as_str()),
+                                            ("granted", "true"),
+                                            ("reason", reason.as_str()),
+                                        ],
+                                    );
+                                    reply = Message::FileResult {
+                                        transfer_id,
+                                        ok: false,
+                                        detail: reason,
+                                    };
+                                    close = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Message::FileChunk {
+                transfer_id,
+                index,
+                ref data,
+            } => {
+                let epoch_s = grant.session_epoch().to_string();
+                let tid_s = transfer_id.to_string();
+                let index_s = index.to_string();
+                match grant.require(now, frame_epoch, security::Capability::FileTransfer) {
+                    Err(e) => {
+                        let reason = e.to_string();
+                        policy.audit.record(
+                            "file.chunk_rejected",
+                            &[
+                                ("session_epoch", epoch_s.as_str()),
+                                ("transfer_id", tid_s.as_str()),
+                                ("index", index_s.as_str()),
+                                ("granted", "false"),
+                                ("reason", reason.as_str()),
+                            ],
+                        );
+                        reply = Message::Goodbye {
+                            reason: goodbye_reason_security(&e),
+                        };
+                        close = true;
+                    }
+                    Ok(()) => {
+                        let rejected = if file_transfer_id != Some(transfer_id) {
+                            Some("no matching active transfer".to_string())
+                        } else {
+                            match file_receiver.as_mut() {
+                                Some(rx) => rx.push_chunk(index, data).err().map(|e| e.to_string()),
+                                None => Some("no matching active transfer".to_string()),
+                            }
+                        };
+                        match rejected {
+                            None => {
+                                reply = Message::FileResult {
+                                    transfer_id,
+                                    ok: true,
+                                    detail: String::new(),
+                                };
+                                close = false;
+                            }
+                            Some(reason) => {
+                                if file_transfer_id == Some(transfer_id) {
+                                    if let Some(rx) = file_receiver.take() {
+                                        rx.abort();
+                                    }
+                                    file_transfer_id = None;
+                                }
+                                policy.audit.record(
+                                    "file.chunk_rejected",
+                                    &[
+                                        ("session_epoch", epoch_s.as_str()),
+                                        ("transfer_id", tid_s.as_str()),
+                                        ("index", index_s.as_str()),
+                                        ("granted", "true"),
+                                        ("reason", reason.as_str()),
+                                    ],
+                                );
+                                reply = Message::FileResult {
+                                    transfer_id,
+                                    ok: false,
+                                    detail: reason,
+                                };
+                                close = false;
+                            }
+                        }
+                    }
+                }
+            }
+            Message::FileComplete { transfer_id } => {
+                let epoch_s = grant.session_epoch().to_string();
+                let tid_s = transfer_id.to_string();
+                match grant.require(now, frame_epoch, security::Capability::FileTransfer) {
+                    Err(e) => {
+                        let reason = e.to_string();
+                        policy.audit.record(
+                            "file.complete_rejected",
+                            &[
+                                ("session_epoch", epoch_s.as_str()),
+                                ("transfer_id", tid_s.as_str()),
+                                ("granted", "false"),
+                                ("reason", reason.as_str()),
+                            ],
+                        );
+                        reply = Message::Goodbye {
+                            reason: goodbye_reason_security(&e),
+                        };
+                        close = true;
+                    }
+                    Ok(()) => {
+                        if file_transfer_id != Some(transfer_id) || file_receiver.is_none() {
+                            let reason = "no matching active transfer";
+                            policy.audit.record(
+                                "file.complete_rejected",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("transfer_id", tid_s.as_str()),
+                                    ("granted", "true"),
+                                    ("reason", reason),
+                                ],
+                            );
+                            reply = Message::FileResult {
+                                transfer_id,
+                                ok: false,
+                                detail: reason.into(),
+                            };
+                            close = false;
+                        } else {
+                            let rx = file_receiver.take().expect("receiver checked above");
+                            file_transfer_id = None;
+                            match rx.finish(&mut file_quota) {
+                                Ok(done) => {
+                                    let total_s = done.total_len.to_string();
+                                    let checksum_s = format!("{:016x}", done.checksum);
+                                    policy.audit.record(
+                                        "file.completed",
+                                        &[
+                                            ("session_epoch", epoch_s.as_str()),
+                                            ("transfer_id", tid_s.as_str()),
+                                            ("name", done.name.as_str()),
+                                            ("total_len", total_s.as_str()),
+                                            ("checksum", checksum_s.as_str()),
+                                            ("granted", "true"),
+                                        ],
+                                    );
+                                    reply = Message::FileResult {
+                                        transfer_id,
+                                        ok: true,
+                                        detail: format!("stored as {}", done.name),
+                                    };
+                                    close = false;
+                                }
+                                Err(e) => {
+                                    let reason = e.to_string();
+                                    policy.audit.record(
+                                        "file.complete_failed",
+                                        &[
+                                            ("session_epoch", epoch_s.as_str()),
+                                            ("transfer_id", tid_s.as_str()),
+                                            ("granted", "true"),
+                                            ("reason", reason.as_str()),
+                                        ],
+                                    );
+                                    reply = Message::FileResult {
+                                        transfer_id,
+                                        ok: false,
+                                        detail: reason,
+                                    };
+                                    close = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Message::FileResult { .. } => {
+                reply = Message::Heartbeat { seq: 0 };
+                close = false;
             }
             Message::ChatText { ref text } => {
                 match dispatch_chat_text(&grant, now, frame_epoch, 0, text, &policy.audit) {
@@ -1481,6 +1757,8 @@ struct Config {
     allow_clipboard: bool,
     allow_file_transfer: bool,
     allow_tunnel: bool,
+    /// Destination directory for incoming file transfers.
+    receive_dir: Option<PathBuf>,
     grant_ttl_ms: u64,
     register_with_service: bool,
     /// DPAPI-protected Ed25519 identity file (default `%LOCALAPPDATA%\\DeskOmega\\agent-identity.bin`).
@@ -1555,6 +1833,7 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
         allow_clipboard: false,
         allow_file_transfer: false,
         allow_tunnel: false,
+        receive_dir: None,
         grant_ttl_ms: DEFAULT_GRANT_TTL_MS,
         register_with_service: true,
         identity_path: None,
@@ -1580,6 +1859,11 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
             "--allow-clipboard" => cfg.allow_clipboard = true,
             "--allow-file-transfer" => cfg.allow_file_transfer = true,
             "--allow-tunnel" => cfg.allow_tunnel = true,
+            "--receive-dir" => {
+                i += 1;
+                let value = args.get(i).ok_or("--receive-dir requires a directory")?;
+                cfg.receive_dir = Some(PathBuf::from(value));
+            }
             "--no-control-pipe" => cfg.control_pipe = false,
             "--no-service" => cfg.register_with_service = false,
             "--no-video" => cfg.no_video = true,
@@ -2369,6 +2653,16 @@ async fn main() {
 
     let signals = Arc::new(ControlSignals::new());
     let live_sink = cfg.allow_input && !cfg.dry_run_input;
+    let receive_dir = cfg.receive_dir.clone().unwrap_or_else(|| {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("DeskOmega").join("Received")
+    });
+    eprintln!(
+        "[agent] file transfer receive dir: {}",
+        receive_dir.display()
+    );
     let policy = Arc::new(Policy {
         identity,
         permissions,
@@ -2384,6 +2678,7 @@ async fn main() {
         unattended,
         audit: Arc::new(audit_log),
         auth_limiter: Arc::new(Mutex::new(AuthLimiter::default())),
+        receive_dir,
     });
     eprintln!(
         "[agent] grant policy: permissions=0x{:02X} codec={} fps={} video={} ttl={}s",

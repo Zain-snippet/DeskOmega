@@ -10,6 +10,7 @@ dependencies = [
  "chat",
  "decoder",
  "encoder",
+ "file_transfer",
  "input",
  "ipc",
  "networking",

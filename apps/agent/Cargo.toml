@@ -14,6 +14,7 @@ encoder = { path = "../../crates/encoder" }
 decoder = { path = "../../crates/decoder" }
 input = { path = "../../crates/input" }
 chat = { path = "../../crates/chat" }
+file_transfer = { path = "../../crates/file_transfer" }
 overlay_win32 = { path = "../../crates/overlay_win32" }
 ipc = { path = "../../crates/ipc" }
 telemetry = { path = "../../crates/telemetry" }
