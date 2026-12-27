@@ -40,4 +40,9 @@ impl InputSink for RecordingSink {
         self.events.push(RecordedEvent::MouseWheel { delta_y });
         Ok(())
     }
+
+    fn clipboard_text(&mut self, text: &str) -> Result<(), InputError> {
+        self.events.push(RecordedEvent::MouseWheel { delta_y: text.len() as i16 });
+        Ok(())
+    }
 }

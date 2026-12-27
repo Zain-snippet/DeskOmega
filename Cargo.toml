@@ -13,6 +13,7 @@ members = [
     "crates/audio",
     "crates/clipboard",
     "crates/file_transfer",
+    "crates/chat",
     "crates/telemetry",
     "apps/viewer",
     "apps/agent",

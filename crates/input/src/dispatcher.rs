@@ -154,6 +154,24 @@ impl<S: InputSink> InputDispatcher<S> {
         Ok(())
     }
 
+    /// Dispatch a clipboard text event after enforcing `clipboard_input`.
+    pub fn dispatch_clipboard_text(
+        &mut self,
+        grant: &SessionGrant,
+        now_ms: u64,
+        epoch: u64,
+        seq: u64,
+        text: &str,
+    ) -> Result<(), InputError> {
+        grant
+            .require(now_ms, epoch, Capability::ClipboardInput)
+            .map_err(InputError::Security)?;
+        self.check_sequence(seq, epoch)?;
+        self.sink.clipboard_text(text)?;
+        self.last_seq = seq;
+        Ok(())
+    }
+
     /// Convenience: dispatch a protocol input message with grant enforcement.
     pub fn handle_protocol_input(
         &mut self,

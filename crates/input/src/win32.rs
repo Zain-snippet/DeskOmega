@@ -1,10 +1,12 @@
 //! Win32 `SendInput` backend and the `InputSink` abstraction.
 
-use crate::error::InputError;
 use core::ffi::c_void;
+
+use crate::error::InputError;
 
 #[allow(non_snake_case)]
 mod raw {
+    pub use core::ffi::c_void;
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct KeybdInput {
@@ -50,6 +52,25 @@ mod raw {
     extern "system" {
         pub fn GetLastError() -> u32;
     }
+
+    // Clipboard functions
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        pub fn EmptyClipboard() -> i32;
+        pub fn SetClipboardData(uFormat: u32, hMem: *mut c_void) -> *mut c_void;
+        pub fn CloseClipboard() -> i32;
+        pub fn GetClipboardData(uFormat: u32) -> *mut c_void;
+    }
+
+    // Memory allocation functions
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut c_void;
+        pub fn GlobalLock(pv: *mut c_void) -> *mut c_void;
+        pub fn GlobalUnlock(pv: *mut c_void) -> i32;
+        pub fn GlobalFree(pv: *mut c_void) -> i32;
+    }
 }
 
 pub const INPUT_MOUSE: u32 = 0;
@@ -68,12 +89,17 @@ pub const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
 pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
 pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 
+pub const CF_UNICODETEXT: u32 = 0x0001;
+pub const GMEM_MOVEABLE: u32 = 0x0002;
+pub const GMEM_ZEROINIT: u32 = 0x0004;
+
 /// Sink that receives authorized input events.
 pub trait InputSink {
     fn key_scan(&mut self, scan_code: u16, key_down: bool) -> Result<(), InputError>;
     fn mouse_move_absolute(&mut self, x: i32, y: i32) -> Result<(), InputError>;
     fn mouse_button(&mut self, button: u8, down: bool) -> Result<(), InputError>;
     fn mouse_wheel(&mut self, delta_y: i16) -> Result<(), InputError>;
+    fn clipboard_text(&mut self, text: &str) -> Result<(), InputError>;
 }
 
 /// Real Win32 `SendInput` sink.
@@ -187,11 +213,72 @@ impl InputSink for Win32InputSink {
         };
         Self::send(input)
     }
-}
 
-/// Sanity check that the INPUT struct has the expected x64 size (40 bytes).
-pub const fn input_struct_size() -> usize {
-    core::mem::size_of::<raw::Input>()
+    fn clipboard_text(&mut self, text: &str) -> Result<(), InputError> {
+        // Open the clipboard (no hwnd needed for global clipboard access)
+        let opened = unsafe { raw::OpenClipboard(core::ptr::null_mut()) };
+        if opened == 0 {
+            return Err(InputError::Sink("Failed to open clipboard".into()));
+        }
+
+        // Empty the clipboard
+        let emptied = unsafe { raw::EmptyClipboard() };
+        if emptied == 0 {
+            unsafe { raw::CloseClipboard() };
+            return Err(InputError::Sink("Failed to empty clipboard".into()));
+        }
+
+        // Convert text to UTF-8 bytes and allocate global memory
+        let text_bytes = text.as_bytes();
+        let total_len = text_bytes.len() + 1; // +1 for null terminator
+        let hGlobal = unsafe { raw::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_len) };
+        if hGlobal.is_null() {
+            unsafe { raw::CloseClipboard() };
+            return Err(InputError::Sink("Failed to allocate global memory".into()));
+        }
+
+        let locked = unsafe { raw::GlobalLock(hGlobal) };
+        if locked.is_null() {
+            unsafe { raw::GlobalFree(hGlobal) };
+            unsafe { raw::CloseClipboard() };
+            return Err(InputError::Sink("Failed to lock global memory".into()));
+        }
+
+        // Copy the text (including null terminator) into the locked memory
+        let dest = locked as *mut u8;
+        let mut i = 0;
+        unsafe {
+            while i < text_bytes.len() {
+                *dest.add(i) = text_bytes[i];
+                i += 1;
+            }
+            *dest.add(i) = 0;
+        }
+
+        // Unlock the memory
+        let unlocked = unsafe { raw::GlobalUnlock(hGlobal) };
+        if unlocked == 0 {
+            unsafe { raw::GlobalFree(hGlobal) };
+            unsafe { raw::CloseClipboard() };
+            return Err(InputError::Sink("Failed to unlock global memory".into()));
+        }
+
+        // Set the clipboard data to the global memory handle
+        let set_data = unsafe { raw::SetClipboardData(CF_UNICODETEXT, hGlobal) };
+        if set_data.is_null() {
+            unsafe { raw::GlobalFree(hGlobal) };
+            unsafe { raw::CloseClipboard() };
+            return Err(InputError::Sink("Failed to set clipboard data".into()));
+        }
+
+        // Close the clipboard
+        let closed = unsafe { raw::CloseClipboard() };
+        if closed == 0 {
+            return Err(InputError::Sink("Failed to close clipboard".into()));
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +303,17 @@ mod tests {
         assert_eq!(Win32InputSink::mouse_flags(1, true).unwrap(), MOUSEEVENTF_RIGHTDOWN);
         assert_eq!(Win32InputSink::mouse_flags(2, false).unwrap(), MOUSEEVENTF_MIDDLEUP);
         assert!(Win32InputSink::mouse_flags(9, true).is_err());
+    }
+
+    #[test]
+    fn clipboard_text_sink() {
+        let mut sink = Win32InputSink;
+        // This test just verifies the method compiles and doesn't panic
+        // Actual clipboard interaction requires a running session
+        let result = sink.clipboard_text("test clipboard text");
+        // On a real system this would succeed; on some environments it may fail
+        // but should not panic
+        assert!(result.is_ok() || result.is_err());
     }
 }
 

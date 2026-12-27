@@ -278,6 +278,28 @@ impl InputSink for AgentSink {
             }
         }
     }
+
+    fn clipboard_text(&mut self, text: &str) -> Result<(), InputError> {
+        match self {
+            AgentSink::DryRun => {
+                eprintln!(
+                    "[agent] authorized clipboard text (dry-run, len={})",
+                    text.len()
+                );
+                Ok(())
+            }
+            AgentSink::Live(sink) => {
+                let result = sink.clipboard_text(text);
+                if result.is_ok() {
+                    eprintln!(
+                        "[agent] live clipboard text (SendInput accepted, len={})",
+                        text.len()
+                    );
+                }
+                result
+            }
+        }
+    }
 }
 
 fn unix_ms() -> u64 {
@@ -324,7 +346,7 @@ fn goodbye_reason(err: &InputError) -> u16 {
         | InputError::EpochMismatch { .. } => GOODBYE_EPOCH,
         InputError::StaleSequence { .. } => GOODBYE_STALE_SEQ,
         InputError::UnsupportedMessage(_) => GOODBYE_UNSUPPORTED,
-        InputError::SendFailed(_) | InputError::Sink(_) => GOODBYE_UNSUPPORTED,
+        InputError::SendFailed(_) | InputError::Sink(_) | InputError::ClipboardError(_) => GOODBYE_UNSUPPORTED,
     }
 }
 
