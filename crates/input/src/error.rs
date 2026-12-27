@@ -1,6 +1,7 @@
 use core::fmt;
 use security::SecurityError;
 
+#[derive(Debug)]
 pub enum InputError {
     Security(SecurityError),
     StaleSequence { seq: u64, last_seq: u64 },
