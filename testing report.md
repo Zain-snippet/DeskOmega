@@ -92,7 +92,7 @@ This report itself was originally intended to be committed as a separate documen
 
 ## Continuation verification — 2026-12-27
 
-**Current pushed baseline:** `9e89c59 ci: add Windows checks and Linux fuzz campaigns`, after `c29caa1 feat(packaging): add Windows release installer`, `e3fdeb3 chore: format workspace and clear clippy warnings`, and `c0317f6 feat(service): manage startup recovery and graceful SCM shutdown`. The two feature/workflow slices are pushed; this report update remains to be committed separately.
+**Current pushed baseline:** `4b8bc1c fix(ipc): verify live pipe SID ACEs semantically`, after `14f8dd5 fix(ipc): scope Win32 links to Windows targets`, `9e89c59 ci: add Windows checks and Linux fuzz campaigns`, `c29caa1 feat(packaging): add Windows release installer`, `e3fdeb3 chore: format workspace and clear clippy warnings`, and `c0317f6 feat(service): manage startup recovery and graceful SCM shutdown`. This report update remains to be committed separately.
 
 Fresh local checks on the Windows host:
 
@@ -104,7 +104,20 @@ Fresh local checks on the Windows host:
 - `Build-Release.ps1` under `powershell.exe -ExecutionPolicy Bypass`: built the release executables, created `DeskOmega-0.1.0-windows-x64.zip`, and generated a matching SHA-256 sidecar. The ZIP was expanded and checked for the required executables, installer, README, config templates and binary checksum manifest; the sidecar digest matched the archive.
 - PowerShell parser checks passed for both packaging scripts; `bash -n fuzz/run-campaign.sh` passed using Git for Windows Bash; `git diff --check` passed.
 
-The Windows installer was **not executed** because its install/uninstall path requires Administrator rights and mutates SCM state. No real coverage-guided campaign was run locally (the host's Windows MinGW/libFuzzer toolchain limitation remains); the new Ubuntu CI job has not yet run. Elevated service install/recovery/boot/reboot behavior remains unverified. The test run above is same-host validation only; two-machine LAN and cross-network tests remain deferred and must not be started without renewed instruction. Virtual-printer support remains spool-file redirection, not a Windows printer driver.
+The Windows installer was **not executed** because its install/uninstall path requires Administrator rights and mutates SCM state. Elevated service install/recovery/boot/reboot behavior remains unverified. The test run above is same-host validation only; two-machine LAN and cross-network tests remain deferred and must not be started without renewed instruction. Virtual-printer support remains spool-file redirection, not a Windows printer driver.
+
+### CI failure diagnosis and successful rerun
+
+The first CI attempts exposed two independent root causes; neither test was removed or weakened:
+
+- **Linux fuzz smoke linker failure:** `ipc` declared unconditional `kernel32` and `advapi32` link libraries, so Linux parser-only consumers still asked the Linux linker for Windows system libraries. Commit `14f8dd5` made those link attributes Windows-target-only. `cargo test -p fuzz_smoke` then linked and ran successfully on Ubuntu.
+- **Windows live-DACL assertion:** the DACL contained the current user's SID, but Windows rendered that well-known SID in SDDL using the `LA` alias. A raw substring search for the concrete SID therefore failed despite the actual ACE being present. Commit `4b8bc1c` replaced the string-based check with enumeration of the live ACL's allowed ACEs and comparison of the actual SID value. The security assertion remains intact and now tests the semantic SID.
+
+GitHub Actions run [`52143191485`](https://github.com/Zain-snippet/DeskOmega/actions/runs/52143191485), on commit `4b8bc1cdda0f6f439bfd57ead48606ddba632566`, completed successfully:
+
+- Windows formatting, workspace tests, Clippy with warnings denied, release build, Windows release packaging, and artifact upload all passed.
+- Ubuntu deterministic fuzz smoke passed; all five 30-second coverage-guided campaigns passed: `protocol_frame`, `protocol_media`, `ipc_wire`, `ipc_service`, and `relay_packet`. Fuzz corpus/artifacts were uploaded.
+- The Windows ZIP and SHA-256 sidecar were uploaded as CI artifact `deskomega-windows-4b8bc1cdda0f6f439bfd57ead48606ddba632566`; fuzz artifacts were also uploaded.
 
 ### Current completion snapshot
 
@@ -113,8 +126,8 @@ The Windows installer was **not executed** because its install/uninstall path re
 | Workspace formatting, warnings and Clippy | Fresh checks pass; `-D warnings` clean |
 | Workspace tests and release build | Fresh local checks pass; 224 tests, full workspace release build |
 | Windows release packaging | Package and checksum verified; privileged installation/upgrade/uninstall not executed |
-| CI workflows | Added; GitHub Actions run not yet observed |
-| Coverage-guided fuzzing | Runner and CI job added; no local campaign run; await supported Ubuntu CI result |
+| CI workflows | GitHub Actions run `52143191485` passed on commit `4b8bc1c`; Windows checks, release packaging and Linux fuzz job green |
+| Coverage-guided fuzzing | All five 30-second Ubuntu campaigns and deterministic fuzz smoke passed in run `52143191485`; artifacts uploaded |
 | SCM lifecycle/recovery and reboot | Code/tests present; privileged lifecycle and reboot checks outstanding |
 | Two-machine/cross-network | Deferred by instruction; not performed |
 
@@ -124,4 +137,6 @@ The Windows installer was **not executed** because its install/uninstall path re
 - `e3fdeb3 chore: format workspace and clear clippy warnings`
 - `c29caa1 feat(packaging): add Windows release installer`
 - `9e89c59 ci: add Windows checks and Linux fuzz campaigns`
+- `14f8dd5 fix(ipc): scope Win32 links to Windows targets`
+- `4b8bc1c fix(ipc): verify live pipe SID ACEs semantically`
 - This report continuation is being committed separately.
