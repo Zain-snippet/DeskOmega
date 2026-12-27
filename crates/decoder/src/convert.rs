@@ -37,8 +37,8 @@ pub fn nv12_to_bgra(
         for col in 0..w {
             let c = (y_row[col] as i32 - 16).max(0) * 255;
             let y = (c + 109) / 219;
-            let cb = uv_row[(col & !1)] as i32 - 128;
-            let cr = uv_row[(col | 1)] as i32 - 128;
+            let cb = uv_row[col & !1] as i32 - 128;
+            let cr = uv_row[col | 1] as i32 - 128;
             // BT.709 limited-range inverse matrix (fixed point ×256).
             let r = (y * 256 + 403 * cr + 128) >> 8;
             let g = (y * 256 - 48 * cb - 120 * cr + 128) >> 8;
