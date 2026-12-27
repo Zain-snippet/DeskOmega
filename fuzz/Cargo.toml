@@ -1,0 +1,49 @@
+[package]
+name = "deskomega-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+protocol = { path = "../crates/protocol" }
+ipc = { path = "../crates/ipc" }
+networking = { path = "../crates/networking" }
+
+[[bin]]
+name = "protocol_frame"
+path = "fuzz_targets/protocol_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protocol_media"
+path = "fuzz_targets/protocol_media.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_wire"
+path = "fuzz_targets/ipc_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_service"
+path = "fuzz_targets/ipc_service.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_packet"
+path = "fuzz_targets/relay_packet.rs"
+test = false
+doc = false
+bench = false

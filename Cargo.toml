@@ -16,6 +16,7 @@ members = [
     "crates/chat",
     "crates/tunnel",
     "crates/virtual_printer",
+    "crates/bench",
     "crates/telemetry",
     "apps/viewer",
     "apps/agent",
@@ -25,7 +26,9 @@ members = [
     "tests/protocol_roundtrip",
     "tests/networking_loopback",
     "tests/overlay_smoke",
+    "tests/fuzz_smoke",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

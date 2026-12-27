@@ -269,6 +269,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
+name = "deskomega-bench"
+version = "0.1.0"
+dependencies = [
+ "capture",
+ "encoder",
+ "input",
+ "networking",
+ "protocol",
+ "quinn",
+ "security",
+ "tokio",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -367,6 +381,15 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "fuzz_smoke"
+version = "0.1.0"
+dependencies = [
+ "ipc",
+ "networking",
+ "protocol",
 ]
 
 [[package]]
