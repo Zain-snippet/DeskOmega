@@ -1,11 +1,29 @@
-//! Audio plane logic: a bounded Opus packet jitter buffer.
+//! Audio plane: Opus codec, bounded jitter buffer and WASAPI capture/playback.
 //!
 //! Audio uses lossy QUIC DATAGRAMs framed with `protocol::AudioHeader`
-//! (`seq`, `timestamp_us`, `opus_len`). Live WASAPI loopback capture is
-//! hardware-session dependent and intentionally isolated from this crate; the
-//! jitter buffer and bounds are pure logic and unit-tested.
+//! (`seq`, `timestamp_us`, `opus_len`). The codec (`codec`) and jitter buffer
+//! are pure Rust and unit-tested; `wasapi` (Windows only) integrates shared
+//! mode loopback/microphone capture and default-endpoint playback. Every
+//! packet is bounded by [`MAX_OPUS_PACKET`], and codec/device failures surface
+//! as `Result` errors rather than panics.
 
 use core::fmt;
+
+pub mod codec;
+pub mod playout;
+#[cfg(windows)]
+pub mod player;
+#[cfg(windows)]
+pub mod wasapi;
+
+pub use codec::{
+    AudioDecoder, AudioEncoder, AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
+};
+pub use playout::{AudioPlayout, JITTER_HOLD_MS, MAX_CONCEAL_FRAMES};
+#[cfg(windows)]
+pub use player::{AudioPlayer, PLAYBACK_QUEUE_FRAMES};
+#[cfg(windows)]
+pub use wasapi::{WasapiCapture, WasapiPlayback};
 
 /// Mirrors `protocol::MAX_AUDIO_PAYLOAD` (16 KiB per packet).
 pub const MAX_OPUS_PACKET: usize = 16 * 1024;
@@ -22,6 +40,9 @@ pub enum AudioError {
     PacketTooLarge { len: usize, max: usize },
     EmptyPacket,
     OutOfWindow { seq: u32, next_seq: u32 },
+    InvalidPcmLength { expected: usize, actual: usize },
+    Codec(String),
+    Wasapi(String),
 }
 
 impl fmt::Display for AudioError {
@@ -34,6 +55,11 @@ impl fmt::Display for AudioError {
             AudioError::OutOfWindow { seq, next_seq } => {
                 write!(f, "audio seq {seq} is behind next_seq {next_seq}")
             }
+            AudioError::InvalidPcmLength { expected, actual } => {
+                write!(f, "PCM frame length mismatch: expected {expected} samples, got {actual}")
+            }
+            AudioError::Codec(msg) => write!(f, "Opus codec error: {msg}"),
+            AudioError::Wasapi(msg) => write!(f, "WASAPI error: {msg}"),
         }
     }
 }

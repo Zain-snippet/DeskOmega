@@ -7,8 +7,8 @@ pub mod relay;
 
 pub use error::NetworkingError;
 pub use media::{
-    recv_video_datagram, send_video_frame, AssembledVideoFrame, ReassemblyError,
-    VideoReassembler,
+    recv_audio_datagram, recv_video_datagram, send_audio_packet, send_video_frame,
+    AssembledVideoFrame, ReassemblyError, VideoReassembler,
 };
 pub use quic::{
     accept_message, cert_sha256, client_config_pinned, hex_lower, install_crypto_provider,

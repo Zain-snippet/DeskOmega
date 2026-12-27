@@ -220,6 +220,24 @@ pub fn recv_video_datagram(bytes: &[u8]) -> Result<protocol::VideoDatagram, Netw
     decode_video_datagram(bytes).map_err(NetworkingError::Protocol)
 }
 
+/// Encode and send one Opus audio packet as a QUIC DATAGRAM.
+pub fn send_audio_packet(
+    conn: &Connection,
+    session_epoch: u64,
+    seq: u32,
+    timestamp_us: u64,
+    opus: &[u8],
+) -> Result<(), NetworkingError> {
+    let datagram = protocol::encode_audio_datagram(session_epoch, seq, timestamp_us, opus)?;
+    conn.send_datagram(bytes::Bytes::copy_from_slice(&datagram))
+        .map_err(|e| NetworkingError::Stream(format!("send_datagram(audio): {e}")))
+}
+
+/// Receive one QUIC DATAGRAM and decode it as an Opus audio packet.
+pub fn recv_audio_datagram(bytes: &[u8]) -> Result<protocol::AudioDatagram, NetworkingError> {
+    protocol::decode_audio_datagram(bytes).map_err(NetworkingError::Protocol)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

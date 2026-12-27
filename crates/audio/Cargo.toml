@@ -3,4 +3,16 @@ name = "audio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "DeskOmega audio packet jitter buffer (Opus-length bounded, reorder/dedupe/drop)"
+description = "DeskOmega audio plane: Opus codec, WASAPI capture/playback and bounded jitter buffer"
+
+[dependencies]
+opus1 = { version = "0.3", default-features = false, features = ["std", "heap"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
