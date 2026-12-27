@@ -4,6 +4,8 @@
 
 use tracing_subscriber::EnvFilter;
 
+pub mod audit;
+
 /// Default filter used when `RUST_LOG` is unset.
 pub const DEFAULT_FILTER: &str = "info";
 

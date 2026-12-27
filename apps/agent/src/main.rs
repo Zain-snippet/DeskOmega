@@ -31,6 +31,11 @@
 use capture::{enumerate_monitors, probe_dxgi, CaptureError, DxgiCapture, FrameCapture};
 use encoder::{Codec, MftEncoder, RawFrame, VideoEncoder};
 use input::{InputDispatcher, InputError, InputSink, Win32InputSink};
+use ipc::service::{
+    self, AgentRegistration, Heartbeat, Registered, ServiceRequest, HeartbeatAck,
+    CAP_CONTROL_PIPE, CAP_LIVE_INPUT, CAP_VIDEO,
+};
+use ipc::wire::WireStatus;
 use networking::{CertPin, QuicServer};
 use protocol::{Message, Permissions, PROTOCOL_VERSION};
 use quinn::Connection;
@@ -900,6 +905,221 @@ fn spawn_control_pipe(
     }))
 }
 
+const SERVICE_CONNECT_TIMEOUT_MS: u32 = 400;
+
+/// Metadata the agent registers with the Session 0 system service. Only typed,
+/// non-secret fields are sent; no media, credentials or input payloads.
+#[derive(Debug, Clone, Copy)]
+struct ServiceRegistrationInfo {
+    session_id: u32,
+    pid: u32,
+    listen_port: u16,
+    capabilities: u32,
+    grant_policy: u8,
+}
+
+fn agent_capabilities(video: bool, live_input: bool, control_pipe: bool) -> u32 {
+    let mut caps = 0u32;
+    if video {
+        caps |= CAP_VIDEO;
+    }
+    if live_input {
+        caps |= CAP_LIVE_INPUT;
+    }
+    if control_pipe {
+        caps |= CAP_CONTROL_PIPE;
+    }
+    caps
+}
+
+enum ServiceCallError {
+    Unreachable(String),
+    Rejected(WireStatus, String),
+    Protocol(String),
+}
+
+impl std::fmt::Display for ServiceCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServiceCallError::Unreachable(s) => write!(f, "service unreachable: {s}"),
+            ServiceCallError::Rejected(status, detail) => {
+                write!(f, "service rejected request: {} ({detail})", status.as_str())
+            }
+            ServiceCallError::Protocol(s) => write!(f, "service protocol error: {s}"),
+        }
+    }
+}
+
+/// Blocking client for the system service's narrow typed pipe. Runs on a
+/// dedicated std thread so the tokio QUIC runtime is never blocked by pipe IO.
+struct ServiceCallContext {
+    pipe_name: String,
+    own_pid: u32,
+    own_session: u32,
+    own_user_sid: String,
+    next_request_id: u32,
+}
+
+impl ServiceCallContext {
+    fn new(pipe_name: String) -> Self {
+        Self {
+            pipe_name,
+            own_pid: std::process::id(),
+            own_session: ipc::current_session_id(),
+            own_user_sid: ipc::current_user_sid_string().unwrap_or_default(),
+            next_request_id: 1,
+        }
+    }
+
+    fn call(
+        &mut self,
+        req: &ServiceRequest,
+    ) -> Result<ipc::wire::WireResponse, ServiceCallError> {
+        let mut conn = ipc::PipeConnection::connect(&self.pipe_name, SERVICE_CONNECT_TIMEOUT_MS)
+            .map_err(|e| ServiceCallError::Unreachable(e.to_string()))?;
+        // Verify the server end of the pipe is a legitimate service: either
+        // SYSTEM in Session 0 (deployed service) or another process of the
+        // same user/session (foreground dev mode).
+        let server = conn
+            .peer_identity()
+            .map_err(|e| ServiceCallError::Protocol(format!("peer identity: {e}")))?;
+        let system_service = server.session_id == 0 && server.user_sid.eq_ignore_ascii_case("S-1-5-18");
+        let foreground_service = server.pid != self.own_pid
+            && server.session_id == self.own_session
+            && !self.own_user_sid.is_empty()
+            && server.user_sid.eq_ignore_ascii_case(&self.own_user_sid);
+        if !system_service && !foreground_service {
+            return Err(ServiceCallError::Protocol(format!(
+                "unexpected service peer pid={} session={} sid={}",
+                server.pid, server.session_id, server.user_sid
+            )));
+        }
+        let payload = req
+            .to_payload()
+            .map_err(|e| ServiceCallError::Protocol(e.to_string()))?;
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        ipc::wire::send_request(&mut conn, req.op(), request_id, &payload)
+            .map_err(|e| ServiceCallError::Unreachable(e.to_string()))?;
+        let resp = ipc::wire::recv_response(&mut conn)
+            .map_err(|e| ServiceCallError::Unreachable(e.to_string()))?;
+        if resp.status != WireStatus::Ok {
+            let detail: String = String::from_utf8_lossy(&resp.payload)
+                .chars()
+                .take(120)
+                .collect();
+            return Err(ServiceCallError::Rejected(resp.status, detail));
+        }
+        Ok(resp)
+    }
+}
+
+/// Background registration + heartbeat thread. The agent remains fully
+/// functional standalone when no system service is running; it retries and
+/// registers as soon as the service pipe becomes available.
+fn spawn_service_registration_thread(
+    info: ServiceRegistrationInfo,
+    pipe_name: String,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("agent-service-registration".into())
+        .spawn(move || {
+            let mut ctx = ServiceCallContext::new(pipe_name);
+            let mut registered: Option<(u64, u32)> = None; // (registration_id, heartbeat_ms)
+            let mut last_logged: Option<String> = None;
+            let mut heartbeats = 0u64;
+            loop {
+                if let Some((registration_id, heartbeat_interval_ms)) = registered {
+                    std::thread::sleep(Duration::from_millis(
+                        heartbeat_interval_ms.max(1_000) as u64,
+                    ));
+                    let hb = ServiceRequest::Heartbeat(Heartbeat {
+                        registration_id,
+                        session_id: info.session_id,
+                        pid: info.pid,
+                    });
+                    match ctx.call(&hb) {
+                        Ok(resp) => match HeartbeatAck::from_payload(&resp.payload) {
+                            Ok(ack) => {
+                                heartbeats += 1;
+                                if heartbeats == 1 {
+                                    eprintln!(
+                                        "[agent] system_service heartbeat ok registration_id={registration_id} expires_in_ms={}",
+                                        ack.expires_in_ms
+                                    );
+                                }
+                                last_logged = None;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[agent] system_service returned malformed heartbeat ack: {e}; re-registering"
+                                );
+                                registered = None;
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!(
+                                "[agent] system_service heartbeat failed: {e}; re-registering"
+                            );
+                            registered = None;
+                        }
+                    }
+                    continue;
+                }
+
+                let req = ServiceRequest::RegisterAgent(AgentRegistration {
+                    session_id: info.session_id,
+                    pid: info.pid,
+                    agent_version: env!("CARGO_PKG_VERSION").into(),
+                    protocol_version: service::EXPECTED_PROTOCOL_VERSION,
+                    capabilities: info.capabilities,
+                    grant_policy: info.grant_policy,
+                    listen_port: info.listen_port,
+                });
+                match ctx.call(&req) {
+                    Ok(resp) => match Registered::from_payload(&resp.payload) {
+                        Ok(reg) => {
+                            eprintln!(
+                                "[agent] registered with system_service pipe={} registration_id={} ttl_ms={} heartbeat_interval_ms={} session_id={} pid={} listen_port={} grant_policy=0x{:02X}",
+                                ctx.pipe_name,
+                                reg.registration_id,
+                                reg.ttl_ms,
+                                reg.heartbeat_interval_ms,
+                                info.session_id,
+                                info.pid,
+                                info.listen_port,
+                                info.grant_policy
+                            );
+                            registered = Some((reg.registration_id, reg.heartbeat_interval_ms));
+                            last_logged = None;
+                        }
+                        Err(e) => {
+                            let msg = format!("malformed registration reply: {e}");
+                            if last_logged.as_deref() != Some(msg.as_str()) {
+                                eprintln!(
+                                    "[agent] system_service {msg} (retrying every 3s)"
+                                );
+                                last_logged = Some(msg);
+                            }
+                            std::thread::sleep(Duration::from_millis(3_000));
+                        }
+                    },
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if last_logged.as_deref() != Some(msg.as_str()) {
+                            eprintln!(
+                                "[agent] system_service registration unavailable: {msg} (standalone mode; retrying every 3s)"
+                            );
+                            last_logged = Some(msg);
+                        }
+                        std::thread::sleep(Duration::from_millis(3_000));
+                    }
+                }
+            }
+        })
+        .expect("spawn agent service registration thread")
+}
+
 struct Config {
     probe_only: bool,
     listen: SocketAddr,
@@ -916,6 +1136,7 @@ struct Config {
     allow_file_transfer: bool,
     allow_tunnel: bool,
     grant_ttl_ms: u64,
+    register_with_service: bool,
 }
 
 impl Config {
@@ -957,6 +1178,7 @@ fn parse_args() -> Result<Config, String> {
         allow_file_transfer: false,
         allow_tunnel: false,
         grant_ttl_ms: DEFAULT_GRANT_TTL_MS,
+        register_with_service: true,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -970,6 +1192,7 @@ fn parse_args() -> Result<Config, String> {
             "--allow-file-transfer" => cfg.allow_file_transfer = true,
             "--allow-tunnel" => cfg.allow_tunnel = true,
             "--no-control-pipe" => cfg.control_pipe = false,
+            "--no-service" => cfg.register_with_service = false,
             "--no-video" => cfg.no_video = true,
             "--listen" => {
                 i += 1;
@@ -1047,6 +1270,7 @@ fn print_help() {
     println!("DeskOmega agent");
     println!("USAGE:");
     println!("  agent [--listen <ip:port>] [--allow-input] [--dry-run-input] [--no-control-pipe]");
+    println!("        [--no-service]");
     println!("        [--codec auto|h264|hevc] [--fps <1-120>] [--bitrate <bps>]");
     println!("        [--no-video] [--cert-out <pinned-cert.der>] [--grant-ttl-sec <s>]");
     println!("        [--allow-audio] [--allow-clipboard] [--allow-file-transfer] [--allow-tunnel]");
@@ -1060,6 +1284,9 @@ fn print_help() {
     println!("dry-run logger while still granting input permission (for safe testing).");
     println!("Control pipe commands: ping, status, release (release held keys), revoke (drop");
     println!("input for all active sessions immediately; video keeps streaming).");
+    println!("By default the agent registers with the system_service pipe");
+    println!("\\\\.\\pipe\\deskomega-svc-service and heartbeats; pass --no-service to run");
+    println!("standalone without service registration.");
 }
 
 #[tokio::main]
@@ -1151,6 +1378,28 @@ async fn main() {
             "dry-run logger (pass --allow-input for live SendInput)"
         }
     );
+
+    let _service_thread = if cfg.register_with_service {
+        match ipc::service_pipe_name("service") {
+            Ok(pipe_name) => Some(spawn_service_registration_thread(
+                ServiceRegistrationInfo {
+                    session_id: ipc::current_session_id(),
+                    pid: std::process::id(),
+                    listen_port: local.port(),
+                    capabilities: agent_capabilities(!policy.no_video, live_sink, cfg.control_pipe),
+                    grant_policy: policy.permissions.bits(),
+                },
+                pipe_name,
+            )),
+            Err(e) => {
+                eprintln!("[agent] cannot resolve system_service pipe name: {e}");
+                None
+            }
+        }
+    } else {
+        eprintln!("[agent] system_service registration disabled (--no-service)");
+        None
+    };
 
     let _pipe_guard = if cfg.control_pipe {
         match spawn_control_pipe(signals.clone()) {

@@ -3,4 +3,8 @@ name = "privileged_helper"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "DeskOmega privileged helper skeleton (reports elevation status; performs no privileged action)"
+description = "DeskOmega privileged helper: typed, audited, read-only elevation and SCM query operations over an ACL'd pipe"
+
+[dependencies]
+ipc = { path = "../../crates/ipc" }
+telemetry = { path = "../../crates/telemetry" }
