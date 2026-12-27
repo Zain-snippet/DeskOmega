@@ -75,6 +75,7 @@ Workspace: virtual Cargo workspace, `resolver = "2"`, version `0.1.0`, edition 2
 | `relay_server` | Opaque QUIC relay. `--listen` default `0.0.0.0:4434`; accepts connections and runs `RelayHub::serve_connection`; only parses `RelayPacket` framing (bounded 64 KiB), never inspects/decrypts payloads. Dev self-signed cert; logs address and framing cap. |
 | `system_service` | Foreground user-mode service skeleton using the ACL'd control pipe. Default mode serves `ping`/`status`/`stop`; `--status` connects to the agent/control pipe and prints OK on `pong`; `--sddl` prints the resolved protected SDDL; no SCM registration is performed (elevation required; intentionally skeleton only). |
 | `privileged_helper` | Inert helper skeleton. `--check` reports token elevation using `OpenProcessToken` + `GetTokenInformation(TokenElevation)`; performs no installation, service, driver, or privileged actions. |
+| `deskomega` | Single user-facing Windows shell (`DeskOmega.exe`) that plays both UltraViewer roles on one machine: host panel ("Allow Remote Access") starts/stops the managed `agent.exe`, shows the connection ID + session passcode with copy/regenerate and an `--allow-input` toggle, reports `system_service` status over the ACL'd named pipe (Active / Not Installed), and exposes a disconnect/revoke button; viewer panel ("Control Remote PC") takes a remote address + optional credentials/relay and spawns/stops managed `viewer.exe`. Locates sibling binaries beside the exe or in `target/{debug,release}`; every child is assigned to a Job Object with `KILL_ON_JOB_CLOSE` so exiting `DeskOmega.exe` never leaves orphans. Session grant and ACL'd pipe health checks come from `crates/security`/`crates/ipc`; no passwords/tokens on the command line or in logs. `--smoke` verifies sibling location, credential generation, and agent start/stop without orphans. |
 
 ### Test crates (`tests/`)
 
@@ -102,6 +103,7 @@ All commands were run from `E:\DeskOmega` on 2026-12-27. Exit codes are cargo/pr
 | `target\debug\system_service.exe --sddl` | **0** | `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;S-1-5-21-389519456-3800775403-1264607658-1001)` |
 | `target\debug\system_service.exe --status` (against running agent) | **0** | `[system_service] status: OK (pong from \\.\pipe\deskomega-1-control)` |
 | `target\debug\privileged_helper.exe --check` | **0** | `elevation: standard user (not elevated)` + `skeleton only: no privileged action performed` |
+| `target\release\deskomega.exe --smoke` | **0** | located `agent.exe`/`viewer.exe`/`system_service.exe` beside the exe; generated connection id and 6-char session passcode; started `agent.exe` (pid) then stopped it cleanly with no orphan; `[smoke] OK — all checks passed` |
 | `target\debug\relay_server.exe --listen 127.0.0.1:4444` (2 s liveness check) | alive | `[relay_server] listening on 127.0.0.1:4444 (QUIC dev cert, opaque forwarding)` |
 | `target\debug\viewer.exe` (2 s liveness check) | alive | started, logged `display affinity: 0x11`, `opacity: 160/255`, `hotkeys registered` |
 
@@ -271,6 +273,24 @@ cargo run -p system_service                # foreground skeleton serving ping/st
 cargo run -p privileged_helper -- --check  # report token elevation (inert skeleton)
 ```
 
+### DeskOmega unified shell (`DeskOmega.exe`)
+
+```powershell
+# Build (release binaries land in .\target\release\)
+cargo build --workspace --release
+
+# Launch the unified shell (host panel left, viewer panel right; console stays attached for logs)
+.\target\release\deskomega.exe
+
+# Or via cargo:
+cargo run -p deskomega --release
+
+# Automated self-test: locates sibling binaries, generates credentials, starts/stops
+# agent.exe without orphans; exits 0 on success.
+.\target\release\deskomega.exe --smoke
+# or: cargo run -p deskomega --release -- --smoke
+```
+
 ### Integration tests only
 
 ```powershell
@@ -342,7 +362,7 @@ E:\DeskOmega
 │   ├── capture/   encoder/   input/          ipc/
 │   └── audio/     clipboard/ file_transfer/  telemetry/
 ├── apps/
-│   ├── viewer/  agent/  relay_server/  system_service/  privileged_helper/
+│   ├── viewer/  agent/  relay_server/  system_service/  privileged_helper/  deskomega/
 └── tests/
     ├── protocol_roundtrip/  networking_loopback/  overlay_smoke/
 ```
@@ -531,3 +551,16 @@ The earlier phase results above are historical snapshots. The new service, lint,
 - PowerShell AST parsing passed for both Windows packaging scripts. Git for Windows Bash `-n` syntax validation passed for `fuzz/run-campaign.sh`.
 
 The installer was not run because elevated SCM/file-system mutation is unavailable in this validation context. A coverage-guided campaign and GitHub Actions workflow run have not yet been observed. The supported-campaign runner and CI/release workflows are documented in their own files. No new two-machine or cross-network testing was performed; continue to defer both until renewed instruction. Virtual-printer functionality is verified spool-file redirection only, not printer-driver support.
+
+### Slice 11 — unified `DeskOmega.exe` shell (`apps/deskomega`, commit `7e0c7f8`)
+
+Added `apps/deskomega` to the root Cargo workspace (`apps/deskomega/Cargo.toml`, `src/main.rs`, `src/win32.rs`) producing `DeskOmega.exe`, a single user-facing Windows shell that plays both UltraViewer roles:
+
+- **Host panel ("Allow Remote Access"):** shows this machine's connection ID (derived from a fresh Ed25519 `DeviceIdentity` public-key prefix) and a 6-char session passcode with Copy and Regenerate buttons; automatically starts/stops the managed `agent.exe` (`--listen 127.0.0.1:4433`, `--allow-input` when opted in) with a status indicator (Starting / Ready / Connected / Stopped); queries `system_service.exe` over the ACL'd named pipe (`op::PING`) and reports Active / Not Installed (never silently fails); exposes a Disconnect / Revoke button that stops the managed agent.
+- **Viewer panel ("Control Remote PC"):** input fields for remote address (ip:port), optional credentials/passcode and optional relay address; Connect spawns managed `viewer.exe --connect <addr>` (credentials are supplied through the pinned-certificate/pairing flow, never on the command line and never logged); Disconnect stops the viewer; connection state shown (Idle / Connecting / Connected / Disconnected).
+- **Process lifecycle:** locates `viewer.exe`/`agent.exe`/`system_service.exe` beside the exe, then in `target/{debug,release}`, then `DESKOMEGA_TARGET_DIR`; every child is assigned to a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so exiting `DeskOmega.exe` (normally or by crash) can never leave orphans; children can be stopped individually while the shell keeps running.
+- **Security (no bypass/weakening):** host mode issues a `SessionGrant::issue` (screen_view minimum; keyboard+mouse only when `--allow-input` is opted in) and enforces `Capability::ScreenView` before launching the agent; health checks use `crates/ipc` `PipeConnection` + `send_request`/`recv_response` over the existing ACL'd session/service pipes (`op::PING`); no passwords or tokens are written to source files or logs; clipboard is used only for the user-initiated passcode copy.
+- **CLI:** `--smoke` verifies sibling binary location, connection ID + passcode generation, and agent start/stop without orphans; the GUI is raw Win32 (light theme, two side-by-side panels) gated behind `target_os = "windows"` with a stub `main` on other platforms so the workspace still builds on Linux.
+
+Verification: `cargo check --workspace`, `cargo test --workspace` and `cargo build --workspace --release` all exit 0; `target\release\deskomega.exe --smoke` exits 0 with output: located all three siblings, generated connection id + passcode, `agent started, pid=2164`, `agent stopped cleanly, no orphan`, `[smoke] OK — all checks passed`; no orphaned `agent.exe`/`viewer.exe` remain after the smoke test.
+
