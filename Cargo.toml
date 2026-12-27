@@ -23,6 +23,7 @@ members = [
     "apps/relay_server",
     "apps/system_service",
     "apps/privileged_helper",
+    "apps/deskomega",
     "tests/protocol_roundtrip",
     "tests/networking_loopback",
     "tests/overlay_smoke",

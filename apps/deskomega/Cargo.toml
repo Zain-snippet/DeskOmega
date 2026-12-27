@@ -1,0 +1,15 @@
+[package]
+name = "deskomega"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega unified shell: manages agent.exe, viewer.exe and system_service.exe as child processes"
+
+[dependencies]
+ipc = { path = "../../crates/ipc" }
+security = { path = "../../crates/security" }
+protocol = { path = "../../crates/protocol" }
+
+[[bin]]
+name = "deskomega"
+path = "src/main.rs"
