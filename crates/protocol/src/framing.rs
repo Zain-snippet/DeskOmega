@@ -196,6 +196,48 @@ mod unit_tests {
                 timestamp_us: 654321,
                 opus_len: 240,
             }),
+            Message::VideoConfig {
+                codec: 2,
+                width: 1920,
+                height: 1080,
+                fps: 30,
+            },
+            Message::RequestKeyframe { reason: 1 },
+            Message::ClipboardText {
+                text: "clipboard ✓".into(),
+            },
+            Message::FileOffer {
+                transfer_id: 5,
+                name: "report.pdf".into(),
+                total_len: 1000,
+                chunk_size: 256,
+                chunk_count: 4,
+                checksum: 0xDEAD_BEEF,
+            },
+            Message::FileChunk {
+                transfer_id: 5,
+                index: 2,
+                data: vec![1, 2, 3],
+            },
+            Message::FileComplete { transfer_id: 5 },
+            Message::FileResult {
+                transfer_id: 5,
+                ok: true,
+                detail: "saved".into(),
+            },
+            Message::TcpTunnelOpen {
+                tunnel_id: 9,
+                host: "example.com".into(),
+                port: 443,
+            },
+            Message::TcpTunnelData {
+                tunnel_id: 9,
+                data: vec![4, 5, 6],
+            },
+            Message::TcpTunnelClose { tunnel_id: 9 },
+            Message::ChatText {
+                text: "hello".into(),
+            },
         ]
     }
 

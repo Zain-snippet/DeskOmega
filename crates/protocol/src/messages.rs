@@ -24,6 +24,18 @@ pub mod msg_type {
     // Media datagram planes
     pub const VIDEO_DATAGRAM: u16 = 20;
     pub const AUDIO_DATAGRAM: u16 = 30;
+    // Media / feature control messages (reliable stream)
+    pub const VIDEO_CONFIG: u16 = 21;
+    pub const REQUEST_KEYFRAME: u16 = 22;
+    pub const CLIPBOARD_TEXT: u16 = 40;
+    pub const FILE_OFFER: u16 = 50;
+    pub const FILE_CHUNK: u16 = 51;
+    pub const FILE_COMPLETE: u16 = 52;
+    pub const FILE_RESULT: u16 = 53;
+    pub const TCP_TUNNEL_OPEN: u16 = 60;
+    pub const TCP_TUNNEL_DATA: u16 = 61;
+    pub const TCP_TUNNEL_CLOSE: u16 = 62;
+    pub const CHAT_TEXT: u16 = 70;
 }
 
 /// Logical channel a message type belongs to.
@@ -33,6 +45,10 @@ pub enum Channel {
     Input,
     Video,
     Audio,
+    Clipboard,
+    File,
+    Tunnel,
+    Chat,
     Unknown,
 }
 
@@ -45,6 +61,14 @@ pub const MAX_VIDEO_PAYLOAD: usize = 1024 * 1024;
 pub const MAX_AUDIO_PAYLOAD: usize = 16 * 1024;
 pub const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_INPUT_PAYLOAD: usize = 512;
+pub const MAX_CLIPBOARD_PAYLOAD: usize = 64 * 1024 + 4;
+pub const MAX_FILE_CHUNK_PAYLOAD: usize = 32 * 1024 + 1024;
+pub const MAX_TUNNEL_PAYLOAD: usize = 16 * 1024;
+pub const MAX_CHAT_PAYLOAD: usize = 8 * 1024;
+/// Maximum size of a single video/audio QUIC DATAGRAM frame on the wire.
+pub const MAX_MEDIA_DATAGRAM: usize = 64 * 1024;
+/// Maximum reassembled encoded video frame (matches `MAX_VIDEO_PAYLOAD`).
+pub const MAX_VIDEO_FRAME_BYTES: usize = MAX_VIDEO_PAYLOAD;
 
 /// Capability bitfield shared with the security crate.
 ///
@@ -176,6 +200,58 @@ pub enum Message {
     // ---- Media ----
     VideoDatagram(VideoHeader),
     AudioDatagram(AudioHeader),
+    /// Reliable stream setup: which codec/dimensions the agent's video
+    /// datagrams carry (sent once after authorization, before frames).
+    VideoConfig {
+        codec: u8,
+        width: u16,
+        height: u16,
+        fps: u16,
+    },
+    /// Viewer asks the agent to emit a keyframe next (e.g. after loss).
+    RequestKeyframe {
+        reason: u16,
+    },
+    // ---- Feature planes (reliable streams, each grant-gated) ----
+    ClipboardText {
+        text: String,
+    },
+    FileOffer {
+        transfer_id: u32,
+        name: String,
+        total_len: u64,
+        chunk_size: u32,
+        chunk_count: u32,
+        checksum: u64,
+    },
+    FileChunk {
+        transfer_id: u32,
+        index: u32,
+        data: Vec<u8>,
+    },
+    FileComplete {
+        transfer_id: u32,
+    },
+    FileResult {
+        transfer_id: u32,
+        ok: bool,
+        detail: String,
+    },
+    TcpTunnelOpen {
+        tunnel_id: u32,
+        host: String,
+        port: u16,
+    },
+    TcpTunnelData {
+        tunnel_id: u32,
+        data: Vec<u8>,
+    },
+    TcpTunnelClose {
+        tunnel_id: u32,
+    },
+    ChatText {
+        text: String,
+    },
 }
 
 impl Message {
@@ -197,6 +273,17 @@ impl Message {
             Message::InputReset { .. } => INPUT_RESET,
             Message::VideoDatagram(_) => VIDEO_DATAGRAM,
             Message::AudioDatagram(_) => AUDIO_DATAGRAM,
+            Message::VideoConfig { .. } => VIDEO_CONFIG,
+            Message::RequestKeyframe { .. } => REQUEST_KEYFRAME,
+            Message::ClipboardText { .. } => CLIPBOARD_TEXT,
+            Message::FileOffer { .. } => FILE_OFFER,
+            Message::FileChunk { .. } => FILE_CHUNK,
+            Message::FileComplete { .. } => FILE_COMPLETE,
+            Message::FileResult { .. } => FILE_RESULT,
+            Message::TcpTunnelOpen { .. } => TCP_TUNNEL_OPEN,
+            Message::TcpTunnelData { .. } => TCP_TUNNEL_DATA,
+            Message::TcpTunnelClose { .. } => TCP_TUNNEL_CLOSE,
+            Message::ChatText { .. } => CHAT_TEXT,
         }
     }
 
@@ -294,6 +381,72 @@ impl Message {
                 w.u32(h.seq);
                 w.u64(h.timestamp_us);
                 w.u16(h.opus_len);
+            }
+            Message::VideoConfig {
+                codec,
+                width,
+                height,
+                fps,
+            } => {
+                w.u8(*codec);
+                w.u16(*width);
+                w.u16(*height);
+                w.u16(*fps);
+            }
+            Message::RequestKeyframe { reason } => w.u16(*reason),
+            Message::ClipboardText { text } => {
+                w.bytes_capped(text.as_bytes(), MAX_CLIPBOARD_PAYLOAD)?;
+            }
+            Message::FileOffer {
+                transfer_id,
+                name,
+                total_len,
+                chunk_size,
+                chunk_count,
+                checksum,
+            } => {
+                w.u32(*transfer_id);
+                w.bytes_capped(name.as_bytes(), 255)?;
+                w.u64(*total_len);
+                w.u32(*chunk_size);
+                w.u32(*chunk_count);
+                w.u64(*checksum);
+            }
+            Message::FileChunk {
+                transfer_id,
+                index,
+                data,
+            } => {
+                w.u32(*transfer_id);
+                w.u32(*index);
+                w.bytes_capped(data, MAX_FILE_CHUNK_PAYLOAD)?;
+            }
+            Message::FileComplete { transfer_id } => w.u32(*transfer_id),
+            Message::FileResult {
+                transfer_id,
+                ok,
+                detail,
+            } => {
+                w.u32(*transfer_id);
+                w.bool(*ok);
+                w.bytes_capped(detail.as_bytes(), 1024)?;
+            }
+            Message::TcpTunnelOpen {
+                tunnel_id,
+                host,
+                port,
+            } => {
+                w.u32(*tunnel_id);
+                w.bytes_capped(host.as_bytes(), 255)?;
+                w.u16(*port);
+            }
+            Message::TcpTunnelData { tunnel_id, data } => {
+                w.u32(*tunnel_id);
+                w.bytes_capped(data, MAX_TUNNEL_PAYLOAD)?;
+            }
+            Message::TcpTunnelClose { tunnel_id } => w.u32(*tunnel_id),
+            Message::ChatText { text } => {
+                w.bytes_capped(text.as_bytes(), MAX_CHAT_PAYLOAD)?;
             }
         }
         Ok(())
@@ -422,6 +575,71 @@ impl Message {
                     opus_len,
                 })
             }
+            VIDEO_CONFIG => Message::VideoConfig {
+                codec: r.u8()?,
+                width: r.u16()?,
+                height: r.u16()?,
+                fps: r.u16()?,
+            },
+            REQUEST_KEYFRAME => Message::RequestKeyframe { reason: r.u16()? },
+            CLIPBOARD_TEXT => Message::ClipboardText {
+                text: r.string_capped(MAX_CLIPBOARD_PAYLOAD)?,
+            },
+            FILE_OFFER => {
+                let transfer_id = r.u32()?;
+                let name = r.string_capped(255)?;
+                let total_len = r.u64()?;
+                let chunk_size = r.u32()?;
+                let chunk_count = r.u32()?;
+                let checksum = r.u64()?;
+                Message::FileOffer {
+                    transfer_id,
+                    name,
+                    total_len,
+                    chunk_size,
+                    chunk_count,
+                    checksum,
+                }
+            }
+            FILE_CHUNK => {
+                let transfer_id = r.u32()?;
+                let index = r.u32()?;
+                let data = r.bytes_capped(MAX_FILE_CHUNK_PAYLOAD)?.to_vec();
+                Message::FileChunk {
+                    transfer_id,
+                    index,
+                    data,
+                }
+            }
+            FILE_COMPLETE => Message::FileComplete {
+                transfer_id: r.u32()?,
+            },
+            FILE_RESULT => {
+                let transfer_id = r.u32()?;
+                let ok = r.bool()?;
+                let detail = r.string_capped(1024)?;
+                Message::FileResult {
+                    transfer_id,
+                    ok,
+                    detail,
+                }
+            }
+            TCP_TUNNEL_OPEN => Message::TcpTunnelOpen {
+                tunnel_id: r.u32()?,
+                host: r.string_capped(255)?,
+                port: r.u16()?,
+            },
+            TCP_TUNNEL_DATA => {
+                let tunnel_id = r.u32()?;
+                let data = r.bytes_capped(MAX_TUNNEL_PAYLOAD)?.to_vec();
+                Message::TcpTunnelData { tunnel_id, data }
+            }
+            TCP_TUNNEL_CLOSE => Message::TcpTunnelClose {
+                tunnel_id: r.u32()?,
+            },
+            CHAT_TEXT => Message::ChatText {
+                text: r.string_capped(MAX_CHAT_PAYLOAD)?,
+            },
             other => return Err(ProtocolError::InvalidMessageType(other)),
         };
         Ok(msg)
@@ -433,10 +651,14 @@ pub fn channel_of(code: u16) -> Channel {
     use msg_type::*;
     match code {
         HELLO | HELLO_ACK | AUTH_CHALLENGE | AUTH_RESPONSE | SESSION_GRANT | PERMISSION_UPDATE
-        | HEARTBEAT | GOODBYE => Channel::Control,
+        | HEARTBEAT | GOODBYE | VIDEO_CONFIG | REQUEST_KEYFRAME => Channel::Control,
         KEY_EVENT | MOUSE_MOVE | MOUSE_BUTTON | MOUSE_WHEEL | INPUT_RESET => Channel::Input,
         VIDEO_DATAGRAM => Channel::Video,
         AUDIO_DATAGRAM => Channel::Audio,
+        CLIPBOARD_TEXT => Channel::Clipboard,
+        FILE_OFFER | FILE_CHUNK | FILE_COMPLETE | FILE_RESULT => Channel::File,
+        TCP_TUNNEL_OPEN | TCP_TUNNEL_DATA | TCP_TUNNEL_CLOSE => Channel::Tunnel,
+        CHAT_TEXT => Channel::Chat,
         _ => Channel::Unknown,
     }
 }
@@ -446,10 +668,14 @@ pub fn max_payload_for(code: u16) -> Option<usize> {
     use msg_type::*;
     match code {
         HELLO | HELLO_ACK | AUTH_CHALLENGE | AUTH_RESPONSE | SESSION_GRANT | PERMISSION_UPDATE
-        | HEARTBEAT | GOODBYE => Some(MAX_CONTROL_PAYLOAD),
+        | HEARTBEAT | GOODBYE | VIDEO_CONFIG | REQUEST_KEYFRAME => Some(MAX_CONTROL_PAYLOAD),
         KEY_EVENT | MOUSE_MOVE | MOUSE_BUTTON | MOUSE_WHEEL | INPUT_RESET => Some(MAX_INPUT_PAYLOAD),
         VIDEO_DATAGRAM => Some(MAX_VIDEO_PAYLOAD),
         AUDIO_DATAGRAM => Some(MAX_AUDIO_PAYLOAD),
+        CLIPBOARD_TEXT => Some(MAX_CLIPBOARD_PAYLOAD),
+        FILE_OFFER | FILE_CHUNK | FILE_COMPLETE | FILE_RESULT => Some(MAX_FILE_CHUNK_PAYLOAD),
+        TCP_TUNNEL_OPEN | TCP_TUNNEL_DATA | TCP_TUNNEL_CLOSE => Some(MAX_TUNNEL_PAYLOAD),
+        CHAT_TEXT => Some(MAX_CHAT_PAYLOAD),
         _ => None,
     }
 }

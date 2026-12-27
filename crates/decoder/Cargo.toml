@@ -1,0 +1,18 @@
+[package]
+name = "decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega Media Foundation decoder MFT (H.264/HEVC) to BGRA for the viewer"
+
+[dependencies]
+encoder = { path = "../encoder" }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

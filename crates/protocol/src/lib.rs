@@ -8,6 +8,7 @@
 pub mod codec;
 pub mod error;
 pub mod framing;
+pub mod media;
 pub mod messages;
 
 pub use codec::{Reader, Writer};
@@ -15,8 +16,13 @@ pub use error::ProtocolError;
 pub use framing::{
     decode_frame, encode_frame, Frame, FrameHeader, HEADER_LEN, PROTOCOL_VERSION,
 };
+pub use media::{
+    decode_video_datagram, encode_video_datagram, fragment_video_frame, VideoDatagram,
+    MAX_FRAGMENT_COUNT, VIDEO_FRAGMENT_PAYLOAD,
+};
 pub use messages::{
     channel_of, max_payload_for, msg_type, AudioHeader, Channel, Message, Permissions,
-    SessionGrantPayload, VideoHeader, MAX_AUDIO_PAYLOAD, MAX_CONTROL_PAYLOAD, MAX_INPUT_PAYLOAD,
-    MAX_VIDEO_PAYLOAD,
+    SessionGrantPayload, VideoHeader, MAX_AUDIO_PAYLOAD, MAX_CHAT_PAYLOAD, MAX_CLIPBOARD_PAYLOAD,
+    MAX_CONTROL_PAYLOAD, MAX_FILE_CHUNK_PAYLOAD, MAX_INPUT_PAYLOAD, MAX_MEDIA_DATAGRAM,
+    MAX_TUNNEL_PAYLOAD, MAX_VIDEO_FRAME_BYTES, MAX_VIDEO_PAYLOAD,
 };
