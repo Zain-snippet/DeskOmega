@@ -38,6 +38,9 @@ pub mod msg_type {
     pub const TCP_TUNNEL_DATA: u16 = 61;
     pub const TCP_TUNNEL_CLOSE: u16 = 62;
     pub const CHAT_TEXT: u16 = 70;
+    // Virtual printer redirection (reliable stream, agent -> viewer)
+    pub const PRINT_JOB: u16 = 80;
+    pub const PRINT_JOB_RESULT: u16 = 81;
 }
 
 /// Logical channel a message type belongs to.
@@ -69,6 +72,11 @@ pub const MAX_CLIPBOARD_PAYLOAD: usize = 64 * 1024 + 4;
 pub const MAX_FILE_CHUNK_PAYLOAD: usize = 32 * 1024 + 1024;
 pub const MAX_TUNNEL_PAYLOAD: usize = 16 * 1024;
 pub const MAX_CHAT_PAYLOAD: usize = 8 * 1024;
+/// Maximum encoded payload of one virtual printer redirection job.
+pub const MAX_PRINT_PAYLOAD: usize = 256 * 1024;
+/// Maximum raw document bytes in a `PrintJob` message (leaves room for the
+/// job id, bounded document name and checksum inside `MAX_PRINT_PAYLOAD`).
+pub const MAX_PRINT_JOB_BYTES: usize = MAX_PRINT_PAYLOAD - 512;
 /// Maximum size of a single video/audio QUIC DATAGRAM frame on the wire.
 pub const MAX_MEDIA_DATAGRAM: usize = 64 * 1024;
 /// Maximum reassembled encoded video frame (matches `MAX_VIDEO_PAYLOAD`).
@@ -271,6 +279,17 @@ pub enum Message {
     ChatText {
         text: String,
     },
+    PrintJob {
+        job_id: u32,
+        name: String,
+        checksum: u64,
+        data: Vec<u8>,
+    },
+    PrintJobResult {
+        job_id: u32,
+        ok: bool,
+        detail: String,
+    },
 }
 
 impl Message {
@@ -305,6 +324,8 @@ impl Message {
             Message::TcpTunnelData { .. } => TCP_TUNNEL_DATA,
             Message::TcpTunnelClose { .. } => TCP_TUNNEL_CLOSE,
             Message::ChatText { .. } => CHAT_TEXT,
+            Message::PrintJob { .. } => PRINT_JOB,
+            Message::PrintJobResult { .. } => PRINT_JOB_RESULT,
         }
     }
 
@@ -484,6 +505,26 @@ impl Message {
             Message::TcpTunnelClose { tunnel_id } => w.u32(*tunnel_id),
             Message::ChatText { text } => {
                 w.bytes_capped(text.as_bytes(), MAX_CHAT_PAYLOAD)?;
+            }
+            Message::PrintJob {
+                job_id,
+                name,
+                checksum,
+                data,
+            } => {
+                w.u32(*job_id);
+                w.bytes_capped(name.as_bytes(), MAX_DEVICE_ID_LEN)?;
+                w.u64(*checksum);
+                w.bytes_capped(data, MAX_PRINT_JOB_BYTES)?;
+            }
+            Message::PrintJobResult {
+                job_id,
+                ok,
+                detail,
+            } => {
+                w.u32(*job_id);
+                w.bool(*ok);
+                w.bytes_capped(detail.as_bytes(), 1024)?;
             }
         }
         Ok(())
@@ -697,6 +738,24 @@ impl Message {
             CHAT_TEXT => Message::ChatText {
                 text: r.string_capped(MAX_CHAT_PAYLOAD)?,
             },
+            PRINT_JOB => {
+                let job_id = r.u32()?;
+                let name = r.string_capped(MAX_DEVICE_ID_LEN)?;
+                let checksum = r.u64()?;
+                let data = r.bytes_capped(MAX_PRINT_JOB_BYTES)?.to_vec();
+                Message::PrintJob {
+                    job_id,
+                    name,
+                    checksum,
+                    data,
+                }
+            }
+            PRINT_JOB_RESULT => {
+                let job_id = r.u32()?;
+                let ok = r.bool()?;
+                let detail = r.string_capped(1024)?;
+                Message::PrintJobResult { job_id, ok, detail }
+            }
             other => return Err(ProtocolError::InvalidMessageType(other)),
         };
         Ok(msg)
@@ -714,7 +773,8 @@ pub fn channel_of(code: u16) -> Channel {
         VIDEO_DATAGRAM => Channel::Video,
         AUDIO_DATAGRAM => Channel::Audio,
         CLIPBOARD_TEXT => Channel::Clipboard,
-        FILE_OFFER | FILE_CHUNK | FILE_COMPLETE | FILE_RESULT => Channel::File,
+        FILE_OFFER | FILE_CHUNK | FILE_COMPLETE | FILE_RESULT | PRINT_JOB => Channel::File,
+        PRINT_JOB_RESULT => Channel::Control,
         TCP_TUNNEL_OPEN | TCP_TUNNEL_DATA | TCP_TUNNEL_CLOSE => Channel::Tunnel,
         CHAT_TEXT => Channel::Chat,
         _ => Channel::Unknown,
@@ -733,6 +793,8 @@ pub fn max_payload_for(code: u16) -> Option<usize> {
         AUDIO_DATAGRAM => Some(MAX_AUDIO_PAYLOAD),
         CLIPBOARD_TEXT => Some(MAX_CLIPBOARD_PAYLOAD),
         FILE_OFFER | FILE_CHUNK | FILE_COMPLETE | FILE_RESULT => Some(MAX_FILE_CHUNK_PAYLOAD),
+        PRINT_JOB => Some(MAX_PRINT_PAYLOAD),
+        PRINT_JOB_RESULT => Some(MAX_CONTROL_PAYLOAD),
         TCP_TUNNEL_OPEN | TCP_TUNNEL_DATA | TCP_TUNNEL_CLOSE => Some(MAX_TUNNEL_PAYLOAD),
         CHAT_TEXT => Some(MAX_CHAT_PAYLOAD),
         _ => None,

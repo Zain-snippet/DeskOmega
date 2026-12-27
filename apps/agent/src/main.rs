@@ -336,6 +336,12 @@ struct Policy {
     auth_limiter: Arc<Mutex<AuthLimiter>>,
     /// Destination directory for grant-gated incoming file transfers.
     receive_dir: PathBuf,
+    /// Optional reverse/forward tunnel listener and peer-side target.
+    tunnel_listen: Option<SocketAddr>,
+    tunnel_target: Option<(String, u16)>,
+    tunnel_remote: bool,
+    /// Optional virtual printer spool directory redirected to the viewer.
+    printer_spool: Option<PathBuf>,
 }
 
 fn goodbye_reason_security(err: &SecurityError) -> u16 {
@@ -779,6 +785,207 @@ fn run_video_worker(
     );
 }
 
+fn audit_record_tunnel_bind(audit: &AuditLog, epoch: u64, listen: &str, reason: &str) {
+    let epoch_s = epoch.to_string();
+    audit.record(
+        "tunnel.listener_unavailable",
+        &[
+            ("session_epoch", epoch_s.as_str()),
+            ("listen", listen),
+            ("reason", reason),
+        ],
+    );
+}
+
+async fn run_printer_worker(
+    conn: Connection,
+    epoch: u64,
+    grant: SessionGrant,
+    spool_dir: PathBuf,
+    audit: Arc<AuditLog>,
+    stop: Arc<AtomicBool>,
+) {
+    use std::collections::HashSet;
+    let mut attempted: HashSet<String> = HashSet::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(500));
+    let mut job_id: u32 = 0;
+    let epoch_s = epoch.to_string();
+    loop {
+        ticker.tick().await;
+        if stop.load(Ordering::Relaxed) || conn.close_reason().is_some() {
+            break;
+        }
+        if let Err(e) = grant.require(unix_ms(), epoch, security::Capability::FileTransfer) {
+            let reason = e.to_string();
+            eprintln!("[agent] printer worker stopped: {reason}");
+            audit.record(
+                "printer.worker_stopped",
+                &[
+                    ("session_epoch", epoch_s.as_str()),
+                    ("reason", reason.as_str()),
+                ],
+            );
+            break;
+        }
+        let files = match virtual_printer::list_pending_spool_files(&spool_dir) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("[agent] printer spool scan failed: {e}");
+                continue;
+            }
+        };
+        for path in files {
+            if stop.load(Ordering::Relaxed) || conn.close_reason().is_some() {
+                break;
+            }
+            let key = path.to_string_lossy().to_string();
+            if attempted.contains(&key) {
+                continue;
+            }
+            if attempted.len() >= 1024 {
+                attempted.clear();
+            }
+            let display_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let job = match virtual_printer::read_spool_job(&path) {
+                Ok(j) => j,
+                Err(e) => {
+                    let reason = e.to_string();
+                    eprintln!(
+                        "[agent] printer spool file '{}' skipped: {reason}",
+                        display_name
+                    );
+                    audit.record(
+                        "printer.job_rejected",
+                        &[
+                            ("session_epoch", epoch_s.as_str()),
+                            ("name", display_name.as_str()),
+                            ("reason", reason.as_str()),
+                        ],
+                    );
+                    attempted.insert(key);
+                    continue;
+                }
+            };
+            job_id = job_id.wrapping_add(1).max(1);
+            let job_id_s = job_id.to_string();
+            let bytes_s = job.data.len().to_string();
+            let checksum_s = format!("{:016x}", job.checksum);
+            let msg = Message::PrintJob {
+                job_id,
+                name: job.name.clone(),
+                checksum: job.checksum,
+                data: job.data.clone(),
+            };
+            let reply = tokio::time::timeout(
+                Duration::from_secs(15),
+                networking::request(&conn, epoch, &msg),
+            )
+            .await;
+            match reply {
+                Ok(Ok((_, Message::PrintJobResult { job_id: rid, ok: true, .. })))
+                    if rid == job_id =>
+                {
+                    match virtual_printer::mark_processed(&spool_dir, &path) {
+                        Ok(moved) => eprintln!(
+                            "[agent] printer job {job_id} '{}' redirected ({} bytes) -> {}",
+                            job.name,
+                            job.data.len(),
+                            moved.display()
+                        ),
+                        Err(e) => eprintln!(
+                            "[agent] printer job {job_id} sent but could not mark processed: {e}"
+                        ),
+                    }
+                    audit.record(
+                        "printer.job_sent",
+                        &[
+                            ("session_epoch", epoch_s.as_str()),
+                            ("job_id", job_id_s.as_str()),
+                            ("name", job.name.as_str()),
+                            ("bytes", bytes_s.as_str()),
+                            ("checksum", checksum_s.as_str()),
+                            ("granted", "true"),
+                        ],
+                    );
+                    attempted.insert(key);
+                }
+                Ok(Ok((_, Message::PrintJobResult { ok: false, detail, .. }))) => {
+                    eprintln!(
+                        "[agent] printer job {job_id} '{}' rejected by viewer: {detail}",
+                        job.name
+                    );
+                    audit.record(
+                        "printer.job_rejected",
+                        &[
+                            ("session_epoch", epoch_s.as_str()),
+                            ("job_id", job_id_s.as_str()),
+                            ("name", job.name.as_str()),
+                            ("bytes", bytes_s.as_str()),
+                            ("reason", detail.as_str()),
+                        ],
+                    );
+                    attempted.insert(key);
+                }
+                Ok(Ok((_, Message::Goodbye { reason }))) => {
+                    let reason_s = reason.to_string();
+                    eprintln!(
+                        "[agent] printer job {job_id} '{}' rejected (Goodbye reason={reason})",
+                        job.name
+                    );
+                    audit.record(
+                        "printer.job_rejected",
+                        &[
+                            ("session_epoch", epoch_s.as_str()),
+                            ("job_id", job_id_s.as_str()),
+                            ("name", job.name.as_str()),
+                            ("reason", reason_s.as_str()),
+                        ],
+                    );
+                    attempted.insert(key);
+                }
+                Ok(Ok((_, other))) => {
+                    eprintln!(
+                        "[agent] printer job {job_id}: unexpected reply type {}",
+                        other.type_code()
+                    );
+                    attempted.insert(key);
+                }
+                Ok(Err(e)) => {
+                    let reason = e.to_string();
+                    eprintln!("[agent] printer request failed: {reason}");
+                    audit.record(
+                        "printer.request_failed",
+                        &[
+                            ("session_epoch", epoch_s.as_str()),
+                            ("job_id", job_id_s.as_str()),
+                            ("name", job.name.as_str()),
+                            ("reason", reason.as_str()),
+                        ],
+                    );
+                    attempted.insert(key);
+                }
+                Err(_) => {
+                    eprintln!("[agent] printer job {job_id} timed out waiting for viewer");
+                    audit.record(
+                        "printer.request_failed",
+                        &[
+                            ("session_epoch", epoch_s.as_str()),
+                            ("job_id", job_id_s.as_str()),
+                            ("name", job.name.as_str()),
+                            ("reason", "timed out"),
+                        ],
+                    );
+                    attempted.insert(key);
+                }
+            }
+        }
+    }
+}
+
 async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     let remote = conn.remote_address();
     eprintln!("[agent] QUIC connection from {remote}");
@@ -852,6 +1059,187 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     if audio_session.is_some() {
         eprintln!("[agent] audio plane enabled for session (Capability::Audio granted)");
     }
+
+    // Phase 11: isolated tunnel gate + outbound pump. Every tunnel open, data
+    // write and close is checked against Capability::TcpTunnel inside the hub
+    // (screen-view permission never implies tunnel access).
+    let (tunnel_tx, mut tunnel_rx) =
+        tokio::sync::mpsc::unbounded_channel::<tunnel::TunnelOutbound>();
+    let tunnel_hub = Arc::new(tunnel::TunnelHub::new(
+        tunnel::policy_for_session(grant.permissions(), policy.tunnel_remote),
+        tunnel_tx,
+        policy.audit.clone(),
+    ));
+    let tunnel_pump = {
+        let pump_conn = conn.clone();
+        let pump_hub = tunnel_hub.clone();
+        tokio::spawn(async move {
+            while let Some(outbound) = tunnel_rx.recv().await {
+                let (tunnel_id, msg) = match outbound {
+                    tunnel::TunnelOutbound::Open {
+                        tunnel_id,
+                        host,
+                        port,
+                    } => (
+                        tunnel_id,
+                        Message::TcpTunnelOpen {
+                            tunnel_id,
+                            host,
+                            port,
+                        },
+                    ),
+                    tunnel::TunnelOutbound::Data { tunnel_id, data } => {
+                        (tunnel_id, Message::TcpTunnelData { tunnel_id, data })
+                    }
+                    tunnel::TunnelOutbound::Close { tunnel_id } => {
+                        (tunnel_id, Message::TcpTunnelClose { tunnel_id })
+                    }
+                };
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    networking::request(&pump_conn, epoch, &msg),
+                )
+                .await
+                {
+                    Ok(Ok((_, Message::Heartbeat { .. }))) => {}
+                    Ok(Ok((_, Message::TcpTunnelClose { tunnel_id: tid }))) => {
+                        pump_hub.abort_local(epoch, tid, "peer rejected tunnel");
+                        eprintln!("[agent] tunnel {tid} rejected/closed by viewer");
+                    }
+                    Ok(Ok((_, Message::Goodbye { reason }))) => {
+                        eprintln!(
+                            "[agent] tunnel {tunnel_id} rejected by viewer (Goodbye reason={reason})"
+                        );
+                        pump_hub.abort_local(epoch, tunnel_id, "viewer goodbye");
+                        break;
+                    }
+                    Ok(Ok((_, other))) => {
+                        eprintln!(
+                            "[agent] tunnel {tunnel_id}: unexpected reply type {}",
+                            other.type_code()
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("[agent] tunnel outbound request failed: {e}");
+                        if pump_conn.close_reason().is_some() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "[agent] tunnel {tunnel_id} request timed out; closing"
+                        );
+                        pump_hub.abort_local(epoch, tunnel_id, "request timeout");
+                    }
+                }
+            }
+        })
+    };
+    let mut tunnel_listener_task: Option<tokio::task::JoinHandle<()>> = None;
+    if let (Some(listen_addr), Some((target_host, target_port))) =
+        (policy.tunnel_listen, policy.tunnel_target.clone())
+    {
+        if grant.has_permission(security::Capability::TcpTunnel) {
+            match tokio::net::TcpListener::bind(listen_addr).await {
+                Ok(listener) => {
+                    let hub = tunnel_hub.clone();
+                    let grant2 = grant.clone();
+                    let audit = policy.audit.clone();
+                    let host2 = target_host.clone();
+                    let port2_s = target_port.to_string();
+                    tunnel_listener_task = Some(tokio::spawn(async move {
+                        let mut next_rev: u32 = 0;
+                        loop {
+                            match listener.accept().await {
+                                Ok((stream, peer)) => {
+                                    // Reverse tunnels use the high bit so they
+                                    // can never collide with peer forward ids.
+                                    let id = 0x8000_0000u32 | (next_rev & 0x7FFF_FFFF);
+                                    next_rev = next_rev.wrapping_add(1);
+                                    match hub
+                                        .open_reverse(
+                                            epoch,
+                                            &grant2,
+                                            id,
+                                            stream,
+                                            &host2,
+                                            target_port,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            let id_s = id.to_string();
+                                            let epoch_s = epoch.to_string();
+                                            audit.record(
+                                                "tunnel.listener_accepted",
+                                                &[
+                                                    ("session_epoch", epoch_s.as_str()),
+                                                    ("tunnel_id", id_s.as_str()),
+                                                    ("target_host", host2.as_str()),
+                                                    ("target_port", port2_s.as_str()),
+                                                ],
+                                            );
+                                            eprintln!(
+                                                "[agent] tunnel listener accepted {peer} as tunnel_id={id} -> viewer target {host2}:{target_port}"
+                                            );
+                                        }
+                                        Err(tunnel::TunnelError::Security(e)) => {
+                                            eprintln!("[agent] tunnel listener stopped: {e}");
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[agent] tunnel listener accept rejected: {e}"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[agent] tunnel listener accept failed: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                    }));
+                    eprintln!(
+                        "[agent] tunnel listener bound {listen_addr} -> viewer target {target_host}:{target_port}"
+                    );
+                }
+                Err(e) => {
+                    let reason = e.to_string();
+                    audit_record_tunnel_bind(&policy.audit, epoch, &listen_addr.to_string(), &reason);
+                    eprintln!("[agent] tunnel listener bind {listen_addr} failed: {reason}");
+                }
+            }
+        } else {
+            eprintln!(
+                "[agent] tunnel listener not started: grant lacks TcpTunnel capability"
+            );
+        }
+    }
+
+    // Virtual printer redirection: completed spool files are sent to the
+    // viewer as bounded, checksummed PrintJob requests gated by FileTransfer.
+    let printer_stop = Arc::new(AtomicBool::new(false));
+    let printer_task = if let Some(spool_dir) = policy.printer_spool.clone() {
+        if grant.has_permission(security::Capability::FileTransfer) {
+            eprintln!(
+                "[agent] virtual printer spool watcher: {}",
+                spool_dir.display()
+            );
+            let p_conn = conn.clone();
+            let p_grant = grant.clone();
+            let p_audit = policy.audit.clone();
+            let p_stop = printer_stop.clone();
+            Some(tokio::spawn(async move {
+                run_printer_worker(p_conn, epoch, p_grant, spool_dir, p_audit, p_stop).await;
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let mut input_revoked = false;
     let mut seen_revocation = issued_generation;
@@ -1316,6 +1704,79 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                     }
                 }
             }
+            Message::TcpTunnelOpen {
+                tunnel_id,
+                ref host,
+                port,
+            } => {
+                match tunnel_hub
+                    .open(epoch, &grant, tunnel_id, host, port)
+                    .await
+                {
+                    Ok(()) => {
+                        eprintln!("[agent] tunnel {tunnel_id} opened to {host}:{port}");
+                        reply = Message::Heartbeat { seq: 0 };
+                        close = false;
+                    }
+                    Err(tunnel::TunnelError::Security(ref e)) => {
+                        let reason = e.to_string();
+                        eprintln!("[agent] tunnel {tunnel_id} denied: {reason}");
+                        reply = Message::Goodbye {
+                            reason: goodbye_reason_security(e),
+                        };
+                        close = true;
+                    }
+                    Err(e) => {
+                        eprintln!("[agent] tunnel {tunnel_id} open failed: {e}");
+                        reply = Message::TcpTunnelClose { tunnel_id };
+                        close = false;
+                    }
+                }
+            }
+            Message::TcpTunnelData {
+                tunnel_id,
+                ref data,
+            } => match tunnel_hub
+                .handle_data(epoch, &grant, tunnel_id, data)
+                .await
+            {
+                Ok(()) => {
+                    reply = Message::Heartbeat { seq: 0 };
+                    close = false;
+                }
+                Err(tunnel::TunnelError::Security(ref e)) => {
+                    eprintln!("[agent] tunnel {tunnel_id} data denied: {e}");
+                    reply = Message::Goodbye {
+                        reason: goodbye_reason_security(e),
+                    };
+                    close = true;
+                }
+                Err(e) => {
+                    eprintln!("[agent] tunnel {tunnel_id} data rejected: {e}");
+                    reply = Message::TcpTunnelClose { tunnel_id };
+                    close = false;
+                }
+            },
+            Message::TcpTunnelClose { tunnel_id } => {
+                match tunnel_hub.handle_close(epoch, &grant, tunnel_id) {
+                    Ok(()) => {
+                        reply = Message::Heartbeat { seq: 0 };
+                        close = false;
+                    }
+                    Err(tunnel::TunnelError::Security(ref e)) => {
+                        eprintln!("[agent] tunnel {tunnel_id} close denied: {e}");
+                        reply = Message::Goodbye {
+                            reason: goodbye_reason_security(e),
+                        };
+                        close = true;
+                    }
+                    Err(e) => {
+                        eprintln!("[agent] tunnel {tunnel_id} close ignored: {e}");
+                        reply = Message::Heartbeat { seq: 0 };
+                        close = false;
+                    }
+                }
+            }
             other => match dispatcher.handle_protocol_input(&grant, now, frame_epoch, &other) {
                 Ok(()) => {
                     reply = Message::Heartbeat { seq: 0 };
@@ -1344,9 +1805,19 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
         }
     }
 
-    // Stop the audio and video workers promptly, then release any held keys.
+    // Stop the audio, tunnel, printer and video workers promptly, then release
+    // any held keys.
     if let Some(audio) = audio_session {
         audio.stop();
+    }
+    if let Some(task) = tunnel_listener_task.take() {
+        task.abort();
+    }
+    tunnel_hub.shutdown(epoch, "session_end");
+    tunnel_pump.abort();
+    printer_stop.store(true, Ordering::Relaxed);
+    if let Some(task) = printer_task {
+        task.abort();
     }
     stop_video.store(true, Ordering::Relaxed);
     if let Some(handle) = video_handle {
@@ -1774,6 +2245,14 @@ struct Config {
     allow_clipboard: bool,
     allow_file_transfer: bool,
     allow_tunnel: bool,
+    /// Optional forward/reverse TCP tunnel listener (`--tunnel-listen`) and
+    /// peer-side destination (`--tunnel-target <host:port>`).
+    tunnel_listen: Option<SocketAddr>,
+    tunnel_target: Option<(String, u16)>,
+    /// Allow non-loopback tunnel destinations (`--tunnel-remote`).
+    tunnel_remote: bool,
+    /// Optional virtual printer spool directory to redirect to the viewer.
+    printer_spool: Option<PathBuf>,
     /// Destination directory for incoming file transfers.
     receive_dir: Option<PathBuf>,
     grant_ttl_ms: u64,
@@ -1850,6 +2329,10 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
         allow_clipboard: false,
         allow_file_transfer: false,
         allow_tunnel: false,
+        tunnel_listen: None,
+        tunnel_target: None,
+        tunnel_remote: false,
+        printer_spool: None,
         receive_dir: None,
         grant_ttl_ms: DEFAULT_GRANT_TTL_MS,
         register_with_service: true,
@@ -1876,6 +2359,29 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
             "--allow-clipboard" => cfg.allow_clipboard = true,
             "--allow-file-transfer" => cfg.allow_file_transfer = true,
             "--allow-tunnel" => cfg.allow_tunnel = true,
+            "--tunnel-remote" => cfg.tunnel_remote = true,
+            "--tunnel-listen" => {
+                i += 1;
+                let value = args.get(i).ok_or("--tunnel-listen requires <ip:port>")?;
+                cfg.tunnel_listen = Some(
+                    value
+                        .parse()
+                        .map_err(|e| format!("invalid --tunnel-listen '{value}': {e}"))?,
+                );
+            }
+            "--tunnel-target" => {
+                i += 1;
+                let value = args.get(i).ok_or("--tunnel-target requires <host:port>")?;
+                cfg.tunnel_target = Some(
+                    tunnel::parse_host_port(value)
+                        .map_err(|e| format!("invalid --tunnel-target '{value}': {e}"))?,
+                );
+            }
+            "--printer-spool" => {
+                i += 1;
+                let value = args.get(i).ok_or("--printer-spool requires a directory")?;
+                cfg.printer_spool = Some(PathBuf::from(value));
+            }
             "--receive-dir" => {
                 i += 1;
                 let value = args.get(i).ok_or("--receive-dir requires a directory")?;
@@ -2064,6 +2570,27 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
                 accept: cfg.verify_accept,
             },
         )?;
+    }
+    if cfg.tunnel_listen.is_some() != cfg.tunnel_target.is_some() {
+        return Err(
+            "--tunnel-listen <ip:port> and --tunnel-target <host:port> must be supplied together"
+                .into(),
+        );
+    }
+    if (cfg.tunnel_listen.is_some() || cfg.tunnel_remote) && !cfg.allow_tunnel {
+        return Err(
+            "tunnel options require --allow-tunnel (explicit tcp_tunnel grant; screen-view never implies tunnel access)"
+                .into(),
+        );
+    }
+    if cfg.printer_spool.is_some() && !cfg.allow_file_transfer {
+        return Err(
+            "--printer-spool requires --allow-file-transfer (printer redirection is gated by the file_transfer capability)"
+                .into(),
+        );
+    }
+    if cfg.mode != AgentMode::Serve && cfg.allow_tunnel && cfg.tunnel_listen.is_some() {
+        return Err("tunnel listener options are only valid in serve mode".into());
     }
     Ok(cfg)
 }
@@ -2698,6 +3225,10 @@ async fn main() {
         audit: Arc::new(audit_log),
         auth_limiter: Arc::new(Mutex::new(AuthLimiter::default())),
         receive_dir,
+        tunnel_listen: cfg.tunnel_listen,
+        tunnel_target: cfg.tunnel_target.clone(),
+        tunnel_remote: cfg.tunnel_remote,
+        printer_spool: cfg.printer_spool.clone(),
     });
     eprintln!(
         "[agent] grant policy: permissions=0x{:02X} codec={} fps={} video={} ttl={}s",

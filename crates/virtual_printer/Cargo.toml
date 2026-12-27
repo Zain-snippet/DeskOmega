@@ -1,0 +1,10 @@
+[package]
+name = "virtual_printer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega virtual printer spool redirection with bounded, verified, confined document files"
+
+[dependencies]
+protocol = { path = "../protocol" }
+file_transfer = { path = "../file_transfer" }

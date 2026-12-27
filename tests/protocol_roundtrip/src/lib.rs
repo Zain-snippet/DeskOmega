@@ -85,6 +85,52 @@ mod tests {
                 timestamp_us: 654_321,
                 opus_len: 240,
             }),
+            Message::ClipboardText {
+                text: "clip".into(),
+            },
+            Message::FileOffer {
+                transfer_id: 7,
+                name: "report.bin".into(),
+                total_len: 70_000,
+                chunk_size: 16_384,
+                chunk_count: 5,
+                checksum: 0xDEAD_BEEF_CAFE_F00D,
+            },
+            Message::FileChunk {
+                transfer_id: 7,
+                index: 2,
+                data: vec![0x11; 64],
+            },
+            Message::FileComplete { transfer_id: 7 },
+            Message::FileResult {
+                transfer_id: 7,
+                ok: true,
+                detail: "stored".into(),
+            },
+            Message::TcpTunnelOpen {
+                tunnel_id: 9,
+                host: "127.0.0.1".into(),
+                port: 8080,
+            },
+            Message::TcpTunnelData {
+                tunnel_id: 9,
+                data: vec![0x22; 128],
+            },
+            Message::TcpTunnelClose { tunnel_id: 9 },
+            Message::ChatText {
+                text: "hello".into(),
+            },
+            Message::PrintJob {
+                job_id: 3,
+                name: "invoice.pdf".into(),
+                checksum: 0x0123_4567_89AB_CDEF,
+                data: vec![0x33; 256],
+            },
+            Message::PrintJobResult {
+                job_id: 3,
+                ok: true,
+                detail: "spooled".into(),
+            },
         ]
     }
 

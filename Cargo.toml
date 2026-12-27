@@ -14,6 +14,8 @@ members = [
     "crates/clipboard",
     "crates/file_transfer",
     "crates/chat",
+    "crates/tunnel",
+    "crates/virtual_printer",
     "crates/telemetry",
     "apps/viewer",
     "apps/agent",

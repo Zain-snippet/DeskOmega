@@ -21,6 +21,8 @@ dependencies = [
  "security",
  "telemetry",
  "tokio",
+ "tunnel",
+ "virtual_printer",
  "zeroize",
 ]
 
@@ -1297,6 +1299,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel"
+version = "0.1.0"
+dependencies = [
+ "protocol",
+ "security",
+ "telemetry",
+ "tokio",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1342,7 +1354,17 @@ dependencies = [
  "security",
  "telemetry",
  "tokio",
+ "tunnel",
+ "virtual_printer",
  "zeroize",
+]
+
+[[package]]
+name = "virtual_printer"
+version = "0.1.0"
+dependencies = [
+ "file_transfer",
+ "protocol",
 ]
 
 [[package]]

@@ -16,6 +16,8 @@ encoder = { path = "../../crates/encoder" }
 audio = { path = "../../crates/audio" }
 clipboard = { path = "../../crates/clipboard" }
 file_transfer = { path = "../../crates/file_transfer" }
+tunnel = { path = "../../crates/tunnel" }
+virtual_printer = { path = "../../crates/virtual_printer" }
 quinn = "0.11"
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync"] }
 zeroize = "1"
