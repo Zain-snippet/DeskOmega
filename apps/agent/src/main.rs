@@ -977,7 +977,7 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 close = true;
             }
             Message::ChatText { ref text } => {
-                match dispatch_chat_text(&grant, now, frame_epoch, 0, text) {
+                match dispatch_chat_text(&grant, now, frame_epoch, 0, text, &policy.audit) {
                     Ok(()) => {
                         reply = Message::Heartbeat { seq: 0 };
                         close = false;
