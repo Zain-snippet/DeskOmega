@@ -65,11 +65,11 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
-use ipc::{service_pipe_name, session_pipe_name, PipeConnection};
-#[cfg(windows)]
 use ipc::service::op;
 #[cfg(windows)]
 use ipc::wire::{recv_response, send_request, WireStatus};
+#[cfg(windows)]
+use ipc::{service_pipe_name, session_pipe_name, PipeConnection};
 #[cfg(windows)]
 use protocol::Permissions;
 #[cfg(windows)]
@@ -82,14 +82,14 @@ use win32::{
     GetLastError, GetMessageW, GetModuleHandleW, GetStockObject, GetWindowLongPtrW, GetWindowTextW,
     GlobalAlloc, GlobalLock, GlobalUnlock, InvalidateRect, KillTimer, LoadCursorW, MessageBoxW,
     OpenClipboard, OpenProcess, PostQuitMessage, RegisterClassExW, SendMessageW, SetBkMode,
-    SetClipboardData, SetInformationJobObject, SetTimer, SetTextColor, SetWindowLongPtrW,
-    SetWindowPos, TranslateMessage, UpdateWindow, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETTEXT,
-    WM_TIMER, WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE, BS_CHECKBOX, BS_GROUPBOX, BS_LEFTTEXT, BS_PUSHBUTTON, CF_UNICODETEXT,
-    CW_USEDEFAULT, ES_LEFT, ES_READONLY, GMEM_MOVEABLE, GWLP_USERDATA, IDC_ARROW,
-    JOB_OBJECT_BASIC_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, MB_ICONERROR,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SWP_NOACTIVATE, SWP_NOZORDER, SS_LEFT,
-    STILL_ACTIVE, TRANSPARENT, WHITE_BRUSH,
+    SetClipboardData, SetInformationJobObject, SetTextColor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, TranslateMessage, UpdateWindow, BS_CHECKBOX, BS_GROUPBOX, BS_LEFTTEXT,
+    BS_PUSHBUTTON, CF_UNICODETEXT, CW_USEDEFAULT, ES_LEFT, ES_READONLY, GMEM_MOVEABLE,
+    GWLP_USERDATA, IDC_ARROW, JOB_OBJECT_BASIC_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, MB_ICONERROR, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, SS_LEFT, STILL_ACTIVE, SWP_NOACTIVATE, SWP_NOZORDER, TRANSPARENT,
+    WHITE_BRUSH, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETTEXT,
+    WM_TIMER, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 #[cfg(windows)]
@@ -108,10 +108,7 @@ const BM_GETCHECK: u32 = 0x00F0;
 #[cfg(windows)]
 fn random_bytes(buf: &mut [u8]) {
     unsafe {
-        let ok = win32::SystemFunction036(
-            buf.as_mut_ptr() as *mut win32::c_void,
-            buf.len() as u32,
-        );
+        let ok = win32::SystemFunction036(buf.as_mut_ptr() as *mut win32::c_void, buf.len() as u32);
         if ok == 0 {
             // Fallback: time/PID-derived PRNG. Never aborts the UI over RNG.
             let mut seed = SystemTime::now()
@@ -154,7 +151,9 @@ fn session_passcode() -> String {
     const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut b = [0u8; 6];
     random_bytes(&mut b);
-    b.iter().map(|x| CHARS[*x as usize % CHARS.len()] as char).collect()
+    b.iter()
+        .map(|x| CHARS[*x as usize % CHARS.len()] as char)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -191,11 +190,17 @@ impl ProcessManager {
             );
             if ok == 0 {
                 CloseHandle(job);
-                return Err(format!("SetInformationJobObject failed ({})", GetLastError()));
+                return Err(format!(
+                    "SetInformationJobObject failed ({})",
+                    GetLastError()
+                ));
             }
             job
         };
-        Ok(Self { job, children: Mutex::new(Vec::new()) })
+        Ok(Self {
+            job,
+            children: Mutex::new(Vec::new()),
+        })
     }
 
     fn spawn(&self, mut cmd: Command) -> Result<u32, String> {
@@ -227,9 +232,10 @@ impl ProcessManager {
 
     fn stop_by_pid(&self, pid: u32) {
         let mut children = self.children.lock().unwrap();
-        if let Some(pos) = children.iter().position(|slot| {
-            slot.as_ref().map_or(false, |c| c.id() == pid)
-        }) {
+        if let Some(pos) = children
+            .iter()
+            .position(|slot| slot.as_ref().map_or(false, |c| c.id() == pid))
+        {
             if let Some(mut child) = children.get_mut(pos).and_then(|s| s.take()) {
                 let _ = child.kill();
             }
@@ -680,15 +686,7 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     st.main_hwnd = hwnd;
     let (w, h) = (920, 560);
     unsafe {
-        SetWindowPos(
-            hwnd,
-            0,
-            100,
-            100,
-            w,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        SetWindowPos(hwnd, 0, 100, 100, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     let panel_w = (w - 40) / 2 - 10;
@@ -746,8 +744,24 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     cy += 22;
     st.host_status_edit = create_edit(hwnd, 40, cy, panel_w as i32 - 120, 24, "", true, 0);
     set_edit_text(st.host_status_edit, HostStatus::Stopped.as_str());
-    create_button(hwnd, 40 + panel_w as i32 - 100, cy, 50, 24, "Start", id::HOST_START);
-    create_button(hwnd, 40 + panel_w as i32 - 40, cy, 50, 24, "Stop", id::HOST_STOP);
+    create_button(
+        hwnd,
+        40 + panel_w as i32 - 100,
+        cy,
+        50,
+        24,
+        "Start",
+        id::HOST_START,
+    );
+    create_button(
+        hwnd,
+        40 + panel_w as i32 - 40,
+        cy,
+        50,
+        24,
+        "Stop",
+        id::HOST_STOP,
+    );
     cy += 34;
 
     create_checkbox(
@@ -789,18 +803,47 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     );
     let mut cy2 = y_top + 30;
 
-    create_label(hwnd, x2 + 20, cy2, panel_w as i32, 20, "Remote address (ip:port):");
+    create_label(
+        hwnd,
+        x2 + 20,
+        cy2,
+        panel_w as i32,
+        20,
+        "Remote address (ip:port):",
+    );
     cy2 += 22;
-    st.viewer_addr_edit =
-        create_edit(hwnd, x2 + 20, cy2, panel_w as i32 - 60, 24, "127.0.0.1:4433", false, 0);
+    st.viewer_addr_edit = create_edit(
+        hwnd,
+        x2 + 20,
+        cy2,
+        panel_w as i32 - 60,
+        24,
+        "127.0.0.1:4433",
+        false,
+        0,
+    );
     cy2 += 34;
 
-    create_label(hwnd, x2 + 20, cy2, panel_w as i32, 20, "Passcode / credentials:");
+    create_label(
+        hwnd,
+        x2 + 20,
+        cy2,
+        panel_w as i32,
+        20,
+        "Passcode / credentials:",
+    );
     cy2 += 22;
     st.viewer_creds_edit = create_edit(hwnd, x2 + 20, cy2, panel_w as i32 - 60, 24, "", false, 0);
     cy2 += 34;
 
-    create_label(hwnd, x2 + 20, cy2, panel_w as i32, 20, "Relay address (optional):");
+    create_label(
+        hwnd,
+        x2 + 20,
+        cy2,
+        panel_w as i32,
+        20,
+        "Relay address (optional):",
+    );
     cy2 += 22;
     st.viewer_relay_edit = create_edit(hwnd, x2 + 20, cy2, panel_w as i32 - 60, 24, "", false, 0);
     cy2 += 34;
@@ -828,8 +871,11 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
 fn refresh_status(st: &mut AppState) {
     // Service support via the ACL'd service pipe.
     let active = service_is_active();
-    *st.service_status.lock().unwrap() =
-        if active { "Active".to_string() } else { "Not Installed".to_string() };
+    *st.service_status.lock().unwrap() = if active {
+        "Active".to_string()
+    } else {
+        "Not Installed".to_string()
+    };
 
     // Host agent liveness + control-pipe responsiveness.
     let agent_alive = st
@@ -863,7 +909,10 @@ fn refresh_status(st: &mut AppState) {
     unsafe {
         set_edit_text(st.host_status_edit, st.host_status.lock().unwrap().as_str());
         set_edit_text(st.host_svc_edit, &st.service_status.lock().unwrap());
-        set_edit_text(st.viewer_state_edit, st.viewer_status.lock().unwrap().as_str());
+        set_edit_text(
+            st.viewer_state_edit,
+            st.viewer_status.lock().unwrap().as_str(),
+        );
         InvalidateRect(st.main_hwnd, core::ptr::null_mut(), 0);
         UpdateWindow(st.main_hwnd);
     }
@@ -1031,9 +1080,9 @@ unsafe extern "system" fn wndproc(
                     });
                 }
                 id::HOST_COPY_PASSCODE => {
-                    if let Some(passcode) = with_state(hwnd, |st| {
-                        st.passcode.lock().unwrap().clone()
-                    }) {
+                    if let Some(passcode) =
+                        with_state(hwnd, |st| st.passcode.lock().unwrap().clone())
+                    {
                         let wide = to_wide(&passcode);
                         unsafe {
                             if OpenClipboard(hwnd) != 0 {
@@ -1058,12 +1107,10 @@ unsafe extern "system" fn wndproc(
                     });
                 }
                 id::VIEWER_CONNECT => {
-                    let addr = get_edit_text(
-                        with_state(hwnd, |st| st.viewer_addr_edit).unwrap_or(0),
-                    );
-                    let creds = get_edit_text(
-                        with_state(hwnd, |st| st.viewer_creds_edit).unwrap_or(0),
-                    );
+                    let addr =
+                        get_edit_text(with_state(hwnd, |st| st.viewer_addr_edit).unwrap_or(0));
+                    let creds =
+                        get_edit_text(with_state(hwnd, |st| st.viewer_creds_edit).unwrap_or(0));
                     // Credentials are intentionally not logged or persisted.
                     let _ = creds;
                     spawn_viewer(hwnd, &addr, &creds);
@@ -1080,20 +1127,16 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
-        WM_CTLCOLORSTATIC => {
-            unsafe {
-                SetBkMode(wparam as isize, TRANSPARENT);
-                SetTextColor(wparam as isize, 0x000000);
-                GetStockObject(WHITE_BRUSH) as isize
-            }
-        }
-        WM_CTLCOLOREDIT => {
-            unsafe {
-                SetBkMode(wparam as isize, TRANSPARENT);
-                SetTextColor(wparam as isize, 0x000000);
-                GetStockObject(WHITE_BRUSH) as isize
-            }
-        }
+        WM_CTLCOLORSTATIC => unsafe {
+            SetBkMode(wparam as isize, TRANSPARENT);
+            SetTextColor(wparam as isize, 0x000000);
+            GetStockObject(WHITE_BRUSH) as isize
+        },
+        WM_CTLCOLOREDIT => unsafe {
+            SetBkMode(wparam as isize, TRANSPARENT);
+            SetTextColor(wparam as isize, 0x000000);
+            GetStockObject(WHITE_BRUSH) as isize
+        },
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }

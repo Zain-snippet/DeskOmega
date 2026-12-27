@@ -35,9 +35,7 @@ pub struct MSG {
 pub struct WNDCLASSEXW {
     pub cb_size: u32,
     pub style: u32,
-    pub lpfn_wnd_proc: Option<
-        unsafe extern "system" fn(HWND, u32, usize, isize) -> isize,
-    >,
+    pub lpfn_wnd_proc: Option<unsafe extern "system" fn(HWND, u32, usize, isize) -> isize>,
     pub cb_cls_extra: i32,
     pub cb_wnd_extra: i32,
     pub h_instance: HINSTANCE,
@@ -79,12 +77,7 @@ extern "system" {
         cy: i32,
         u_flags: u32,
     ) -> i32;
-    pub fn SendMessageW(
-        hwnd: HWND,
-        msg: u32,
-        w_param: usize,
-        l_param: isize,
-    ) -> isize;
+    pub fn SendMessageW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize;
     pub fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
     pub fn SetWindowLongPtrW(hwnd: HWND, n_index: i32, dw_new_long: isize) -> isize;
     pub fn SetTimer(
@@ -103,12 +96,8 @@ extern "system" {
     pub fn TranslateMessage(lp_msg: *const MSG) -> i32;
     pub fn DispatchMessageW(lp_msg: *const MSG) -> isize;
     pub fn PostQuitMessage(n_exit_code: i32);
-    pub fn MessageBoxW(
-        hwnd: HWND,
-        lp_text: *const u16,
-        lp_caption: *const u16,
-        u_type: u32,
-    ) -> i32;
+    pub fn MessageBoxW(hwnd: HWND, lp_text: *const u16, lp_caption: *const u16, u_type: u32)
+        -> i32;
     pub fn InvalidateRect(hwnd: HWND, lp_rect: *mut c_void, b_erase: i32) -> i32;
     pub fn UpdateWindow(hwnd: HWND) -> i32;
     pub fn OpenClipboard(h_wnd_new_owner: HWND) -> i32;
@@ -147,10 +136,7 @@ pub struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
 
 #[link(name = "kernel32")]
 extern "system" {
-    pub fn CreateJobObjectW(
-        lp_job_attributes: *const c_void,
-        lp_name: *const u16,
-    ) -> HANDLE;
+    pub fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> HANDLE;
     pub fn SetInformationJobObject(
         h_job: HANDLE,
         job_object_info_class: u32,
@@ -160,11 +146,8 @@ extern "system" {
     pub fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
     pub fn CloseHandle(h_object: HANDLE) -> i32;
     pub fn GetLastError() -> u32;
-    pub fn OpenProcess(
-        dw_desired_access: u32,
-        b_inherit_handle: i32,
-        dw_process_id: u32,
-    ) -> HANDLE;
+    pub fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
+        -> HANDLE;
     pub fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut u32) -> i32;
     pub fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> i32;
 }
