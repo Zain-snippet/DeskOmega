@@ -119,14 +119,28 @@ GitHub Actions run [`52143191485`](https://github.com/Zain-snippet/DeskOmega/act
 - Ubuntu deterministic fuzz smoke passed; all five 30-second coverage-guided campaigns passed: `protocol_frame`, `protocol_media`, `ipc_wire`, `ipc_service`, and `relay_packet`. Fuzz corpus/artifacts were uploaded.
 - The Windows ZIP and SHA-256 sidecar were uploaded as CI artifact `deskomega-windows-4b8bc1cdda0f6f439bfd57ead48606ddba632566`; fuzz artifacts were also uploaded.
 
+### Versioned GitHub release
+
+Commit `c702408 docs: add root README, installation/configuration/security guides` added user-facing documentation and included `docs/` plus `SECURITY.md` in the release ZIP via `Build-Release.ps1`. Tag `v0.1.0` (matching the workspace version in `Cargo.toml`) was created and pushed, triggering `release.yml`.
+
+GitHub Actions release run [`52150282161`](https://github.com/Zain-snippet/DeskOmega/actions/runs/52150282161), on tag `v0.1.0`, completed successfully:
+
+- Release `v0.1.0` published at <https://github.com/Zain-snippet/DeskOmega/releases/tag/v0.1.0> (not a draft, not a prerelease).
+- Assets published: `DeskOmega-0.1.0-windows-x64.zip` (5,028,279 bytes) and `DeskOmega-0.1.0-windows-x64.zip.sha256` sidecar.
+- Release artifact checksums independently verified: the downloaded archive's SHA-256 (`d4bcfa23e825b06ce18990f8d86be0c6b5c8e67351c40e05e914130b65fb0e5b`) matches the published `.sha256` sidecar.
+- The ZIP contains `agent.exe`, `viewer.exe`, `system_service.exe`, `Install-DeskOmega.ps1`, `config/*.example.txt`, `SHA256SUMS.txt`, `README.md`, `docs/` (`INSTALLATION.md`, `CONFIGURATION.md`), and root `SECURITY.md`.
+
+The CI run triggered by the docs commit, [`52150151869`](https://github.com/Zain-snippet/DeskOmega/actions/runs/52150151869), also passed: Windows tests, Clippy, release build, and Windows package creation (ZIP SHA-256 `aafc5cb9107c0a31f1742b3fb0066a96808cbd5a28d2a1ea05c8a90656f1cbb9`) all green.
+
 ### Current completion snapshot
 
 | Workstream | Current status |
 |---|---|
 | Workspace formatting, warnings and Clippy | Fresh checks pass; `-D warnings` clean |
 | Workspace tests and release build | Fresh local checks pass; 224 tests, full workspace release build |
-| Windows release packaging | Package and checksum verified; privileged installation/upgrade/uninstall not executed |
-| CI workflows | GitHub Actions run `52143191485` passed on commit `4b8bc1c`; Windows checks, release packaging and Linux fuzz job green |
+| Windows release packaging | Package and checksum verified locally and on CI; versioned release `v0.1.0` published with ZIP + `.sha256` sidecar; privileged installation/upgrade/uninstall not executed |
+| CI workflows | Runs `52143191485` (code fixes) and `52150151869` (docs/packaging) passed; Windows checks, release packaging and Linux fuzz job green |
+| Versioned release | `v0.1.0` tag pushed; release run `52150282161` published `DeskOmega-0.1.0-windows-x64.zip` + `.sha256` sidecar; checksums independently verified |
 | Coverage-guided fuzzing | All five 30-second Ubuntu campaigns and deterministic fuzz smoke passed in run `52143191485`; artifacts uploaded |
 | SCM lifecycle/recovery and reboot | Code/tests present; privileged lifecycle and reboot checks outstanding |
 | Two-machine/cross-network | Deferred by instruction; not performed |
