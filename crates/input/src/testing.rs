@@ -9,6 +9,7 @@ pub enum RecordedEvent {
     MouseMove { x: i32, y: i32 },
     MouseButton { button: u8, down: bool },
     MouseWheel { delta_y: i16 },
+    ClipboardText { len: usize },
 }
 
 #[derive(Debug, Default)]
@@ -42,7 +43,7 @@ impl InputSink for RecordingSink {
     }
 
     fn clipboard_text(&mut self, text: &str) -> Result<(), InputError> {
-        self.events.push(RecordedEvent::MouseWheel { delta_y: text.len() as i16 });
+        self.events.push(RecordedEvent::ClipboardText { len: text.len() });
         Ok(())
     }
 }

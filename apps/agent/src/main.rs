@@ -976,6 +976,41 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 };
                 close = true;
             }
+            Message::ClipboardText { ref text } => {
+                let text_len = text.len().to_string();
+                let epoch_s = grant.session_epoch().to_string();
+                match dispatcher.dispatch_clipboard_text(&grant, now, frame_epoch, text) {
+                    Ok(()) => {
+                        policy.audit.record(
+                            "clipboard.received",
+                            &[
+                                ("session_epoch", epoch_s.as_str()),
+                                ("text_len", text_len.as_str()),
+                                ("granted", "true"),
+                            ],
+                        );
+                        reply = Message::Heartbeat { seq: 0 };
+                        close = false;
+                    }
+                    Err(e) => {
+                        let reason = e.to_string();
+                        policy.audit.record(
+                            "clipboard.rejected",
+                            &[
+                                ("session_epoch", epoch_s.as_str()),
+                                ("text_len", text_len.as_str()),
+                                ("granted", "false"),
+                                ("reason", reason.as_str()),
+                            ],
+                        );
+                        eprintln!("[agent] clipboard rejected (type {}): {e}", msg.type_code());
+                        reply = Message::Goodbye {
+                            reason: goodbye_reason(&e),
+                        };
+                        close = true;
+                    }
+                }
+            }
             Message::ChatText { ref text } => {
                 match dispatch_chat_text(&grant, now, frame_epoch, 0, text, &policy.audit) {
                     Ok(()) => {

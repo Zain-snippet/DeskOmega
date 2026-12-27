@@ -155,21 +155,22 @@ impl<S: InputSink> InputDispatcher<S> {
     }
 
     /// Dispatch a clipboard text event after enforcing `clipboard_input`.
+    ///
+    /// Clipboard messages carry no sequence number of their own; the grant
+    /// (time window, epoch, capability) and the bounded UTF-8 payload are
+    /// checked on every call before the sink is invoked.
     pub fn dispatch_clipboard_text(
         &mut self,
         grant: &SessionGrant,
         now_ms: u64,
         epoch: u64,
-        seq: u64,
         text: &str,
     ) -> Result<(), InputError> {
         grant
             .require(now_ms, epoch, Capability::ClipboardInput)
             .map_err(InputError::Security)?;
-        self.check_sequence(seq, epoch)?;
-        self.sink.clipboard_text(text)?;
-        self.last_seq = seq;
-        Ok(())
+        clipboard::validate_text(text).map_err(|e| InputError::ClipboardError(e.to_string()))?;
+        self.sink.clipboard_text(text)
     }
 
     /// Convenience: dispatch a protocol input message with grant enforcement.
@@ -376,6 +377,31 @@ mod tests {
         // After reset, seq must be greater than 10.
         assert!(d.dispatch_key(&g, 150, 7, 10, 31, true).is_err());
         assert!(d.dispatch_key(&g, 150, 7, 11, 31, true).is_ok());
+    }
+
+    #[test]
+    fn clipboard_requires_grant_and_rejects_oversize_without_calling_sink() {
+        let mut d = InputDispatcher::with_sink(RecordingSink::default());
+        let without = grant(
+            Permissions::SCREEN_VIEW | Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT,
+        );
+        assert!(d.dispatch_clipboard_text(&without, 150, 7, "hello").is_err());
+        assert!(d.sink().events.is_empty());
+
+        let with = grant(Permissions::SCREEN_VIEW | Permissions::CLIPBOARD);
+        d.dispatch_clipboard_text(&with, 150, 7, "hello").unwrap();
+        assert_eq!(d.sink().events, vec![RecordedEvent::ClipboardText { len: 5 }]);
+
+        let oversized = "x".repeat(clipboard::MAX_CLIPBOARD_TEXT + 1);
+        assert!(matches!(
+            d.dispatch_clipboard_text(&with, 150, 7, &oversized).unwrap_err(),
+            InputError::ClipboardError(_)
+        ));
+        assert_eq!(d.sink().events.len(), 1);
+        // Expired grant or wrong epoch are rejected before the sink.
+        assert!(d.dispatch_clipboard_text(&with, 200, 7, "late").is_err());
+        assert!(d.dispatch_clipboard_text(&with, 150, 8, "epoch").is_err());
+        assert_eq!(d.sink().events.len(), 1);
     }
 
     #[test]
