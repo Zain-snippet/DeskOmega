@@ -15,6 +15,8 @@ pub mod msg_type {
     pub const PERMISSION_UPDATE: u16 = 6;
     pub const HEARTBEAT: u16 = 7;
     pub const GOODBYE: u16 = 8;
+    pub const PASSWORD_CHALLENGE: u16 = 9;
+    pub const PASSWORD_RESPONSE: u16 = 15;
     // Input plane
     pub const KEY_EVENT: u16 = 10;
     pub const MOUSE_MOVE: u16 = 11;
@@ -57,6 +59,8 @@ pub const MAX_DEVICE_ID_LEN: usize = 255;
 pub const MAX_VERSIONS: usize = 16;
 pub const MAX_AUTH_RESPONSE_LEN: usize = 1024;
 pub const MAX_AUTH_SIGNATURE_LEN: usize = 1024;
+pub const MAX_PASSWORD_PROOF_LEN: usize = 64;
+pub const PASSWORD_SALT_LEN: usize = 16;
 pub const MAX_VIDEO_PAYLOAD: usize = 1024 * 1024;
 pub const MAX_AUDIO_PAYLOAD: usize = 16 * 1024;
 pub const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
@@ -173,6 +177,21 @@ pub enum Message {
     Goodbye {
         reason: u16,
     },
+    /// Unattended-access Argon2id challenge sent by the agent when the client
+    /// is not a paired device and an unattended profile is configured.
+    PasswordChallenge {
+        version: u8,
+        m_cost_kib: u32,
+        t_cost: u32,
+        p_cost: u32,
+        salt: [u8; PASSWORD_SALT_LEN],
+    },
+    /// Client answer to `PasswordChallenge`: HMAC-SHA256(Argon2id(password),
+    /// transcript) where the transcript binds both handshake nonces, the
+    /// client public key, version and KDF parameters. Never the password.
+    PasswordResponse {
+        proof: Vec<u8>,
+    },
     // ---- Input ----
     KeyEvent {
         seq: u64,
@@ -266,6 +285,8 @@ impl Message {
             Message::PermissionUpdate { .. } => PERMISSION_UPDATE,
             Message::Heartbeat { .. } => HEARTBEAT,
             Message::Goodbye { .. } => GOODBYE,
+            Message::PasswordChallenge { .. } => PASSWORD_CHALLENGE,
+            Message::PasswordResponse { .. } => PASSWORD_RESPONSE,
             Message::KeyEvent { .. } => KEY_EVENT,
             Message::MouseMove { .. } => MOUSE_MOVE,
             Message::MouseButton { .. } => MOUSE_BUTTON,
@@ -336,6 +357,22 @@ impl Message {
             }
             Message::Heartbeat { seq } => w.u64(*seq),
             Message::Goodbye { reason } => w.u16(*reason),
+            Message::PasswordChallenge {
+                version,
+                m_cost_kib,
+                t_cost,
+                p_cost,
+                salt,
+            } => {
+                w.u8(*version);
+                w.u32(*m_cost_kib);
+                w.u32(*t_cost);
+                w.u32(*p_cost);
+                w.raw(salt);
+            }
+            Message::PasswordResponse { proof } => {
+                w.bytes_capped(proof, MAX_PASSWORD_PROOF_LEN)?;
+            }
             Message::KeyEvent {
                 seq,
                 scan_code,
@@ -516,6 +553,26 @@ impl Message {
             }
             HEARTBEAT => Message::Heartbeat { seq: r.u64()? },
             GOODBYE => Message::Goodbye { reason: r.u16()? },
+            PASSWORD_CHALLENGE => {
+                let version = r.u8()?;
+                let m_cost_kib = r.u32()?;
+                let t_cost = r.u32()?;
+                let p_cost = r.u32()?;
+                let salt_bytes = r.raw(PASSWORD_SALT_LEN)?;
+                let mut salt = [0u8; PASSWORD_SALT_LEN];
+                salt.copy_from_slice(salt_bytes);
+                Message::PasswordChallenge {
+                    version,
+                    m_cost_kib,
+                    t_cost,
+                    p_cost,
+                    salt,
+                }
+            }
+            PASSWORD_RESPONSE => {
+                let proof = r.bytes_capped(MAX_PASSWORD_PROOF_LEN)?.to_vec();
+                Message::PasswordResponse { proof }
+            }
             KEY_EVENT => {
                 let seq = r.u64()?;
                 let scan_code = r.u16()?;
@@ -651,7 +708,8 @@ pub fn channel_of(code: u16) -> Channel {
     use msg_type::*;
     match code {
         HELLO | HELLO_ACK | AUTH_CHALLENGE | AUTH_RESPONSE | SESSION_GRANT | PERMISSION_UPDATE
-        | HEARTBEAT | GOODBYE | VIDEO_CONFIG | REQUEST_KEYFRAME => Channel::Control,
+        | HEARTBEAT | GOODBYE | PASSWORD_CHALLENGE | PASSWORD_RESPONSE | VIDEO_CONFIG
+        | REQUEST_KEYFRAME => Channel::Control,
         KEY_EVENT | MOUSE_MOVE | MOUSE_BUTTON | MOUSE_WHEEL | INPUT_RESET => Channel::Input,
         VIDEO_DATAGRAM => Channel::Video,
         AUDIO_DATAGRAM => Channel::Audio,
@@ -668,7 +726,8 @@ pub fn max_payload_for(code: u16) -> Option<usize> {
     use msg_type::*;
     match code {
         HELLO | HELLO_ACK | AUTH_CHALLENGE | AUTH_RESPONSE | SESSION_GRANT | PERMISSION_UPDATE
-        | HEARTBEAT | GOODBYE | VIDEO_CONFIG | REQUEST_KEYFRAME => Some(MAX_CONTROL_PAYLOAD),
+        | HEARTBEAT | GOODBYE | PASSWORD_CHALLENGE | PASSWORD_RESPONSE | VIDEO_CONFIG
+        | REQUEST_KEYFRAME => Some(MAX_CONTROL_PAYLOAD),
         KEY_EVENT | MOUSE_MOVE | MOUSE_BUTTON | MOUSE_WHEEL | INPUT_RESET => Some(MAX_INPUT_PAYLOAD),
         VIDEO_DATAGRAM => Some(MAX_VIDEO_PAYLOAD),
         AUDIO_DATAGRAM => Some(MAX_AUDIO_PAYLOAD),

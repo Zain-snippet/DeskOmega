@@ -1,10 +1,16 @@
-//! DeskOmega security: device identity (Ed25519) and capability-based
-//! `SessionGrant` validation enforced by the receiving endpoint.
+//! DeskOmega security: device identity (Ed25519), DPAPI secret store, device
+//! pairing, Argon2id unattended-access verifiers, signed update manifests and
+//! capability-based `SessionGrant` validation enforced by the receiving
+//! endpoint.
 
 pub mod auth;
 pub mod error;
 pub mod grants;
 pub mod identity;
+pub mod pairing;
+pub mod store;
+pub mod unattended;
+pub mod update;
 
 pub use auth::{
     create_client_proof, create_server_proof, random_nonce, verify_client_proof,

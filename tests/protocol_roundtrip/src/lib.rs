@@ -41,6 +41,16 @@ mod tests {
             },
             Message::Heartbeat { seq: 99 },
             Message::Goodbye { reason: 7 },
+            Message::PasswordChallenge {
+                version: 1,
+                m_cost_kib: 19_456,
+                t_cost: 2,
+                p_cost: 1,
+                salt: [0x7C; 16],
+            },
+            Message::PasswordResponse {
+                proof: vec![0xAB; 32],
+            },
             Message::KeyEvent {
                 seq: 1,
                 scan_code: 30,
@@ -259,6 +269,29 @@ mod tests {
             versions: vec![1; MAX_VERSIONS],
         };
         assert!(encode_frame(1, &ok).is_ok());
+
+        // Oversized unattended password proof (cap 64 bytes).
+        let msg = Message::PasswordResponse {
+            proof: vec![0u8; protocol::messages::MAX_PASSWORD_PROOF_LEN + 1],
+        };
+        assert!(matches!(
+            encode_frame(1, &msg),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+        // Exact proof cap is accepted and both new messages are control-plane.
+        assert!(encode_frame(1, &Message::PasswordResponse { proof: vec![0u8; 64] }).is_ok());
+        assert_eq!(
+            protocol::channel_of(protocol::msg_type::PASSWORD_CHALLENGE),
+            protocol::Channel::Control
+        );
+        assert_eq!(
+            protocol::channel_of(protocol::msg_type::PASSWORD_RESPONSE),
+            protocol::Channel::Control
+        );
+        assert_eq!(
+            protocol::max_payload_for(protocol::msg_type::PASSWORD_RESPONSE),
+            Some(MAX_CONTROL_PAYLOAD)
+        );
     }
 
     const SID: [u8; 16] = [0xAB; 16];

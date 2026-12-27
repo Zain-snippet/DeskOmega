@@ -35,10 +35,13 @@ use overlay_win32::{
     OverlayConfig, OS_BUILD_WDA_EXCLUDEFROMCAPTURE,
 };
 use protocol::{decode_video_datagram, Message, Permissions, PROTOCOL_VERSION};
+use security::unattended::{self, Argon2Params, UNATTENDED_PROTOCOL_VERSION};
 use security::{
-    create_client_proof, parse_hex_key, verify_server_proof, DeviceIdentity, SessionGrant,
+    create_client_proof, parse_hex_key, store, verify_server_proof, SessionGrant,
 };
+use zeroize::Zeroizing;
 use std::collections::BTreeSet;
+use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -666,6 +669,11 @@ struct ClientConfig {
     timeout_ms: u64,
     control: bool,
     input_demo: bool,
+    identity_path: Option<PathBuf>,
+    /// `--password-stdin`: unattended password read once from stdin, kept in
+    /// zeroizing memory and never logged.
+    password_stdin: bool,
+    password: Option<Zeroizing<String>>,
 }
 
 fn push_decoded_frame(frame: decoder::DecodedFrame) {
@@ -737,11 +745,41 @@ async fn send_keyframe_request(
     }
 }
 
+fn goodbye_hint(reason: u16) -> &'static str {
+    match reason {
+        1 => "no grant",
+        2 => "bad grant",
+        3 => "permission denied",
+        4 => "grant invalid",
+        5 => "epoch mismatch",
+        6 => "stale sequence",
+        7 => "unsupported message",
+        8 => "authentication failed",
+        9 => "device not paired and no unattended profile configured",
+        10 => "unattended authentication locked out",
+        _ => "unknown reason",
+    }
+}
+
 async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
-    let identity = DeviceIdentity::generate();
+    // Persistent Ed25519 device identity, DPAPI-protected so pairing survives
+    // viewer restarts. Corruption fails closed (never silently regenerated).
+    let identity_path = match &cfg.identity_path {
+        Some(p) => p.clone(),
+        None => store::default_data_path("viewer-identity.bin")
+            .map_err(|e| format!("identity path resolution failed: {e}"))?,
+    };
+    let (identity, identity_created) = store::load_or_create_identity(&identity_path).map_err(|e| {
+        format!(
+            "cannot load viewer identity {} (failing closed): {e}",
+            identity_path.display()
+        )
+    })?;
     eprintln!(
-        "[viewer] client device_id={} connecting to {}",
+        "[viewer] client device_id={} identity={} ({}) connecting to {}",
         identity.device_id(),
+        if identity_created { "created" } else { "loaded" },
+        identity_path.display(),
         cfg.connect
     );
     let client = QuicClient::bind_pinned(cfg.pin.clone())
@@ -829,11 +867,109 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
         st.server_device_id = Some(server_device_id.clone());
     }
 
-    // 4) Agent-issued SessionGrant
-    let (_, grant_msg) = tokio::time::timeout(Duration::from_secs(10), networking::recv_message(&conn))
-        .await
-        .map_err(|_| "timed out waiting for SessionGrant".to_string())?
-        .map_err(|e| format!("SessionGrant receive failed: {e}"))?;
+    // 4) Agent response: either an immediate SessionGrant (paired device) or
+    //    an Argon2id PasswordChallenge (unattended login), or Goodbye (e.g.
+    //    reason=9 not paired, reason=10 locked out).
+    let (_, first_after_auth) =
+        tokio::time::timeout(Duration::from_secs(10), networking::recv_message(&conn))
+            .await
+            .map_err(|_| "timed out waiting for SessionGrant".to_string())?
+            .map_err(|e| format!("SessionGrant receive failed: {e}"))?;
+    let grant_msg = match first_after_auth {
+        g @ Message::SessionGrant(_) => g,
+        Message::PasswordChallenge {
+            version,
+            m_cost_kib,
+            t_cost,
+            p_cost,
+            salt,
+        } => {
+            if version != UNATTENDED_PROTOCOL_VERSION {
+                return Err(format!(
+                    "agent sent unsupported password challenge version {version}"
+                ));
+            }
+            let params = Argon2Params {
+                m_cost_kib,
+                t_cost,
+                p_cost,
+            };
+            params
+                .validate()
+                .map_err(|e| format!("agent sent invalid password challenge: {e}"))?;
+            let Some(password) = cfg.password.as_ref() else {
+                // No password supplied: decline cleanly instead of guessing.
+                let _ = request(&conn, 0, &Message::Goodbye { reason: 0 }).await;
+                return Err(
+                    "agent requires unattended password authentication; supply it on stdin with --password-stdin"
+                        .into(),
+                );
+            };
+            eprintln!(
+                "[viewer] agent requested unattended password (Argon2id m_cost_kib={} t_cost={} p_cost={}); deriving proof locally",
+                m_cost_kib, t_cost, p_cost
+            );
+            let transcript = unattended::build_transcript(
+                version,
+                &client_nonce,
+                &server_nonce,
+                &client_pk,
+                &params,
+                &salt,
+            );
+            let proof = unattended::client_proof(
+                password.as_bytes(),
+                &params,
+                &salt,
+                &transcript,
+            )
+            .map_err(|e| format!("password derivation failed: {e}"))?;
+            let (_, reply) = request(
+                &conn,
+                0,
+                &Message::PasswordResponse {
+                    proof: proof.to_vec(),
+                },
+            )
+            .await
+            .map_err(|e| format!("PasswordResponse failed: {e}"))?;
+            match reply {
+                Message::Heartbeat { .. } => {}
+                Message::Goodbye { reason } => {
+                    return Err(format!(
+                        "agent rejected unattended password (Goodbye reason={reason}: {})",
+                        goodbye_hint(reason)
+                    ))
+                }
+                other => {
+                    return Err(format!("unexpected reply to PasswordResponse: {other:?}"))
+                }
+            }
+            eprintln!("[viewer] unattended password accepted; waiting for SessionGrant");
+            let (_, next) =
+                tokio::time::timeout(Duration::from_secs(10), networking::recv_message(&conn))
+                    .await
+                    .map_err(|_| "timed out waiting for SessionGrant".to_string())?
+                    .map_err(|e| format!("SessionGrant receive failed: {e}"))?;
+            match next {
+                g @ Message::SessionGrant(_) => g,
+                Message::Goodbye { reason } => {
+                    return Err(format!(
+                        "agent closed with Goodbye reason={reason}: {}",
+                        goodbye_hint(reason)
+                    ))
+                }
+                other => return Err(format!("expected SessionGrant, got {other:?}")),
+            }
+        }
+        Message::Goodbye { reason } => {
+            return Err(format!(
+                "agent rejected session (Goodbye reason={reason}: {})",
+                goodbye_hint(reason)
+            ))
+        }
+        other => return Err(format!("expected SessionGrant, got {other:?}")),
+    };
     let grant = SessionGrant::from_message(&grant_msg)
         .map_err(|e| format!("invalid SessionGrant from agent: {e}"))?;
     let epoch = grant.session_epoch();
@@ -910,7 +1046,29 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     let mut datagrams_ignored = 0u64;
 
     loop {
+        // Once the overlay reports completion (or failure) tear the QUIC
+        // session down explicitly so the agent observes the disconnect
+        // immediately and records `session.ended` instead of waiting for an
+        // idle timeout.
+        let (session_completed, session_failed, session_active) = {
+            let st = render_state();
+            (st.completed, st.failed, st.active)
+        };
+        if session_completed || session_failed || !session_active {
+            conn.close(quinn::VarInt::from_u32(0), b"viewer-done");
+            eprintln!(
+                "[viewer] session closing (completed={} failed={} active={}); sent QUIC CONNECTION_CLOSE",
+                session_completed, session_failed, session_active
+            );
+            // Give the QUIC endpoint driver time to transmit the
+            // CONNECTION_CLOSE frame before the runtime is dropped.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return Ok(());
+        }
         tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                continue;
+            }
             dg = conn.read_datagram() => {
                 let bytes = match dg {
                     Ok(b) => b,
@@ -1118,7 +1276,7 @@ fn run_connect(cfg: ClientConfig) -> i32 {
     }
 
     let worker_cfg = cfg.clone();
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1228,6 +1386,9 @@ fn run_connect(cfg: ClientConfig) -> i32 {
         st.active = false;
         st.frame = None;
     }
+    // Give the network worker a moment to send QUIC CONNECTION_CLOSE so the
+    // agent can promptly record `session.ended` (bounded by its own polling).
+    let _ = worker.join();
     unregister_hotkeys(hwnd, &hotkeys);
     window::destroy_window(hwnd);
     window::unregister_window_class(CLASS_NAME);
@@ -1387,15 +1548,24 @@ fn print_help() {
     println!("  viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)");
     println!("         [--server-key <ed25519-pubkey-hex>] [--frames <N>] [--bmp <path>]");
     println!("         [--timeout-ms <ms>] [--control] [--input-demo]");
+    println!("         [--identity <file>] [--password-stdin]");
     println!("                    Connect to an agent, authenticate, decode and render live video");
     println!("                    --control lets the overlay send keyboard/mouse input when the");
     println!("                    agent-issued grant allows it (overlay window must have focus);");
     println!("                    --input-demo posts a scripted input sequence for automated tests");
+    println!("                    --password-stdin reads one unattended password line from stdin");
+    println!("                    (zeroized; used only if the agent sends PasswordChallenge);");
+    println!("                    --identity overrides the DPAPI-protected identity file");
+    println!("  viewer --show-identity [--identity <file>]");
+    println!("                    Print this viewer's persistent device_id + Ed25519 public key");
+    println!("                    (pair it on the agent with: agent --pair <public_key>)");
     println!("  viewer --help     Show this help");
     println!("  viewer --version  Show version");
     println!();
     println!("Connected mode pins the agent's TLS certificate (raw DER file or SHA-256");
     println!("fingerprint printed by `agent`) and optionally pins the agent's Ed25519 key.");
+    println!("The viewer's Ed25519 identity is persisted DPAPI-protected at");
+    println!("%LOCALAPPDATA%\\DeskOmega\\viewer-identity.bin so pairing survives restarts.");
     println!("Hotkeys (when running interactively):");
     println!("  Ctrl+Alt+Up/Down  opacity +-15 (clamped 0..=255)");
     println!("  Ctrl+Alt+O        toggle opacity preset 160 <-> 255");
@@ -1416,6 +1586,79 @@ fn parse_cert_file(path: &str) -> Result<Vec<u8>, String> {
     Ok(der)
 }
 
+fn run_show_identity(args: &[String]) -> i32 {
+    let mut identity_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--show-identity" => {}
+            "--identity" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => identity_path = Some(PathBuf::from(v)),
+                    None => {
+                        eprintln!("viewer: --identity requires a file path");
+                        return 2;
+                    }
+                }
+            }
+            other => {
+                eprintln!("viewer: unknown argument '{other}' for --show-identity");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let path = match identity_path {
+        Some(p) => p,
+        None => match store::default_data_path("viewer-identity.bin") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("viewer: {e}");
+                return 1;
+            }
+        },
+    };
+    match store::load_or_create_identity(&path) {
+        Ok((identity, created)) => {
+            println!("device_id: {}", identity.device_id());
+            println!("public_key: {}", security::hex_encode(&identity.public_key()));
+            println!(
+                "identity_file: {} ({})",
+                path.display(),
+                if created { "created" } else { "loaded" }
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!(
+                "viewer: cannot load identity {} (failing closed): {e}",
+                path.display()
+            );
+            1
+        }
+    }
+}
+
+fn read_password_stdin() -> Result<Zeroizing<String>, String> {
+    let mut line = Zeroizing::new(String::new());
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let n = lock
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read password from stdin: {e}"))?;
+    if n == 0 {
+        return Err("--password-stdin: no password provided on stdin".into());
+    }
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    if line.is_empty() {
+        return Err("--password-stdin: password must not be empty".into());
+    }
+    Ok(line)
+}
+
 /// Returns either a connected-mode config or None for legacy modes.
 fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
     if !args.iter().any(|a| a == "--connect") {
@@ -1430,6 +1673,8 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
     let mut timeout_ms: u64 = 30_000;
     let mut control = false;
     let mut input_demo = false;
+    let mut identity_path: Option<PathBuf> = None;
+    let mut password_stdin = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1491,6 +1736,12 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
             }
             "--control" => control = true,
             "--input-demo" => input_demo = true,
+            "--identity" => {
+                i += 1;
+                let value = args.get(i).ok_or("--identity requires a file path")?;
+                identity_path = Some(PathBuf::from(value));
+            }
+            "--password-stdin" => password_stdin = true,
             other => return Err(format!("unknown argument '{other}' for --connect mode")),
         }
         i += 1;
@@ -1521,6 +1772,9 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
         timeout_ms,
         control,
         input_demo,
+        identity_path,
+        password_stdin,
+        password: None,
     }))
 }
 
@@ -1536,8 +1790,24 @@ fn main() {
             println!("viewer {}", env!("CARGO_PKG_VERSION"));
             0
         }
+        Some("--show-identity") => run_show_identity(&args),
         Some("--connect") => match parse_connect_args(&args) {
-            Ok(Some(cfg)) => run_connect(cfg),
+            Ok(Some(mut cfg)) => {
+                if cfg.password_stdin {
+                    match read_password_stdin() {
+                        Ok(pw) => {
+                            cfg.password = Some(pw);
+                            run_connect(cfg)
+                        }
+                        Err(e) => {
+                            eprintln!("viewer: {e}");
+                            2
+                        }
+                    }
+                } else {
+                    run_connect(cfg)
+                }
+            }
             Ok(None) => 0,
             Err(e) => {
                 eprintln!("viewer: {e}\n");

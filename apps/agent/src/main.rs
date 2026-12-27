@@ -39,15 +39,22 @@ use ipc::wire::WireStatus;
 use networking::{CertPin, QuicServer};
 use protocol::{Message, Permissions, PROTOCOL_VERSION};
 use quinn::Connection;
+use security::pairing;
+use security::store;
+use security::unattended::{self, UnattendedRecord, UNATTENDED_PROTOCOL_VERSION};
+use security::update;
 use security::{
     create_server_proof, device_id_matches, random_nonce, verify_client_proof, DeviceIdentity,
     SecurityError, SessionGrant,
 };
+use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use telemetry::audit::AuditLog;
+use zeroize::Zeroizing;
 
 /// Shared control state for live sessions: an input-revocation generation
 /// (bumped by the control pipe's `revoke`) and an async wake-up source so
@@ -132,10 +139,59 @@ const GOODBYE_EPOCH: u16 = 5;
 const GOODBYE_STALE_SEQ: u16 = 6;
 const GOODBYE_UNSUPPORTED: u16 = 7;
 const GOODBYE_AUTH_FAILED: u16 = 8;
+const GOODBYE_NOT_PAIRED: u16 = 9;
+const GOODBYE_LOCKED_OUT: u16 = 10;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_GRANT_TTL_MS: u64 = 30 * 60 * 1000;
 const MAX_GRANT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Unattended password brute-force protection: after this many consecutive
+/// invalid proofs the unattended path is locked for `UNATTENDED_LOCKOUT_MS`.
+const MAX_UNATTENDED_FAILURES: u32 = 5;
+const UNATTENDED_LOCKOUT_MS: u64 = 60_000;
+
+/// Shared lockout state for unattended password authentication.
+#[derive(Debug, Default)]
+struct AuthLimiter {
+    failures: u32,
+    locked_until_ms: u64,
+}
+
+impl AuthLimiter {
+    fn normalize(&mut self, now_ms: u64) {
+        if self.locked_until_ms != 0 && now_ms >= self.locked_until_ms {
+            self.locked_until_ms = 0;
+            self.failures = 0;
+        }
+    }
+
+    fn locked_remaining_ms(&self, now_ms: u64) -> Option<u64> {
+        if self.locked_until_ms > now_ms {
+            Some(self.locked_until_ms - now_ms)
+        } else {
+            None
+        }
+    }
+
+    /// Count one failed proof. Returns `Some(lockout_ms)` when this failure
+    /// triggers a lockout.
+    fn record_failure(&mut self, now_ms: u64) -> Option<u64> {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= MAX_UNATTENDED_FAILURES {
+            self.failures = 0;
+            self.locked_until_ms = now_ms.saturating_add(UNATTENDED_LOCKOUT_MS);
+            Some(UNATTENDED_LOCKOUT_MS)
+        } else {
+            None
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.failures = 0;
+        self.locked_until_ms = 0;
+    }
+}
 
 /// Input sink that logs by default or forwards to real Win32 `SendInput` when
 /// the operator explicitly opted in with `--allow-input`.
@@ -242,6 +298,17 @@ struct Policy {
     allow_live_input: bool,
     grant_ttl_ms: u64,
     signals: Arc<ControlSignals>,
+    /// Pairing allow-list file (trusted viewer Ed25519 public keys).
+    pairings_path: PathBuf,
+    /// Explicit development/testing override: skip pairing + unattended
+    /// checks (loudly logged and audited).
+    allow_unpaired: bool,
+    /// Unattended-access Argon2id verifier profile, if enabled.
+    unattended: Option<UnattendedRecord>,
+    /// Structured audit sink (JSON lines with strict secret redaction).
+    audit: Arc<AuditLog>,
+    /// Shared lockout state for unattended password authentication.
+    auth_limiter: Arc<Mutex<AuthLimiter>>,
 }
 
 fn goodbye_reason(err: &InputError) -> u16 {
@@ -274,7 +341,10 @@ async fn send_goodbye(send: &mut quinn::SendStream, reason: u16) {
 }
 
 /// Mutual Ed25519 handshake plus agent-issued `SessionGrant`.
-async fn handshake(conn: &Connection, policy: &Policy) -> Result<(SessionGrant, String), String> {
+async fn handshake(
+    conn: &Connection,
+    policy: &Policy,
+) -> Result<(SessionGrant, String, &'static str), String> {
     // 1) Hello -> HelloAck
     let (mut send, _epoch, msg) = accept_with_timeout(conn).await?;
     let (device_id, versions) = match msg {
@@ -351,7 +421,137 @@ async fn handshake(conn: &Connection, policy: &Policy) -> Result<(SessionGrant, 
     .await
     .map_err(|e| format!("server AuthResponse write: {e}"))?;
 
-    // 5) Agent-issued short-lived grant bound to a fresh random epoch.
+    // 5) Authorization method: paired device, explicit development override,
+    //    or unattended password (Argon2id verifier + challenge-response).
+    let paired = match pairing::load_pairings(&policy.pairings_path) {
+        Ok(keys) => keys.iter().any(|k| k == &client_pk),
+        Err(e) => {
+            // Fail closed: a malformed/unreadable pairing store never widens
+            // access.
+            return Err(format!("pairing store error (failing closed): {e}"));
+        }
+    };
+    let (method, permissions) = if paired {
+        ("paired", policy.permissions)
+    } else if policy.allow_unpaired {
+        eprintln!(
+            "[agent] WARNING: accepting UNPAIRED device {} (--allow-unpaired development override)",
+            device_id
+        );
+        ("unpaired_override", policy.permissions)
+    } else if let Some(record) = &policy.unattended {
+        let effective_bits = record.profile_permissions() & policy.permissions.bits();
+        if effective_bits & Permissions::SCREEN_VIEW == 0 {
+            return Err(
+                "unattended profile permissions are disabled by the current agent policy".into(),
+            );
+        }
+        // Send the Argon2id challenge (parameters + salt, never the verifier).
+        let params = record.params();
+        networking::send_message(
+            conn,
+            0,
+            &Message::PasswordChallenge {
+                version: UNATTENDED_PROTOCOL_VERSION,
+                m_cost_kib: params.m_cost_kib,
+                t_cost: params.t_cost,
+                p_cost: params.p_cost,
+                salt: *record.salt(),
+            },
+        )
+        .await
+        .map_err(|e| format!("PasswordChallenge write: {e}"))?;
+
+        let (mut send, _epoch, msg) = accept_with_timeout(conn).await?;
+        let proof = match msg {
+            Message::PasswordResponse { proof } => proof,
+            _ => {
+                send_goodbye(&mut send, GOODBYE_UNSUPPORTED).await;
+                return Err("expected PasswordResponse".into());
+            }
+        };
+
+        let attempt_now = unix_ms();
+        let locked = {
+            let mut limiter = policy
+                .auth_limiter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            limiter.normalize(attempt_now);
+            limiter.locked_remaining_ms(attempt_now)
+        };
+        if let Some(remaining) = locked {
+            send_goodbye(&mut send, GOODBYE_LOCKED_OUT).await;
+            return Err(format!(
+                "unattended authentication locked out ({remaining}ms remaining)"
+            ));
+        }
+
+        let transcript = unattended::build_transcript(
+            UNATTENDED_PROTOCOL_VERSION,
+            &client_nonce,
+            &server_nonce,
+            &client_pk,
+            &params,
+            record.salt(),
+        );
+        let valid = record.verify_proof(&transcript, &proof);
+        let lockout = {
+            let mut limiter = policy
+                .auth_limiter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if valid {
+                limiter.record_success();
+                None
+            } else {
+                limiter.record_failure(attempt_now)
+            }
+        };
+        if !valid {
+            if let Some(lock_ms) = lockout {
+                let failures_s = MAX_UNATTENDED_FAILURES.to_string();
+                let lock_ms_s = lock_ms.to_string();
+                policy.audit.record(
+                    "auth.lockout",
+                    &[
+                        ("device_id", device_id.as_str()),
+                        ("failures", failures_s.as_str()),
+                        ("lockout_ms", lock_ms_s.as_str()),
+                    ],
+                );
+                send_goodbye(&mut send, GOODBYE_LOCKED_OUT).await;
+                return Err(format!(
+                    "unattended authentication failed; locked out for {lock_ms}ms"
+                ));
+            }
+            send_goodbye(&mut send, GOODBYE_AUTH_FAILED).await;
+            return Err("unattended authentication failed (invalid password proof)".into());
+        }
+
+        // Acknowledge the password exchange on the request stream; the grant
+        // itself is delivered on a fresh server-initiated stream below.
+        networking::write_frame_to_stream(&mut send, 0, &Message::Heartbeat { seq: 0 })
+            .await
+            .map_err(|e| format!("PasswordResponse ack write: {e}"))?;
+        ("unattended", Permissions::from_bits(effective_bits))
+    } else {
+        networking::send_message(
+            conn,
+            0,
+            &Message::Goodbye {
+                reason: GOODBYE_NOT_PAIRED,
+            },
+        )
+        .await
+        .map_err(|e| format!("not-paired reply write: {e}"))?;
+        return Err(format!(
+            "device {} is not paired and no unattended profile is configured",
+            device_id
+        ));
+    };
+
+    // 6) Agent-issued short-lived grant bound to a fresh random epoch.
     let epoch = loop {
         let mut b = [0u8; 8];
         b.copy_from_slice(&random_nonce()[..8]);
@@ -369,7 +569,7 @@ async fn handshake(conn: &Connection, policy: &Policy) -> Result<(SessionGrant, 
     let grant = SessionGrant::issue(
         session_id,
         epoch,
-        policy.permissions,
+        permissions,
         now,
         now + policy.grant_ttl_ms,
     )
@@ -378,13 +578,14 @@ async fn handshake(conn: &Connection, policy: &Policy) -> Result<(SessionGrant, 
         .await
         .map_err(|e| format!("SessionGrant write: {e}"))?;
     eprintln!(
-        "[agent] authenticated device_id={} session_epoch={} permissions=0x{:02X} ttl={}s",
+        "[agent] authenticated device_id={} session_epoch={} permissions=0x{:02X} ttl={}s method={}",
         device_id,
         epoch,
         grant.permissions().bits(),
-        policy.grant_ttl_ms / 1000
+        policy.grant_ttl_ms / 1000,
+        method
     );
-    Ok((grant, device_id))
+    Ok((grant, device_id, method))
 }
 
 fn resolve_codec(requested: Option<Codec>) -> Codec {
@@ -557,16 +758,43 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     // that races with the handshake still applies to this session.
     let issued_generation = policy.signals.generation();
 
-    let (grant, client_device_id) = match handshake(&conn, &policy).await {
+    let (grant, client_device_id, auth_method) = match handshake(&conn, &policy).await {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("[agent] handshake with {remote} failed: {e}");
+            eprintln!(
+        "[agent] handshake with {remote} failed: {e}");
+            let reason: String = e.chars().take(200).collect();
+            let remote_s = remote.to_string();
+            policy.audit.record(
+                "auth.failed",
+                &[("remote", remote_s.as_str()), ("reason", reason.as_str())],
+            );
+            // Give the final Goodbye frame (if any) a brief chance to be
+            // delivered before the connection is torn down.
+            tokio::time::sleep(Duration::from_millis(100)).await;
             conn.close(quinn::VarInt::from_u32(1), b"auth-failed");
             dispatcher.on_disconnect();
             return;
         }
     };
     let epoch = grant.session_epoch();
+    {
+        let perms_s = format!("0x{:02X}", grant.permissions().bits());
+        let epoch_s = epoch.to_string();
+        let remote_s = remote.to_string();
+        let expires_s = grant.expires_at_ms().to_string();
+        policy.audit.record(
+            "session.created",
+            &[
+                ("device_id", client_device_id.as_str()),
+                ("auth_method", auth_method),
+                ("permissions", perms_s.as_str()),
+                ("session_epoch", epoch_s.as_str()),
+                ("remote", remote_s.as_str()),
+                ("expires_at_ms", expires_s.as_str()),
+            ],
+        );
+    }
     let mut video_handle = None;
     if !policy.no_video && grant.has_permission(security::Capability::ScreenView) {
         let conn2 = conn.clone();
@@ -607,6 +835,18 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                     held.len(),
                     held
                 );
+                {
+                    let released_s = held.len().to_string();
+                    let epoch_s = epoch.to_string();
+                    policy.audit.record(
+                        "permission.revoked",
+                        &[
+                            ("device_id", client_device_id.as_str()),
+                            ("session_epoch", epoch_s.as_str()),
+                            ("released_keys", released_s.as_str()),
+                        ],
+                    );
+                }
                 if let Err(e) = networking::send_message(
                     &conn,
                     epoch,
@@ -751,6 +991,19 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     }
     dispatcher.on_disconnect();
     conn.close(quinn::VarInt::from_u32(0), b"session-end");
+    {
+        let epoch_s = epoch.to_string();
+        let remote_s = remote.to_string();
+        policy.audit.record(
+            "session.ended",
+            &[
+                ("device_id", client_device_id.as_str()),
+                ("auth_method", auth_method),
+                ("session_epoch", epoch_s.as_str()),
+                ("remote", remote_s.as_str()),
+            ],
+        );
+    }
     eprintln!(
         "[agent] connection from {remote} closed (client={client_device_id})"
     );
@@ -1120,8 +1373,28 @@ fn spawn_service_registration_thread(
         .expect("spawn agent service registration thread")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentMode {
+    Serve,
+    Probe,
+    Pair([u8; 32]),
+    Unpair([u8; 32]),
+    ListPaired,
+    SetPassword,
+    ClearPassword,
+    UnattendedStatus,
+    VerifyUpdate {
+        manifest: PathBuf,
+        artifact_dir: PathBuf,
+        publisher: [u8; 32],
+        channel: String,
+        state: Option<PathBuf>,
+        accept: bool,
+    },
+}
+
 struct Config {
-    probe_only: bool,
+    mode: AgentMode,
     listen: SocketAddr,
     allow_input: bool,
     dry_run_input: bool,
@@ -1137,6 +1410,25 @@ struct Config {
     allow_tunnel: bool,
     grant_ttl_ms: u64,
     register_with_service: bool,
+    /// DPAPI-protected Ed25519 identity file (default `%LOCALAPPDATA%\\DeskOmega\\agent-identity.bin`).
+    identity_path: Option<PathBuf>,
+    /// Plaintext paired-viewer public-key allow-list file.
+    pairings_path: Option<PathBuf>,
+    /// Explicit development override: accept unpaired devices.
+    allow_unpaired: bool,
+    /// `--unattended` enabled serve-mode password login.
+    enable_unattended: bool,
+    /// Explicit path for the DPAPI-protected unattended profile.
+    unattended_file: Option<PathBuf>,
+    /// JSON-lines audit log path (`stderr` only when absent).
+    audit_log: Option<PathBuf>,
+    // `--verify-update` option group (resolved into `AgentMode::VerifyUpdate`).
+    verify_manifest: Option<PathBuf>,
+    verify_artifact_dir: Option<PathBuf>,
+    verify_publisher: Option<[u8; 32]>,
+    verify_channel: String,
+    verify_state: Option<PathBuf>,
+    verify_accept: bool,
 }
 
 impl Config {
@@ -1161,9 +1453,22 @@ impl Config {
     }
 }
 
+fn set_mode(mode: &mut AgentMode, next: AgentMode) -> Result<(), String> {
+    if *mode != AgentMode::Serve {
+        return Err("conflicting agent modes requested (use only one of --probe, --pair, --unpair, --list-paired, --set-password, --clear-password, --unattended-status, --verify-update)".into());
+    }
+    *mode = next;
+    Ok(())
+}
+
 fn parse_args() -> Result<Config, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(&args)
+}
+
+fn parse_args_from(args: &[String]) -> Result<Config, String> {
     let mut cfg = Config {
-        probe_only: false,
+        mode: AgentMode::Serve,
         listen: "127.0.0.1:4433".parse().unwrap(),
         allow_input: false,
         dry_run_input: false,
@@ -1179,12 +1484,23 @@ fn parse_args() -> Result<Config, String> {
         allow_tunnel: false,
         grant_ttl_ms: DEFAULT_GRANT_TTL_MS,
         register_with_service: true,
+        identity_path: None,
+        pairings_path: None,
+        allow_unpaired: false,
+        enable_unattended: false,
+        unattended_file: None,
+        audit_log: None,
+        verify_manifest: None,
+        verify_artifact_dir: None,
+        verify_publisher: None,
+        verify_channel: "stable".into(),
+        verify_state: None,
+        verify_accept: false,
     };
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--probe" => cfg.probe_only = true,
+            "--probe" => set_mode(&mut cfg.mode, AgentMode::Probe)?,
             "--allow-input" => cfg.allow_input = true,
             "--dry-run-input" => cfg.dry_run_input = true,
             "--allow-audio" => cfg.allow_audio = true,
@@ -1194,6 +1510,88 @@ fn parse_args() -> Result<Config, String> {
             "--no-control-pipe" => cfg.control_pipe = false,
             "--no-service" => cfg.register_with_service = false,
             "--no-video" => cfg.no_video = true,
+            "--allow-unpaired" => cfg.allow_unpaired = true,
+            "--identity" => {
+                i += 1;
+                let value = args.get(i).ok_or("--identity requires a file path")?;
+                cfg.identity_path = Some(PathBuf::from(value));
+            }
+            "--pairings" => {
+                i += 1;
+                let value = args.get(i).ok_or("--pairings requires a file path")?;
+                cfg.pairings_path = Some(PathBuf::from(value));
+            }
+            "--audit-log" => {
+                i += 1;
+                let value = args.get(i).ok_or("--audit-log requires a file path")?;
+                cfg.audit_log = Some(PathBuf::from(value));
+            }
+            "--pair" => {
+                i += 1;
+                let value = args.get(i).ok_or("--pair requires a 64-hex viewer public key")?;
+                let key = security::parse_hex_key::<32>(value).ok_or_else(|| {
+                    "--pair expects a 64-hex-character Ed25519 public key".to_string()
+                })?;
+                set_mode(&mut cfg.mode, AgentMode::Pair(key))?;
+            }
+            "--unpair" => {
+                i += 1;
+                let value = args.get(i).ok_or("--unpair requires a 64-hex viewer public key")?;
+                let key = security::parse_hex_key::<32>(value).ok_or_else(|| {
+                    "--unpair expects a 64-hex-character Ed25519 public key".to_string()
+                })?;
+                set_mode(&mut cfg.mode, AgentMode::Unpair(key))?;
+            }
+            "--list-paired" => set_mode(&mut cfg.mode, AgentMode::ListPaired)?,
+            "--set-password" => set_mode(&mut cfg.mode, AgentMode::SetPassword)?,
+            "--clear-password" => set_mode(&mut cfg.mode, AgentMode::ClearPassword)?,
+            "--unattended-status" => set_mode(&mut cfg.mode, AgentMode::UnattendedStatus)?,
+            "--unattended" => {
+                cfg.enable_unattended = true;
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') {
+                        cfg.unattended_file = Some(PathBuf::from(next));
+                        i += 1;
+                    }
+                }
+            }
+            "--verify-update" => {
+                i += 1;
+                let value = args.get(i).ok_or("--verify-update requires a manifest file")?;
+                cfg.verify_manifest = Some(PathBuf::from(value));
+            }
+            "--artifact-dir" => {
+                i += 1;
+                let value = args.get(i).ok_or("--artifact-dir requires a directory")?;
+                cfg.verify_artifact_dir = Some(PathBuf::from(value));
+            }
+            "--publisher" => {
+                i += 1;
+                let value = args.get(i).ok_or("--publisher requires a 64-hex publisher public key")?;
+                let key = security::parse_hex_key::<32>(value).ok_or_else(|| {
+                    "--publisher expects a 64-hex-character Ed25519 public key".to_string()
+                })?;
+                cfg.verify_publisher = Some(key);
+            }
+            "--channel" => {
+                i += 1;
+                let value = args.get(i).ok_or("--channel requires a channel name")?;
+                if value.is_empty()
+                    || value.len() > update::MAX_CHANNEL_LEN
+                    || !value.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                    })
+                {
+                    return Err(format!("invalid --channel '{value}' (expected [a-z0-9_-]{{1,32}})"));
+                }
+                cfg.verify_channel = value.clone();
+            }
+            "--state" => {
+                i += 1;
+                let value = args.get(i).ok_or("--state requires a file path")?;
+                cfg.verify_state = Some(PathBuf::from(value));
+            }
+            "--accept" => cfg.verify_accept = true,
             "--listen" => {
                 i += 1;
                 let value = args.get(i).ok_or("--listen requires an address")?;
@@ -1263,7 +1661,155 @@ fn parse_args() -> Result<Config, String> {
         }
         i += 1;
     }
+    // Resolve the `--verify-update` option group.
+    if cfg.verify_manifest.is_some()
+        || cfg.verify_artifact_dir.is_some()
+        || cfg.verify_publisher.is_some()
+        || cfg.verify_state.is_some()
+        || cfg.verify_accept
+    {
+        let manifest = cfg
+            .verify_manifest
+            .clone()
+            .ok_or("--artifact-dir/--publisher/--accept require --verify-update <manifest>")?;
+        let artifact_dir = cfg
+            .verify_artifact_dir
+            .clone()
+            .ok_or("--verify-update requires --artifact-dir <dir>")?;
+        let publisher = cfg
+            .verify_publisher
+            .ok_or("--verify-update requires --publisher <64-hex key>")?;
+        set_mode(
+            &mut cfg.mode,
+            AgentMode::VerifyUpdate {
+                manifest,
+                artifact_dir,
+                publisher,
+                channel: cfg.verify_channel.clone(),
+                state: cfg.verify_state.clone(),
+                accept: cfg.verify_accept,
+            },
+        )?;
+    }
     Ok(cfg)
+}
+
+fn resolve_store_path(explicit: Option<PathBuf>, default_file: &str) -> Result<PathBuf, String> {
+    match explicit {
+        Some(p) => Ok(p),
+        None => store::default_data_path(default_file).map_err(|e| e.to_string()),
+    }
+}
+
+fn open_audit(path: Option<&PathBuf>) -> Result<AuditLog, String> {
+    match path {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!("cannot create audit log directory {}: {e}", parent.display())
+                    })?;
+                }
+            }
+            AuditLog::stderr_and_file(path)
+                .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))
+        }
+        None => Ok(AuditLog::stderr()),
+    }
+}
+
+fn read_password_line() -> Result<Zeroizing<String>, String> {
+    let mut line = Zeroizing::new(String::new());
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let n = lock
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read password from stdin: {e}"))?;
+    if n == 0 {
+        return Err("no password provided on stdin".into());
+    }
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(line)
+}
+
+/// Verify an update manifest + artifacts and emit `update.verified` /
+/// `update.rejected` audit events (never including key material or secrets).
+fn run_verify_update(
+    manifest_path: &std::path::Path,
+    artifact_dir: &std::path::Path,
+    publisher: &[u8; 32],
+    channel: &str,
+    state_path: &std::path::Path,
+    accept: bool,
+    audit: &AuditLog,
+) -> Result<update::VerifiedUpdate, String> {
+    let manifest_bytes = std::fs::read(manifest_path).map_err(|e| {
+        format!(
+            "cannot read update manifest {}: {e}",
+            manifest_path.display()
+        )
+    })?;
+    let manifest_sha_hex = security::hex_encode(&update::sha256_bytes(&manifest_bytes));
+    let publisher_hex = security::hex_encode(publisher);
+    let result = if manifest_bytes.len() > update::MAX_MANIFEST_BYTES {
+        Err(update::UpdateError::Malformed(format!(
+            "manifest exceeds {} bytes",
+            update::MAX_MANIFEST_BYTES
+        )))
+    } else {
+        update::verify_update(
+            &manifest_bytes,
+            artifact_dir,
+            publisher,
+            &[channel],
+            state_path,
+            accept,
+            unix_ms(),
+        )
+    };
+    match result {
+        Ok(verified) => {
+            let sequence = verified.manifest.sequence().to_string();
+            let version = format!(
+                "{}.{}.{}",
+                verified.manifest.version().0,
+                verified.manifest.version().1,
+                verified.manifest.version().2
+            );
+            let artifacts = verified.manifest.artifacts().len().to_string();
+            let state_updated = if verified.state_updated { "true" } else { "false" };
+            let accept_requested = if accept { "true" } else { "false" };
+            audit.record(
+                "update.verified",
+                &[
+                    ("publisher_hex", publisher_hex.as_str()),
+                    ("channel", verified.manifest.channel()),
+                    ("sequence", sequence.as_str()),
+                    ("version", version.as_str()),
+                    ("manifest_sha256", manifest_sha_hex.as_str()),
+                    ("artifacts", artifacts.as_str()),
+                    ("accept_requested", accept_requested),
+                    ("state_updated", state_updated),
+                ],
+            );
+            Ok(verified)
+        }
+        Err(e) => {
+            let reason = e.to_string();
+            audit.record(
+                "update.rejected",
+                &[
+                    ("publisher_hex", publisher_hex.as_str()),
+                    ("channel", channel),
+                    ("manifest_sha256", manifest_sha_hex.as_str()),
+                    ("reason", reason.as_str()),
+                ],
+            );
+            Err(format!("update verification failed: {e}"))
+        }
+    }
 }
 
 fn print_help() {
@@ -1274,7 +1820,17 @@ fn print_help() {
     println!("        [--codec auto|h264|hevc] [--fps <1-120>] [--bitrate <bps>]");
     println!("        [--no-video] [--cert-out <pinned-cert.der>] [--grant-ttl-sec <s>]");
     println!("        [--allow-audio] [--allow-clipboard] [--allow-file-transfer] [--allow-tunnel]");
+    println!("        [--identity <file>] [--pairings <file>] [--audit-log <file>]");
+    println!("        [--unattended [<profile-file>]] [--allow-unpaired]");
     println!("  agent --probe      Print hardware/runtime probes and exit");
+    println!("  agent --pair <64-hex viewer public key> [--pairings <file>]");
+    println!("  agent --unpair <64-hex viewer public key> [--pairings <file>]");
+    println!("  agent --list-paired [--pairings <file>]");
+    println!("  agent --set-password [--unattended <profile-file>] [--allow-input] ...");
+    println!("  agent --clear-password [--unattended <profile-file>]");
+    println!("  agent --unattended-status [--unattended <profile-file>]");
+    println!("  agent --verify-update <manifest> --artifact-dir <dir> --publisher <64-hex key>");
+    println!("        [--channel <name>] [--state <file>] [--accept] [--audit-log <file>]");
     println!("  agent --help       Show this help");
     println!("  agent --version    Show version");
     println!();
@@ -1282,6 +1838,16 @@ fn print_help() {
     println!("screen_view only for 30 minutes. Pass --allow-input to grant keyboard/mouse");
     println!("and route authorized input to Win32 SendInput; add --dry-run-input to keep the");
     println!("dry-run logger while still granting input permission (for safe testing).");
+    println!("Authentication: the agent requires viewers to be paired (see --pair) or to");
+    println!("authenticate with the unattended Argon2id password profile (see --set-password);");
+    println!("--allow-unpaired is an insecure development override. Secrets live in");
+    println!("DPAPI-protected files under %LOCALAPPDATA%\\DeskOmega (override with --identity /");
+    println!("--unattended). Pairing keys are public and stored in pairings.txt.");
+    println!("--set-password reads one line from stdin, derives an Argon2id verifier and never");
+    println!("stores or transmits the password. Unattended logins are capped at the profile");
+    println!("permissions intersected with the current agent policy and rate-limited/locked");
+    println!("out after repeated failures. --audit-log appends JSON-lines audit events");
+    println!("(session/auth/pairing/permission/update) with secret fields redacted.");
     println!("Control pipe commands: ping, status, release (release held keys), revoke (drop");
     println!("input for all active sessions immediately; video keeps streaming).");
     println!("By default the agent registers with the system_service pipe");
@@ -1301,9 +1867,286 @@ async fn main() {
         }
     };
 
-    if cfg.probe_only {
-        print_probe();
-        return;
+    let audit_log = match open_audit(cfg.audit_log.as_ref()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("agent: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    match &cfg.mode {
+        AgentMode::Probe => {
+            print_probe();
+            return;
+        }
+        AgentMode::Pair(key) => {
+            let path = match resolve_store_path(cfg.pairings_path.clone(), "pairings.txt") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match pairing::add_pairing(&path, *key) {
+                Ok((keys, added)) => {
+                    let hex = security::hex_encode(key);
+                    let count = keys.len().to_string();
+                    let added_s = if added { "true" } else { "false" };
+                    audit_log.record(
+                        "pairing.added",
+                        &[
+                            ("viewer_hex", hex.as_str()),
+                            ("added", added_s),
+                            ("paired_count", count.as_str()),
+                        ],
+                    );
+                    println!(
+                        "[agent] paired viewer {} ({}) in {} ({} paired device(s))",
+                        hex,
+                        if added { "added" } else { "already present" },
+                        path.display(),
+                        keys.len()
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        AgentMode::Unpair(key) => {
+            let path = match resolve_store_path(cfg.pairings_path.clone(), "pairings.txt") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match pairing::remove_pairing(&path, key) {
+                Ok((keys, removed)) => {
+                    let hex = security::hex_encode(key);
+                    let count = keys.len().to_string();
+                    let removed_s = if removed { "true" } else { "false" };
+                    audit_log.record(
+                        "pairing.removed",
+                        &[
+                            ("viewer_hex", hex.as_str()),
+                            ("removed", removed_s),
+                            ("paired_count", count.as_str()),
+                        ],
+                    );
+                    println!(
+                        "[agent] unpair viewer {} ({}) in {} ({} paired device(s) remaining)",
+                        hex,
+                        if removed { "removed" } else { "was not paired" },
+                        path.display(),
+                        keys.len()
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        AgentMode::ListPaired => {
+            let path = match resolve_store_path(cfg.pairings_path.clone(), "pairings.txt") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match pairing::load_pairings(&path) {
+                Ok(keys) => {
+                    println!(
+                        "[agent] pairing store {}: {} paired device(s)",
+                        path.display(),
+                        keys.len()
+                    );
+                    for key in keys {
+                        println!("{}", security::hex_encode(&key));
+                    }
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        AgentMode::SetPassword => {
+            let path = match resolve_store_path(cfg.unattended_file.clone(), "unattended.bin") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let password = match read_password_line() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let permissions = cfg.permissions();
+            let record = match UnattendedRecord::create(password.as_bytes(), permissions.bits(), unix_ms()) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = record.save(&path) {
+                eprintln!("agent: failed to save unattended profile {}: {e}", path.display());
+                std::process::exit(1);
+            }
+            let params = record.params();
+            let perms_hex = format!("0x{:02X}", permissions.bits());
+            let m_cost = params.m_cost_kib.to_string();
+            let t_cost = params.t_cost.to_string();
+            let p_cost = params.p_cost.to_string();
+            audit_log.record(
+                "unattended.configured",
+                &[
+                    ("permissions", perms_hex.as_str()),
+                    ("m_cost_kib", m_cost.as_str()),
+                    ("t_cost", t_cost.as_str()),
+                    ("p_cost", p_cost.as_str()),
+                ],
+            );
+            println!(
+                "[agent] unattended profile written to {} (Argon2id m_cost_kib={} t_cost={} p_cost={} permissions={})",
+                path.display(),
+                params.m_cost_kib,
+                params.t_cost,
+                params.p_cost,
+                perms_hex
+            );
+            return;
+        }
+        AgentMode::ClearPassword => {
+            let path = match resolve_store_path(cfg.unattended_file.clone(), "unattended.bin") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let removed = match std::fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    eprintln!("agent: cannot remove unattended profile {}: {e}", path.display());
+                    std::process::exit(1);
+                }
+            };
+            audit_log.record(
+                "unattended.cleared",
+                &[("removed", if removed { "true" } else { "false" })],
+            );
+            if removed {
+                println!("[agent] unattended profile removed: {}", path.display());
+            } else {
+                println!("[agent] no unattended profile at {}", path.display());
+            }
+            return;
+        }
+        AgentMode::UnattendedStatus => {
+            let path = match resolve_store_path(cfg.unattended_file.clone(), "unattended.bin") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if !path.exists() {
+                println!("[agent] unattended login: not configured ({})", path.display());
+                return;
+            }
+            match UnattendedRecord::load(&path) {
+                Ok(r) => {
+                    let params = r.params();
+                    let effective = r.profile_permissions() & cfg.permissions().bits();
+                    println!(
+                        "[agent] unattended login: configured profile={} kdf=Argon2id m_cost_kib={} t_cost={} p_cost={} profile_permissions=0x{:02X} effective_permissions=0x{:02X} created_ms={}",
+                        path.display(),
+                        params.m_cost_kib,
+                        params.t_cost,
+                        params.p_cost,
+                        r.profile_permissions(),
+                        effective,
+                        r.created_at_ms()
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("agent: cannot load unattended profile {}: {e}", path.display());
+                    std::process::exit(1);
+                }
+            }
+        }
+        AgentMode::VerifyUpdate {
+            manifest,
+            artifact_dir,
+            publisher,
+            channel,
+            state,
+            accept,
+        } => {
+            let state_path = match resolve_store_path(state.clone(), "update-state.bin") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match run_verify_update(
+                manifest,
+                artifact_dir,
+                publisher,
+                channel,
+                &state_path,
+                *accept,
+                &audit_log,
+            ) {
+                Ok(verified) => {
+                    let m = &verified.manifest;
+                    println!(
+                        "[agent] update verified: publisher_hex={} channel={} sequence={} version={}.{}.{} artifacts={} manifest_sha256={} accept_requested={} state_updated={}",
+                        security::hex_encode(m.publisher()),
+                        m.channel(),
+                        m.sequence(),
+                        m.version().0,
+                        m.version().1,
+                        m.version().2,
+                        m.artifacts().len(),
+                        security::hex_encode(&m.sha256()),
+                        *accept,
+                        verified.state_updated
+                    );
+                    for artifact in m.artifacts() {
+                        println!(
+                            "[agent]   artifact {} size={} sha256={}",
+                            artifact.name,
+                            artifact.size,
+                            security::hex_encode(&artifact.sha256)
+                        );
+                    }
+                    println!("[agent] rollback state: {}", state_path.display());
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("agent: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        AgentMode::Serve => {}
     }
 
     // Print probes at startup for diagnostics.
@@ -1337,18 +2180,125 @@ async fn main() {
     let pin = CertPin::Sha256(server.certificate_sha256());
     let _ = pin;
 
-    let identity = DeviceIdentity::generate();
+    // Persistent Ed25519 identity, DPAPI-protected (never regenerated on
+    // corruption; fails closed).
+    let identity_path = match resolve_store_path(cfg.identity_path.clone(), "agent-identity.bin") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("agent: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (identity, identity_created) = match store::load_or_create_identity(&identity_path) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "agent: cannot load identity {} (failing closed): {e}",
+                identity_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
     eprintln!(
-        "[agent] device identity: device_id={} public_key={}",
+        "[agent] device identity: device_id={} public_key={} ({}, {})",
         identity.device_id(),
-        security::hex_encode(&identity.public_key())
+        security::hex_encode(&identity.public_key()),
+        if identity_created { "created" } else { "loaded" },
+        identity_path.display()
     );
+
+    let pairings_path = match resolve_store_path(cfg.pairings_path.clone(), "pairings.txt") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("agent: {e}");
+            std::process::exit(1);
+        }
+    };
+    let paired_keys = match pairing::load_pairings(&pairings_path) {
+        Ok(keys) => keys,
+        Err(e) => {
+            eprintln!(
+                "agent: cannot load pairing store {} (failing closed): {e}",
+                pairings_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let permissions = cfg.permissions();
+    let unattended = if cfg.enable_unattended {
+        let path = match resolve_store_path(cfg.unattended_file.clone(), "unattended.bin") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("agent: {e}");
+                std::process::exit(1);
+            }
+        };
+        match UnattendedRecord::load(&path) {
+            Ok(record) => {
+                let effective = record.profile_permissions() & permissions.bits();
+                eprintln!(
+                    "[agent] unattended login enabled: profile={} Argon2id m_cost_kib={} t_cost={} p_cost={} effective_permissions=0x{:02X}",
+                    path.display(),
+                    record.params().m_cost_kib,
+                    record.params().t_cost,
+                    record.params().p_cost,
+                    effective
+                );
+                Some(record)
+            }
+            Err(e) => {
+                eprintln!(
+                    "agent: cannot load unattended profile {} (failing closed): {e}",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    if cfg.allow_unpaired {
+        eprintln!(
+            "[agent] WARNING: --allow-unpaired development override active: viewers that are not paired will be accepted without password authentication"
+        );
+    } else if paired_keys.is_empty() && unattended.is_none() {
+        eprintln!(
+            "[agent] warning: no paired viewers in {} and unattended login disabled; every incoming session will be rejected until a viewer is paired (agent --pair <viewer-public-key>) or --unattended is configured",
+            pairings_path.display()
+        );
+    }
+    eprintln!(
+        "[agent] authentication: paired_devices={} unattended={} allow_unpaired={} pairing_store={}",
+        paired_keys.len(),
+        unattended.is_some(),
+        cfg.allow_unpaired,
+        pairings_path.display()
+    );
+    {
+        let device_id = identity.device_id().to_string();
+        let paired_s = paired_keys.len().to_string();
+        let unattended_s = if unattended.is_some() { "true" } else { "false" };
+        let allow_unpaired_s = if cfg.allow_unpaired { "true" } else { "false" };
+        let perms_s = format!("0x{:02X}", permissions.bits());
+        audit_log.record(
+            "agent.started",
+            &[
+                ("device_id", device_id.as_str()),
+                ("paired_devices", paired_s.as_str()),
+                ("unattended_enabled", unattended_s),
+                ("allow_unpaired", allow_unpaired_s),
+                ("permissions", perms_s.as_str()),
+            ],
+        );
+    }
 
     let signals = Arc::new(ControlSignals::new());
     let live_sink = cfg.allow_input && !cfg.dry_run_input;
     let policy = Arc::new(Policy {
         identity,
-        permissions: cfg.permissions(),
+        permissions,
         codec: cfg.codec,
         fps: cfg.fps,
         bitrate_bps: cfg.bitrate_bps,
@@ -1356,6 +2306,11 @@ async fn main() {
         allow_live_input: live_sink,
         grant_ttl_ms: cfg.grant_ttl_ms,
         signals: signals.clone(),
+        pairings_path,
+        allow_unpaired: cfg.allow_unpaired,
+        unattended,
+        audit: Arc::new(audit_log),
+        auth_limiter: Arc::new(Mutex::new(AuthLimiter::default())),
     });
     eprintln!(
         "[agent] grant policy: permissions=0x{:02X} codec={} fps={} video={} ttl={}s",
@@ -1478,5 +2433,83 @@ mod tests {
         );
         // Release pulses never affect input revocation state.
         assert_eq!(signals.generation(), 0);
+    }
+
+    #[test]
+    fn auth_limiter_locks_out_after_five_failures_and_resets() {
+        let mut l = AuthLimiter::default();
+        assert_eq!(l.locked_remaining_ms(1_000), None);
+        for _ in 0..4 {
+            assert_eq!(l.record_failure(1_000), None);
+        }
+        assert_eq!(l.locked_remaining_ms(1_000), None);
+        assert_eq!(l.record_failure(1_000), Some(UNATTENDED_LOCKOUT_MS));
+        assert_eq!(l.locked_remaining_ms(1_000), Some(UNATTENDED_LOCKOUT_MS));
+
+        // Just before expiry the lockout is still active.
+        let just_before = 1_000 + UNATTENDED_LOCKOUT_MS - 1;
+        l.normalize(just_before);
+        assert_eq!(l.locked_remaining_ms(just_before), Some(1));
+        // At expiry the limiter clears and counters restart from zero.
+        let expired = 1_000 + UNATTENDED_LOCKOUT_MS;
+        l.normalize(expired);
+        assert_eq!(l.locked_remaining_ms(expired), None);
+        assert_eq!(l.record_failure(expired), None);
+        // A success resets the failure count.
+        l.record_success();
+        for _ in 0..4 {
+            assert_eq!(l.record_failure(expired), None);
+        }
+        assert_eq!(l.record_failure(expired), Some(UNATTENDED_LOCKOUT_MS));
+    }
+
+    #[test]
+    fn cli_parses_phase8_modes_and_rejects_conflicts() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cfg = parse_args_from(&args(&["--pair", &"ab".repeat(32), "--pairings", "p.txt"])).unwrap();
+        assert_eq!(cfg.mode, AgentMode::Pair([0xabu8; 32]));
+        assert_eq!(cfg.pairings_path, Some(PathBuf::from("p.txt")));
+        assert!(parse_args_from(&args(&["--pair", "nothex"])).is_err());
+        assert!(parse_args_from(&args(&["--pair", &"ab".repeat(32), "--list-paired"])).is_err());
+
+        let cfg = parse_args_from(&args(&[
+            "--set-password",
+            "--unattended",
+            "u.bin",
+            "--allow-input",
+            "--audit-log",
+            "audit.jsonl",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.mode, AgentMode::SetPassword);
+        assert!(cfg.enable_unattended);
+        assert_eq!(cfg.unattended_file, Some(PathBuf::from("u.bin")));
+        assert!(cfg.allow_input);
+        assert_eq!(cfg.audit_log, Some(PathBuf::from("audit.jsonl")));
+
+        let cfg = parse_args_from(&args(&[
+            "--verify-update",
+            "m.txt",
+            "--artifact-dir",
+            "d",
+            "--publisher",
+            &"cd".repeat(32),
+            "--channel",
+            "beta",
+            "--accept",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            &cfg.mode,
+            AgentMode::VerifyUpdate { accept: true, channel, .. } if channel == "beta"
+        ));
+        assert!(parse_args_from(&args(&["--verify-update", "m.txt"])).is_err());
+        assert!(parse_args_from(&args(&["--accept"])).is_err());
+
+        let cfg = parse_args_from(&args(&["--allow-unpaired", "--unattended"])).unwrap();
+        assert_eq!(cfg.mode, AgentMode::Serve);
+        assert!(cfg.allow_unpaired);
+        assert!(cfg.enable_unattended);
+        assert_eq!(cfg.unattended_file, None);
     }
 }
