@@ -144,6 +144,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chat"
+version = "0.1.0"
+dependencies = [
+ "input",
+ "protocol",
+ "security",
+ "telemetry",
+]
+
+[[package]]
 name = "clipboard"
 version = "0.1.0"
 
