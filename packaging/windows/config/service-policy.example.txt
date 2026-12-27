@@ -1,0 +1,7 @@
+# SCM configuration managed by Install-DeskOmega.ps1:
+#   --startup-type auto|demand|disabled
+#   --recovery restart|none
+# Defaults: auto start; restart after failures at 5s, 15s, and 60s (reset 24h).
+# Change policy from an elevated shell with:
+#   system_service.exe --configure --startup-type demand --recovery restart
+# The service executable and audit log path are configured by --install.

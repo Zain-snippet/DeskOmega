@@ -1,0 +1,8 @@
+# Reference only: this file is not parsed automatically.
+# Obtain the agent address, raw DER certificate, and Ed25519 public key from a
+# trusted channel. Replace every placeholder before connecting.
+viewer.exe --connect <agent-ip>:4433 --cert <agent-certificate.der> --server-key <64-hex-agent-public-key>
+
+# For first-time local development, the agent can write its certificate using
+# --cert-out <path>; verify its SHA-256 fingerprint independently before use.
+# Do not remove certificate/key pinning for convenience.

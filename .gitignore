@@ -1,3 +1,7 @@
+# Generated release and fuzz campaign artifacts
+/dist/
+/fuzz/artifacts/
+
 # Rust / Cargo build artifacts
 /target/
 **/target/

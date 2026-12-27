@@ -1,0 +1,18 @@
+# Reference only: this file is not parsed automatically.
+# Start with a loopback-only listener; use an explicit firewall/network review
+# before binding to a non-loopback interface.
+--listen
+127.0.0.1:4433
+
+# Optional paths for state and audit output (choose a protected, writable
+# directory appropriate to the account that runs agent.exe).
+# --identity
+# C:\Users\<user>\AppData\Local\DeskOmega\agent-identity.bin
+# --pairings
+# C:\Users\<user>\AppData\Local\DeskOmega\pairings.txt
+# --audit-log
+# C:\Users\<user>\AppData\Local\DeskOmega\agent.jsonl
+
+# Live input remains disabled by default; enable only when deliberately
+# granting control to an authenticated, paired viewer.
+# --allow-input
