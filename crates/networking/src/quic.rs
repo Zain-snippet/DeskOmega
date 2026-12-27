@@ -2,9 +2,10 @@
 //!
 //! * Reliable control/input messages use bi-directional QUIC streams.
 //! * Real-time media uses QUIC DATAGRAMs (stale frames may be dropped).
-//! * Dev/test endpoints generate short-lived self-signed certificates and use
-//!   a test-only certificate verifier. Production should use pinned device
-//!   identities / real PKI.
+//! * Clients pin the server certificate DER or its SHA-256 fingerprint; the
+//!   default client verifier rejects any non-matching certificate. A
+//!   skip-verification config exists only behind the non-default
+//!   `dev-insecure` feature for local experiments.
 
 #![allow(deprecated)]
 
@@ -19,11 +20,40 @@ use quinn::{
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_STREAM_FRAME: usize = HEADER_LEN + MAX_VIDEO_PAYLOAD;
+
+/// How a client authenticates the server's TLS certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertPin {
+    /// Exact DER bytes of the expected server certificate.
+    Der(Vec<u8>),
+    /// SHA-256 fingerprint of the expected server certificate DER.
+    Sha256([u8; 32]),
+}
+
+/// SHA-256 of a DER-encoded certificate.
+pub fn cert_sha256(cert_der: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(cert_der);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Lowercase hex encoding helper (fingerprints, file names).
+pub fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
 
 /// Install the process-wide rustls ring provider exactly once.
 pub fn install_crypto_provider() {
@@ -63,55 +93,88 @@ pub fn server_config() -> Result<ServerConfig, NetworkingError> {
     Ok(cfg)
 }
 
-/// Test/development-only verifier that accepts any certificate.
-///
-/// **Never use in production.** Production endpoints must authenticate each
-/// other against pinned device identities / real PKI.
+/// Verifier that accepts only the exact pinned certificate (DER match or
+/// SHA-256 fingerprint match) and still performs real TLS handshake signature
+/// verification against that certificate using the rustls crypto provider.
 #[derive(Debug)]
-struct SkipServerVerification(Arc<rustls::crypto::CryptoProvider>);
+struct PinnedCertVerifier {
+    pin: CertPin,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
 
-impl ServerCertVerifier for SkipServerVerification {
+impl ServerCertVerifier for PinnedCertVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
+        let matches = match &self.pin {
+            CertPin::Der(expected) => expected.as_slice() == end_entity.as_ref(),
+            CertPin::Sha256(expected) => cert_sha256(end_entity) == *expected,
+        };
+        if matches {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "server certificate does not match pinned identity".into(),
+            ))
+        }
     }
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0
+        self.provider
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
-/// Build a QUIC client config. Uses the dev-only certificate verifier.
-pub fn client_config_insecure() -> Result<ClientConfig, NetworkingError> {
+/// Build a QUIC client config that accepts only the pinned server
+/// certificate. This is the production client configuration.
+pub fn client_config_pinned(pin: CertPin) -> Result<ClientConfig, NetworkingError> {
     install_crypto_provider();
+    if let CertPin::Der(der) = &pin {
+        if der.is_empty() {
+            return Err(NetworkingError::Config(
+                "pinned certificate DER is empty".into(),
+            ));
+        }
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(SkipServerVerification(provider.clone()));
+    let verifier = Arc::new(PinnedCertVerifier {
+        pin,
+        provider: provider.clone(),
+    });
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| NetworkingError::Config(format!("tls versions: {e}")))?
@@ -128,13 +191,40 @@ pub fn client_config_insecure() -> Result<ClientConfig, NetworkingError> {
 /// A QUIC server endpoint bound to a local address.
 pub struct QuicServer {
     endpoint: Endpoint,
+    cert_der: Vec<u8>,
 }
 
 impl QuicServer {
     pub fn bind(addr: SocketAddr) -> Result<Self, NetworkingError> {
-        let cfg = server_config()?;
+        install_crypto_provider();
+        let (certs, key) = self_signed(vec!["localhost".into(), "deskomega".into()])?;
+        let cert_der = certs[0].as_ref().to_vec();
+        let mut cfg = ServerConfig::with_single_cert(certs, key)
+            .map_err(|e| NetworkingError::Config(format!("server cert: {e}")))?;
+        cfg.transport_config(transport_config());
         let endpoint = Endpoint::server(cfg, addr)?;
-        Ok(Self { endpoint })
+        Ok(Self {
+            endpoint,
+            cert_der,
+        })
+    }
+
+    /// DER bytes of the certificate presented by this server. Distribute this
+    /// (or its SHA-256 fingerprint) to clients out of band for pinning.
+    pub fn certificate_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    pub fn certificate_sha256(&self) -> [u8; 32] {
+        cert_sha256(&self.cert_der)
+    }
+
+    pub fn fingerprint_hex(&self) -> String {
+        hex_lower(&self.certificate_sha256())
+    }
+
+    pub fn pin(&self) -> CertPin {
+        CertPin::Sha256(self.certificate_sha256())
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, NetworkingError> {
@@ -146,11 +236,17 @@ impl QuicServer {
     }
 
     /// Accept the next incoming connection.
+    ///
+    /// A failed handshake (for example a client that rejected our pinned
+    /// certificate) is skipped instead of being reported as endpoint closure,
+    /// so accept loops keep serving subsequent clients.
     pub async fn accept(&self) -> Option<Connection> {
-        let incoming = self.endpoint.accept().await?;
-        match incoming.await {
-            Ok(conn) => Some(conn),
-            Err(_) => None,
+        loop {
+            let incoming = self.endpoint.accept().await?;
+            match incoming.await {
+                Ok(conn) => return Some(conn),
+                Err(_) => continue,
+            }
         }
     }
 
@@ -159,15 +255,16 @@ impl QuicServer {
     }
 }
 
-/// A QUIC client endpoint (dev/insecure verifier).
+/// A QUIC client endpoint authenticating the server against a pinned
+/// certificate.
 pub struct QuicClient {
     endpoint: Endpoint,
 }
 
 impl QuicClient {
-    pub fn bind_any() -> Result<Self, NetworkingError> {
+    pub fn bind_pinned(pin: CertPin) -> Result<Self, NetworkingError> {
         let mut endpoint = Endpoint::client("0.0.0.0:0".parse().expect("valid bind addr"))?;
-        endpoint.set_default_client_config(client_config_insecure()?);
+        endpoint.set_default_client_config(client_config_pinned(pin)?);
         Ok(Self { endpoint })
     }
 

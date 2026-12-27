@@ -29,6 +29,25 @@ impl Codec {
             Codec::H264 => "H.264",
         }
     }
+
+    /// Stable wire identifier used by `Message::VideoConfig`.
+    pub const fn wire_id(self) -> u8 {
+        match self {
+            Codec::H264 => 1,
+            Codec::Hevc => 2,
+            Codec::Av1 => 3,
+        }
+    }
+
+    /// Parse a `Message::VideoConfig` codec identifier.
+    pub fn from_wire(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Codec::H264),
+            2 => Some(Codec::Hevc),
+            3 => Some(Codec::Av1),
+            _ => None,
+        }
+    }
 }
 
 /// Pixel layout of an uncompressed input frame handed to the encoder.

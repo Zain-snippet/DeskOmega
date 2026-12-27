@@ -45,7 +45,101 @@ pub const WS_VISIBLE: u32 = 0x1000_0000;
 
 // Window messages
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_PAINT: u32 = 0x000F;
+pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_HOTKEY: u32 = 0x0312;
+pub const WM_TIMER: u32 = 0x0113;
+pub const WM_APP: u32 = 0x8000;
+
+// GDI / DIB constants
+pub const DIB_RGB_COLORS: u32 = 0;
+pub const SRCCOPY: u32 = 0x00CC_0020;
+
+pub type Hdc = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WinRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl WinRect {
+    pub fn zeroed() -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        }
+    }
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+#[repr(C)]
+pub struct PaintStruct {
+    pub hdc: Hdc,
+    pub f_erase: i32,
+    pub rc_paint: WinRect,
+    pub f_restore: i32,
+    pub f_inc_update: i32,
+    pub rgb_reserved: [u8; 32],
+}
+
+impl PaintStruct {
+    pub fn zeroed() -> Self {
+        Self {
+            hdc: core::ptr::null_mut(),
+            f_erase: 0,
+            rc_paint: WinRect::zeroed(),
+            f_restore: 0,
+            f_inc_update: 0,
+            rgb_reserved: [0u8; 32],
+        }
+    }
+}
+
+#[repr(C)]
+pub struct BitmapInfoHeader {
+    pub bi_size: u32,
+    pub bi_width: i32,
+    pub bi_height: i32,
+    pub bi_planes: u16,
+    pub bi_bit_count: u16,
+    pub bi_compression: u32,
+    pub bi_size_image: u32,
+    pub bi_x_pels_per_meter: i32,
+    pub bi_y_pels_per_meter: i32,
+    pub bi_clr_used: u32,
+    pub bi_clr_important: u32,
+}
+
+impl BitmapInfoHeader {
+    /// Top-down 32-bit BI_RGB DIB header for a BGRA buffer (`height < 0`).
+    pub fn top_down_bgra(width: i32, height: i32) -> Self {
+        Self {
+            bi_size: core::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: width,
+            bi_height: -height,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0, // BI_RGB
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        }
+    }
+}
 
 // PeekMessage flags
 pub const PM_REMOVE: u32 = 0x0001;
@@ -217,6 +311,37 @@ extern "system" {
     pub fn DispatchMessageW(lp_msg: *const Msg) -> Lresult;
     pub fn PostQuitMessage(n_exit_code: i32);
     pub fn GetSystemMetrics(n_index: i32) -> i32;
+    pub fn BeginPaint(hwnd: *mut c_void, lp_paint: *mut PaintStruct) -> Hdc;
+    pub fn EndPaint(hwnd: *mut c_void, lp_paint: *const PaintStruct) -> i32;
+    pub fn InvalidateRect(hwnd: *mut c_void, lp_rect: *const WinRect, b_erase: i32) -> i32;
+    pub fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut WinRect) -> i32;
+    pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: Wparam, lparam: Lparam) -> i32;
+    pub fn SetTimer(
+        hwnd: *mut c_void,
+        n_id_event: usize,
+        u_elapse: u32,
+        lp_timer_func: Option<unsafe extern "system" fn(Hwnd, u32, usize, u32)>,
+    ) -> usize;
+    pub fn KillTimer(hwnd: *mut c_void, u_id_event: usize) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    pub fn StretchDIBits(
+        hdc: Hdc,
+        x_dest: i32,
+        y_dest: i32,
+        dest_width: i32,
+        dest_height: i32,
+        x_src: i32,
+        y_src: i32,
+        src_width: i32,
+        src_height: i32,
+        lp_bits: *const c_void,
+        lp_bits_info: *const BitmapInfoHeader,
+        usage: u32,
+        rop: u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]

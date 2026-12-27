@@ -1,11 +1,18 @@
 //! DeskOmega security: device identity (Ed25519) and capability-based
 //! `SessionGrant` validation enforced by the receiving endpoint.
 
+pub mod auth;
 pub mod error;
 pub mod grants;
 pub mod identity;
 
+pub use auth::{
+    create_client_proof, create_server_proof, random_nonce, verify_client_proof,
+    verify_server_proof,
+};
 pub use error::{Capability, SecurityError};
 pub use grants::SessionGrant;
-pub use identity::{verify_with_public_key, DeviceIdentity};
+pub use identity::{
+    device_id_matches, hex_encode, parse_hex_key, verify_with_public_key, DeviceIdentity,
+};
 pub use protocol::{Permissions, SessionGrantPayload};

@@ -1,7 +1,7 @@
 //! Networking integration tests over real loopback QUIC sockets.
 //!
-//! Uses the dev-only self-signed certificate / skip-verification config from
-//! `networking` (documented as non-production).
+//! Clients pin the server certificate (SHA-256 fingerprint) and a mismatched
+//! pin is rejected during the TLS handshake.
 
 #![allow(clippy::type_complexity)]
 
@@ -10,8 +10,8 @@ mod tests {
     use input::testing::RecordingSink;
     use input::{InputDispatcher, InputError};
     use networking::{
-        accept_message, recv_datagram, request, send_datagram, write_frame_to_stream, QuicClient,
-        QuicServer, RelayClient, RelayHub, RelayPacket,
+        accept_message, recv_datagram, request, send_datagram, write_frame_to_stream, CertPin,
+        QuicClient, QuicServer, RelayClient, RelayHub, RelayPacket,
     };
     use protocol::{Message, Permissions};
     use quinn::Connection;
@@ -111,7 +111,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn quic_control_roundtrip_and_capability_enforcement() {
         let (_server, addr, task) = spawn_control_server().await;
-        let client = QuicClient::bind_any().expect("client bind");
+        let client = QuicClient::bind_pinned(_server.pin()).expect("client bind");
         let conn = timeout(Duration::from_secs(10), client.connect(addr, "localhost"))
             .await
             .expect("connect timeout")
@@ -284,6 +284,7 @@ mod tests {
     async fn quic_datagram_echo_roundtrip() {
         let server = QuicServer::bind(loopback()).expect("bind server");
         let addr = server.local_addr().expect("local addr");
+        let pin = server.pin();
         let echo = tokio::spawn(async move {
             let Some(conn) = server.accept().await else {
                 return;
@@ -302,7 +303,7 @@ mod tests {
             }
         });
 
-        let client = QuicClient::bind_any().expect("client bind");
+        let client = QuicClient::bind_pinned(pin).expect("client bind");
         let conn = timeout(Duration::from_secs(10), client.connect(addr, "localhost"))
             .await
             .expect("connect timeout")
@@ -324,6 +325,7 @@ mod tests {
     async fn relay_forwards_opaque_payloads_between_peers_only() {
         let server = Arc::new(QuicServer::bind(loopback()).expect("bind relay"));
         let addr = server.local_addr().expect("local addr");
+        let relay_pin = server.pin();
         let hub = Arc::new(RelayHub::new());
         let srv = server.clone();
         let accept_task = {
@@ -339,10 +341,10 @@ mod tests {
         };
 
         let tag = [0x5A; 16];
-        let peer_a = RelayClient::connect(addr, "localhost", tag)
+        let peer_a = RelayClient::connect(addr, "localhost", relay_pin.clone(), tag)
             .await
             .expect("peer a connect");
-        let peer_b = RelayClient::connect(addr, "localhost", tag)
+        let peer_b = RelayClient::connect(addr, "localhost", relay_pin.clone(), tag)
             .await
             .expect("peer b connect");
         assert_eq!(peer_a.session_tag(), tag);
@@ -380,7 +382,7 @@ mod tests {
 
         // A third session tag must not receive packets from this tag.
         let tag2 = [0x77; 16];
-        let other = RelayClient::connect(addr, "localhost", tag2)
+        let other = RelayClient::connect(addr, "localhost", relay_pin, tag2)
             .await
             .expect("other connect");
         peer_a.send_opaque(b"for-tag-5a-only").await.expect("a send2");
@@ -393,6 +395,56 @@ mod tests {
         assert!(leaked.is_err(), "packet for tag 5A leaked to tag 77");
 
         assert!(RelayPacket::decode(&[0xFF; 8]).is_err());
+        accept_task.abort();
+    }
+
+    async fn connect_with_pin(pin: CertPin, server: &Arc<QuicServer>, addr: SocketAddr) -> Result<quinn::Connection, String> {
+        let client = QuicClient::bind_pinned(pin).expect("client bind");
+        match timeout(Duration::from_secs(5), client.connect(addr, "localhost")).await {
+            Ok(Ok(c)) => Ok(c),
+            Ok(Err(e)) => Err(format!("{e}")),
+            Err(_) => Err("TIMEOUT".into()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_client_rejects_wrong_certificate_pin() {
+        let server = Arc::new(QuicServer::bind(loopback()).expect("bind server"));
+        let addr = server.local_addr().expect("local addr");
+        let srv = server.clone();
+        let accept_task = tokio::spawn(async move {
+            while let Some(conn) = srv.accept().await {
+                tokio::spawn(async move {
+                    // Hold the connection briefly so TLS completes, then drop.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    drop(conn);
+                });
+            }
+        });
+
+        // 1) DER pin of a different (valid) certificate is rejected.
+        let other = QuicServer::bind(loopback()).expect("bind other");
+        assert_ne!(other.certificate_sha256(), server.certificate_sha256());
+        let r2 = connect_with_pin(
+            CertPin::Der(other.certificate_der().to_vec()),
+            &server,
+            addr,
+        )
+        .await;
+        assert!(r2.is_err(), "client accepted mismatched DER pin: {r2:?}");
+        eprintln!("[test] wrong DER pin rejected: {}", r2.unwrap_err());
+
+        // 2) SHA-256 pin of a different certificate is rejected.
+        let mut wrong_fp = server.certificate_sha256();
+        wrong_fp[0] ^= 0xFF;
+        let r1 = connect_with_pin(CertPin::Sha256(wrong_fp), &server, addr).await;
+        assert!(r1.is_err(), "client accepted mismatched SHA-256 fingerprint pin: {r1:?}");
+        eprintln!("[test] wrong sha256 pin rejected: {}", r1.unwrap_err());
+
+        // 3) Correct pin succeeds.
+        let r3 = connect_with_pin(server.pin(), &server, addr).await;
+        assert!(r3.is_ok(), "correct pin rejected: {r3:?}");
+        eprintln!("[test] correct pin accepted");
         accept_task.abort();
     }
 }

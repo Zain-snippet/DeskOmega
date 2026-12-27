@@ -522,6 +522,12 @@ fn collect_metadata(
                     (dirty_required as usize / core::mem::size_of::<RECT>())
                         .min(dirty_buf.capacity())
                 };
+                // SAFETY: the API wrote `dirty_required` bytes into the
+                // spare capacity of `dirty_buf` on success; `count` is capped
+                // at the allocated capacity.
+                unsafe {
+                    dirty_buf.set_len(count);
+                }
                 dirty_rects = dirty_buf[..count]
                     .iter()
                     .map(|r| Rect::new(r.left, r.top, r.right, r.bottom))
@@ -573,6 +579,10 @@ fn collect_metadata(
                 } else {
                     (move_required as usize / size).min(move_buf.capacity())
                 };
+                // SAFETY: see dirty-rect comment above.
+                unsafe {
+                    move_buf.set_len(count);
+                }
                 move_rects = move_buf[..count]
                     .iter()
                     .map(|m| {

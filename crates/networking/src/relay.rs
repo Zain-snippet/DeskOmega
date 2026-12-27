@@ -5,7 +5,7 @@
 //! decrypt or parse the payload.
 
 use crate::error::NetworkingError;
-use crate::quic::{client_config_insecure, install_crypto_provider};
+use crate::quic::{client_config_pinned, install_crypto_provider, CertPin};
 use protocol::{Reader, Writer};
 use quinn::{Connection, Endpoint};
 use std::collections::HashMap;
@@ -78,15 +78,17 @@ pub struct RelayClient {
 }
 
 impl RelayClient {
-    /// Connect to a relay server and associate this connection with `session_tag`.
+    /// Connect to a relay server (authenticated by pinned certificate) and
+    /// associate this connection with `session_tag`.
     pub async fn connect(
         relay_addr: SocketAddr,
         server_name: &str,
+        pin: CertPin,
         session_tag: [u8; 16],
     ) -> Result<Self, NetworkingError> {
         install_crypto_provider();
         let mut endpoint = Endpoint::client("0.0.0.0:0".parse().expect("valid bind addr"))?;
-        endpoint.set_default_client_config(client_config_insecure()?);
+        endpoint.set_default_client_config(client_config_pinned(pin)?);
         let conn = endpoint
             .connect(relay_addr, server_name)
             .map_err(|e| NetworkingError::Relay(format!("connect: {e}")))?

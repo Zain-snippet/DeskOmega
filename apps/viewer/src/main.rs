@@ -11,10 +11,21 @@
 //! * `Ctrl+Alt+T` — toggle mouse click-through
 //! * `Ctrl+Alt+H` — hide / show overlay
 //!
+//! `--connect <ip:port> --cert <der>` / `--fingerprint <sha256hex>` connects to
+//! an agent over pinned-certificate QUIC, performs the mutual Ed25519
+//! handshake, accepts the agent-issued `SessionGrant`, receives fragmented
+//! video datagrams, decodes H.264/HEVC via Media Foundation and renders the
+//! newest frame into the overlay window through GDI (bounded 1-frame queue).
+//!
 //! Run `viewer --smoke` for an automated self-test that validates styles,
 //! opacity stepping, click-through, visibility and capture affinity.
 
 use core::ffi::c_void;
+use decoder::MfVideoDecoder;
+use encoder::Codec;
+use networking::{
+    read_frame_from_stream, request, CertPin, QuicClient, VideoReassembler,
+};
 use overlay_win32::ffi::*;
 use overlay_win32::window;
 use overlay_win32::{
@@ -23,10 +34,101 @@ use overlay_win32::{
     set_opacity, step_opacity, toggle_visibility, unregister_hotkeys, Hwnd, OPACITY_STEP,
     OverlayConfig, OS_BUILD_WDA_EXCLUDEFROMCAPTURE,
 };
+use protocol::{decode_video_datagram, Message, Permissions, PROTOCOL_VERSION};
+use security::{
+    create_client_proof, parse_hex_key, verify_server_proof, DeviceIdentity, SessionGrant,
+};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 const CLASS_NAME: &str = "DeskOmegaViewerOverlayWindow";
 const PRESET_LOW: u8 = 160;
 const PRESET_HIGH: u8 = 255;
+
+const WM_APP_NEW_FRAME: u32 = WM_APP + 1;
+const WM_APP_FAILURE: u32 = WM_APP + 2;
+const TIMER_TIMEOUT_ID: usize = 1;
+
+struct VideoInfo {
+    codec: String,
+    width: u32,
+    height: u32,
+    fps: u16,
+}
+
+struct FrameBuf {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+    timestamp_us: u64,
+}
+
+struct RenderState {
+    active: bool,
+    hwnd: Hwnd,
+    frame: Option<FrameBuf>,
+    generation: u64,
+    painted_generation: u64,
+    painted_frames: u64,
+    decoded_frames: u64,
+    replaced_frames: u64,
+    target_frames: Option<u64>,
+    bmp_path: Option<PathBuf>,
+    exit_code: i32,
+    failed: bool,
+    completed: bool,
+    error: Option<String>,
+    server_device_id: Option<String>,
+    video: Option<VideoInfo>,
+}
+
+impl Default for RenderState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            hwnd: 0,
+            frame: None,
+            generation: 0,
+            painted_generation: 0,
+            painted_frames: 0,
+            decoded_frames: 0,
+            replaced_frames: 0,
+            target_frames: None,
+            bmp_path: None,
+            exit_code: 0,
+            failed: false,
+            completed: false,
+            error: None,
+            server_device_id: None,
+            video: None,
+        }
+    }
+}
+
+static RENDER: OnceLock<Mutex<RenderState>> = OnceLock::new();
+
+fn render_state() -> MutexGuard<'static, RenderState> {
+    RENDER
+        .get_or_init(|| Mutex::new(RenderState::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn render_active() -> bool {
+    RENDER
+        .get()
+        .map(|m| m.lock().map(|s| s.active).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 unsafe extern "system" fn overlay_wndproc(
     hwnd: Hwnd,
@@ -39,6 +141,39 @@ unsafe extern "system" fn overlay_wndproc(
             handle_hotkey(hwnd, wparam as i32);
             0
         }
+        WM_ERASEBKGND if render_active() => 1,
+        WM_PAINT if render_active() => paint_overlay(hwnd),
+        WM_APP_NEW_FRAME if render_active() => {
+            InvalidateRect(hwnd as *mut c_void, core::ptr::null(), 0);
+            0
+        }
+        WM_TIMER if wparam == TIMER_TIMEOUT_ID && render_active() => {
+            let code = {
+                let mut st = render_state();
+                if st.completed {
+                    return 0;
+                }
+                st.failed = true;
+                st.exit_code = 2;
+                st.error = Some(format!(
+                    "timed out waiting for target frames (painted={} decoded={} replaced={})",
+                    st.painted_frames, st.decoded_frames, st.replaced_frames
+                ));
+                eprintln!("[viewer] {}", st.error.as_deref().unwrap_or("timeout"));
+                KillTimer(hwnd as *mut c_void, TIMER_TIMEOUT_ID);
+                st.exit_code
+            };
+            PostQuitMessage(code);
+            0
+        }
+        WM_APP_FAILURE => {
+            let code = {
+                let st = render_state();
+                st.exit_code
+            };
+            PostQuitMessage(code);
+            0
+        }
         WM_DESTROY => {
             unregister_hotkeys(hwnd, &default_hotkeys());
             PostQuitMessage(0);
@@ -46,6 +181,143 @@ unsafe extern "system" fn overlay_wndproc(
         }
         _ => DefWindowProcW(hwnd as *mut c_void, msg, wparam, lparam),
     }
+}
+
+/// Paint the latest decoded frame into the overlay client area, preserving its
+/// aspect ratio. Counts distinct painted frame generations and completes an
+/// automated `--frames N` run when the target is reached.
+unsafe fn paint_overlay(hwnd: Hwnd) -> Lresult {
+    let mut ps = PaintStruct::zeroed();
+    let hdc = BeginPaint(hwnd as *mut c_void, &mut ps);
+    if hdc.is_null() {
+        return 0;
+    }
+    let mut done_code: Option<i32> = None;
+    {
+        let mut st = render_state();
+        if let Some(frame) = st.frame.take() {
+            if frame.width > 0 && frame.height > 0 && !frame.bgra.is_empty() {
+                let mut rc = WinRect::zeroed();
+                GetClientRect(hwnd as *mut c_void, &mut rc);
+                let cw = rc.width().max(1);
+                let ch = rc.height().max(1);
+                let fw = frame.width as i32;
+                let fh = frame.height as i32;
+                let scale = (cw as f64 / fw as f64).min(ch as f64 / fh as f64);
+                let dw = ((fw as f64 * scale).round() as i32).clamp(1, cw.max(1));
+                let dh = ((fh as f64 * scale).round() as i32).clamp(1, ch.max(1));
+                let dx = (cw - dw) / 2;
+                let dy = (ch - dh) / 2;
+                let bmi = BitmapInfoHeader::top_down_bgra(fw, fh);
+                StretchDIBits(
+                    hdc,
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                    0,
+                    0,
+                    fw,
+                    fh,
+                    frame.bgra.as_ptr() as *const c_void,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+            if st.generation != st.painted_generation {
+                st.painted_generation = st.generation;
+                st.painted_frames += 1;
+                if let Some(target) = st.target_frames {
+                    if st.painted_frames >= target && !st.completed {
+                        if let Some(path) = st.bmp_path.clone() {
+                            match save_bmp_bgra(&path, frame.width, frame.height, &frame.bgra) {
+                                Ok(()) => eprintln!(
+                                    "[viewer] wrote {} ({}x{} BGRA->BGR BMP)",
+                                    path.display(),
+                                    frame.width,
+                                    frame.height
+                                ),
+                                Err(e) => {
+                                    st.error = Some(format!(
+                                        "failed to write --bmp {}: {e}",
+                                        path.display()
+                                    ));
+                                    st.exit_code = 1;
+                                }
+                            }
+                        }
+                        st.completed = true;
+                        eprintln!(
+                            "[viewer] painted target {} frames (decoded={} replaced={})",
+                            st.painted_frames, st.decoded_frames, st.replaced_frames
+                        );
+                        KillTimer(hwnd as *mut c_void, TIMER_TIMEOUT_ID);
+                        done_code = Some(st.exit_code);
+                    }
+                }
+            }
+            st.frame = Some(frame);
+        }
+    }
+    EndPaint(hwnd as *mut c_void, &ps);
+    if let Some(code) = done_code {
+        PostQuitMessage(code);
+    }
+    0
+}
+
+/// Write a top-down BGRA frame as an uncompressed 24-bit bottom-up BMP.
+fn save_bmp_bgra(path: &Path, width: u32, height: u32, bgra: &[u8]) -> std::io::Result<()> {
+    let w = width as usize;
+    let h = height as usize;
+    let stride = w * 4;
+    if w == 0 || h == 0 || bgra.len() < stride * h {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid BGRA frame dimensions/length",
+        ));
+    }
+    let row_bytes = w * 3;
+    let row_padded = (row_bytes + 3) & !3;
+    let pixel_bytes = row_padded
+        .checked_mul(h)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+    let file_size = 54usize
+        .checked_add(pixel_bytes)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+    let mut out = Vec::with_capacity(file_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let pad = row_padded - row_bytes;
+    for y in (0..h).rev() {
+        let row = &bgra[y * stride..y * stride + stride];
+        for px in row.chunks_exact(4) {
+            out.push(px[0]);
+            out.push(px[1]);
+            out.push(px[2]);
+        }
+        out.extend(std::iter::repeat(0u8).take(pad));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, out)
 }
 
 fn handle_hotkey(hwnd: Hwnd, id: i32) {
@@ -152,6 +424,458 @@ fn run_overlay() -> i32 {
     window::destroy_window(hwnd);
     window::unregister_window_class(CLASS_NAME);
     quit_code
+}
+
+// ---------------------------------------------------------------------------
+// Connected streaming mode
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ClientConfig {
+    connect: SocketAddr,
+    pin: CertPin,
+    server_key: Option<[u8; 32]>,
+    target_frames: Option<u64>,
+    bmp: Option<PathBuf>,
+    timeout_ms: u64,
+}
+
+fn push_decoded_frame(frame: decoder::DecodedFrame) {
+    let (width, height, ts) = (frame.width, frame.height, frame.timestamp_us);
+    let mut st = render_state();
+    if !st.active {
+        return;
+    }
+    st.decoded_frames += 1;
+    // Bounded queue depth = 1: replacing a frame that was never painted counts
+    // as a stale-frame drop instead of building latency.
+    if st.frame.is_some() && st.generation != st.painted_generation {
+        st.replaced_frames += 1;
+    }
+    let n = st.decoded_frames;
+    st.frame = Some(FrameBuf {
+        width,
+        height,
+        bgra: frame.bgra,
+        timestamp_us: ts,
+    });
+    st.generation += 1;
+    let hwnd = st.hwnd;
+    drop(st);
+    if n <= 3 || n % 30 == 0 {
+        eprintln!(
+            "[viewer] decoded frame #{n} {width}x{height} ts_us={ts} (queue depth 1)"
+        );
+    }
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as *mut c_void, WM_APP_NEW_FRAME, 0, 0);
+        }
+    }
+}
+
+fn fail_render(message: String) {
+    let hwnd = {
+        let mut st = render_state();
+        if st.completed || st.failed {
+            return;
+        }
+        st.failed = true;
+        st.exit_code = 1;
+        st.error = Some(message);
+        st.hwnd
+    };
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as *mut c_void, WM_APP_FAILURE, 0, 0);
+        }
+    }
+}
+
+async fn send_keyframe_request(
+    conn: &quinn::Connection,
+    epoch: u64,
+    reason: u16,
+) -> Result<(), String> {
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        request(conn, epoch, &Message::RequestKeyframe { reason }),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(format!("RequestKeyframe failed: {e}")),
+        Err(_) => Err("RequestKeyframe timed out".into()),
+    }
+}
+
+async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
+    let identity = DeviceIdentity::generate();
+    eprintln!(
+        "[viewer] client device_id={} connecting to {}",
+        identity.device_id(),
+        cfg.connect
+    );
+    let client = QuicClient::bind_pinned(cfg.pin.clone())
+        .map_err(|e| format!("client bind failed: {e}"))?;
+    let conn = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.connect(cfg.connect, "localhost"),
+    )
+    .await
+    .map_err(|_| "QUIC connect timed out".to_string())?
+    .map_err(|e| format!("QUIC connect failed: {e}"))?;
+    eprintln!(
+        "[viewer] connected to {} (server certificate pinned)",
+        conn.remote_address()
+    );
+
+    // 1) Hello -> HelloAck
+    let (_, ack) = request(
+        &conn,
+        0,
+        &Message::Hello {
+            device_id: identity.device_id(),
+            versions: vec![PROTOCOL_VERSION],
+        },
+    )
+    .await
+    .map_err(|e| format!("Hello failed: {e}"))?;
+    match ack {
+        Message::HelloAck { accepted: true } => {}
+        Message::HelloAck { accepted: false } => {
+            return Err("agent rejected Hello (accepted=false)".into())
+        }
+        other => return Err(format!("unexpected Hello reply: {other:?}")),
+    }
+
+    // 2) AuthChallenge (agent sends on a server-initiated stream)
+    let (_, challenge) = tokio::time::timeout(Duration::from_secs(10), networking::recv_message(&conn))
+        .await
+        .map_err(|_| "timed out waiting for AuthChallenge".to_string())?
+        .map_err(|e| format!("AuthChallenge receive failed: {e}"))?;
+    let server_nonce = match challenge {
+        Message::AuthChallenge { nonce } => nonce,
+        other => return Err(format!("expected AuthChallenge, got {other:?}")),
+    };
+
+    // 3) Client proof -> agent reply with server proof
+    let (client_pk, client_nonce, response, signature) = create_client_proof(&identity, &server_nonce);
+    let (_, proof_reply) = request(
+        &conn,
+        0,
+        &Message::AuthResponse {
+            response,
+            signature,
+        },
+    )
+    .await
+    .map_err(|e| format!("AuthResponse failed: {e}"))?;
+    let (srv_resp, srv_sig) = match proof_reply {
+        Message::AuthResponse {
+            response,
+            signature,
+        } => (response, signature),
+        Message::Goodbye { reason } => {
+            return Err(format!("agent rejected authentication (Goodbye reason={reason})"))
+        }
+        other => return Err(format!("expected server AuthResponse, got {other:?}")),
+    };
+    let server_pk = verify_server_proof(
+        &server_nonce,
+        &client_nonce,
+        &client_pk,
+        cfg.server_key.as_ref(),
+        &srv_resp,
+        &srv_sig,
+    )
+    .map_err(|e| format!("server authentication failed: {e}"))?;
+    let server_device_id = security::hex_encode(&server_pk[..16]);
+    eprintln!(
+        "[viewer] agent authenticated: device_id={} public_key={}",
+        server_device_id,
+        security::hex_encode(&server_pk)
+    );
+    {
+        let mut st = render_state();
+        st.server_device_id = Some(server_device_id.clone());
+    }
+
+    // 4) Agent-issued SessionGrant
+    let (_, grant_msg) = tokio::time::timeout(Duration::from_secs(10), networking::recv_message(&conn))
+        .await
+        .map_err(|_| "timed out waiting for SessionGrant".to_string())?
+        .map_err(|e| format!("SessionGrant receive failed: {e}"))?;
+    let grant = SessionGrant::from_message(&grant_msg)
+        .map_err(|e| format!("invalid SessionGrant from agent: {e}"))?;
+    let epoch = grant.session_epoch();
+    let perms: Permissions = grant.permissions();
+    eprintln!(
+        "[viewer] SessionGrant issued by agent: permissions=0x{:02X} (screen_view={} keyboard={} mouse={}) epoch={} expires_at_ms={}",
+        perms.bits(),
+        perms.contains(Permissions::SCREEN_VIEW),
+        perms.contains(Permissions::KEYBOARD_INPUT),
+        perms.contains(Permissions::MOUSE_INPUT),
+        epoch,
+        grant.expires_at_ms()
+    );
+    if !perms.contains(Permissions::SCREEN_VIEW) {
+        return Err("agent grant does not include screen_view".into());
+    }
+
+    // 5) Media loop: QUIC DATAGRAMs (video fragments) + reliable control streams.
+    let mut decoder: Option<MfVideoDecoder> = None;
+    let mut reassembler = VideoReassembler::new();
+    let mut last_keyframe_req = Instant::now() - Duration::from_secs(10);
+    let mut decode_failures = 0u64;
+    let mut datagrams_ignored = 0u64;
+
+    loop {
+        tokio::select! {
+            dg = conn.read_datagram() => {
+                let bytes = match dg {
+                    Ok(b) => b,
+                    Err(e) => return Err(format!("datagram channel closed: {e}")),
+                };
+                let vid = match decode_video_datagram(&bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        datagrams_ignored += 1;
+                        if datagrams_ignored <= 3 {
+                            eprintln!("[viewer] ignored malformed video datagram: {e}");
+                        }
+                        continue;
+                    }
+                };
+                if vid.session_epoch != epoch {
+                    datagrams_ignored += 1;
+                    continue;
+                }
+                if decoder.is_none() {
+                    // Network thread is faster than reliable VideoConfig; the
+                    // agent will emit a keyframe on request once configured.
+                    continue;
+                }
+                let before_drop = reassembler.dropped_incomplete();
+                let completed = match reassembler.push(vid.header, &vid.payload) {
+                    Ok(Some(frame)) => Some(frame),
+                    Ok(None) => None,
+                    Err(e) => {
+                        datagrams_ignored += 1;
+                        if datagrams_ignored <= 5 {
+                            eprintln!("[viewer] video fragment dropped: {e}");
+                        }
+                        None
+                    }
+                };
+                if reassembler.dropped_incomplete() > before_drop {
+                    // An incomplete frame was superseded (loss): ask for a keyframe.
+                    if last_keyframe_req.elapsed() > Duration::from_millis(300) {
+                        last_keyframe_req = Instant::now();
+                        eprintln!(
+                            "[viewer] frame incomplete (dropped_incomplete={}), requesting keyframe",
+                            reassembler.dropped_incomplete()
+                        );
+                        let _ = send_keyframe_request(&conn, epoch, 1).await;
+                    }
+                }
+                if let Some(frame) = completed {
+                    let dec = decoder.as_mut().expect("decoder configured");
+                    match dec.decode_with_keyframe(&frame.data, frame.header.timestamp_us, frame.header.is_keyframe) {
+                        Ok(frames) => {
+                            for f in frames {
+                                push_decoded_frame(f);
+                            }
+                        }
+                        Err(e) => {
+                            decode_failures += 1;
+                            if decode_failures <= 5 || decode_failures % 30 == 0 {
+                                eprintln!(
+                                    "[viewer] decode error #{decode_failures} (frame {} key={} bytes={}): {e}",
+                                    frame.header.frame_id,
+                                    frame.header.is_keyframe,
+                                    frame.data.len()
+                                );
+                            }
+                            if last_keyframe_req.elapsed() > Duration::from_millis(300) {
+                                last_keyframe_req = Instant::now();
+                                let _ = send_keyframe_request(&conn, epoch, 2).await;
+                            }
+                        }
+                    }
+                }
+            }
+            bi = conn.accept_bi() => {
+                let (_send, mut recv) = match bi {
+                    Ok(v) => v,
+                    Err(e) => return Err(format!("control stream channel closed: {e}")),
+                };
+                let (frame_epoch, msg) = read_frame_from_stream(&mut recv)
+                    .await
+                    .map_err(|e| format!("control frame read failed: {e}"))?;
+                match msg {
+                    Message::VideoConfig { codec, width, height, fps } => {
+                        if frame_epoch != epoch {
+                            continue;
+                        }
+                        let codec_enum = Codec::from_wire(codec)
+                            .ok_or_else(|| format!("unsupported VideoConfig codec id {codec}"))?;
+                        let mut dec = MfVideoDecoder::new(codec_enum)
+                            .map_err(|e| format!("decoder init failed: {e}"))?;
+                        dec.configure(width as u32, height as u32)
+                            .map_err(|e| format!("decoder configure failed: {e}"))?;
+                        eprintln!(
+                            "[viewer] VideoConfig codec={} {}x{} @{}fps decoder='{}'",
+                            codec_enum.as_str(),
+                            width,
+                            height,
+                            fps,
+                            dec.mft_name()
+                        );
+                        decoder = Some(dec);
+                        reassembler = VideoReassembler::new();
+                        {
+                            let mut st = render_state();
+                            st.video = Some(VideoInfo {
+                                codec: codec_enum.as_str().to_string(),
+                                width: width as u32,
+                                height: height as u32,
+                                fps,
+                            });
+                        }
+                    }
+                    Message::PermissionUpdate { permissions, expires_at_ms } => {
+                        eprintln!(
+                            "[viewer] permission update: permissions=0x{:02X} expires_at_ms={expires_at_ms}",
+                            permissions.bits()
+                        );
+                    }
+                    Message::Goodbye { reason } => {
+                        return Err(format!("agent closed session (Goodbye reason={reason})"));
+                    }
+                    Message::Heartbeat { .. } => {}
+                    other => {
+                        eprintln!("[viewer] ignoring reliable message type {}", other.type_code());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_connect(cfg: ClientConfig) -> i32 {
+    let _ = telemetry::init_tracing("info");
+    window::register_window_class(CLASS_NAME, overlay_wndproc).expect("register window class");
+    let hwnd = match window::create_window(CLASS_NAME, "DeskOmega Viewer", 960, 540, true) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[viewer] failed to create overlay window: {e}");
+            window::unregister_window_class(CLASS_NAME);
+            return 1;
+        }
+    };
+    let overlay_cfg = OverlayConfig {
+        initial_alpha: 255,
+        ..OverlayConfig::default()
+    };
+    if let Err(e) = apply_overlay_styles(hwnd, &overlay_cfg) {
+        eprintln!("[viewer] failed to apply overlay styles: {e}");
+        window::destroy_window(hwnd);
+        window::unregister_window_class(CLASS_NAME);
+        return 1;
+    }
+    let hotkeys = default_hotkeys();
+    let hotkeys_registered = match register_hotkeys(hwnd, &hotkeys) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[viewer] warning: could not register hotkeys: {e}");
+            false
+        }
+    };
+    print_banner(hwnd, hotkeys_registered);
+
+    {
+        let mut st = render_state();
+        *st = RenderState {
+            active: true,
+            hwnd,
+            target_frames: cfg.target_frames,
+            bmp_path: cfg.bmp.clone(),
+            ..RenderState::default()
+        };
+    }
+    eprintln!(
+        "[viewer] connected-viewer mode: target_frames={:?} timeout_ms={} bmp={:?}",
+        cfg.target_frames, cfg.timeout_ms, cfg.bmp
+    );
+    unsafe {
+        SetTimer(
+            hwnd as *mut c_void,
+            TIMER_TIMEOUT_ID,
+            cfg.timeout_ms.min(u32::MAX as u64) as u32,
+            None,
+        );
+    }
+
+    let worker_cfg = cfg.clone();
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                fail_render(format!("tokio runtime init failed: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = rt.block_on(run_client(&worker_cfg, hwnd)) {
+            eprintln!("[viewer] view session ended with error: {e}");
+            fail_render(e);
+        } else {
+            fail_render("agent connection ended before target frames were painted".into());
+        }
+    });
+
+    let quit_code = window::run_message_loop();
+    unsafe {
+        KillTimer(hwnd as *mut c_void, TIMER_TIMEOUT_ID);
+    }
+    let (code, failed, error, decoded, painted, replaced, completed, server_id, video_summary) = {
+        let st = render_state();
+        (
+            st.exit_code,
+            st.failed,
+            st.error.clone(),
+            st.decoded_frames,
+            st.painted_frames,
+            st.replaced_frames,
+            st.completed,
+            st.server_device_id.clone(),
+            st.video
+                .as_ref()
+                .map(|v| format!("{} {}x{} @{}fps", v.codec, v.width, v.height, v.fps)),
+        )
+    };
+    eprintln!(
+        "[viewer] view summary: server_device_id={:?} video={:?} decoded_frames={} painted_frames={} replaced_stale_frames={} completed={} failed={} error={:?}",
+        server_id, video_summary, decoded, painted, replaced, completed, failed, error
+    );
+    {
+        let mut st = render_state();
+        st.active = false;
+        st.frame = None;
+    }
+    unregister_hotkeys(hwnd, &hotkeys);
+    window::destroy_window(hwnd);
+    window::unregister_window_class(CLASS_NAME);
+    if failed {
+        code.max(1)
+    } else if code != 0 {
+        code
+    } else {
+        quit_code
+    }
 }
 
 fn run_smoke() -> i32 {
@@ -298,14 +1022,132 @@ fn print_help() {
     println!("USAGE:");
     println!("  viewer            Host the stealth overlay window and serve global hotkeys");
     println!("  viewer --smoke    Run automated overlay self-test and exit");
+    println!("  viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)");
+    println!("         [--server-key <ed25519-pubkey-hex>] [--frames <N>] [--bmp <path>]");
+    println!("         [--timeout-ms <ms>]");
+    println!("                    Connect to an agent, authenticate, decode and render live video");
     println!("  viewer --help     Show this help");
     println!("  viewer --version  Show version");
     println!();
+    println!("Connected mode pins the agent's TLS certificate (raw DER file or SHA-256");
+    println!("fingerprint printed by `agent`) and optionally pins the agent's Ed25519 key.");
     println!("Hotkeys (when running interactively):");
     println!("  Ctrl+Alt+Up/Down  opacity +-15 (clamped 0..=255)");
     println!("  Ctrl+Alt+O        toggle opacity preset 160 <-> 255");
     println!("  Ctrl+Alt+T        toggle mouse click-through (WS_EX_TRANSPARENT)");
     println!("  Ctrl+Alt+H        hide / show overlay (SW_HIDE / SW_SHOWNOACTIVATE)");
+}
+
+fn parse_cert_file(path: &str) -> Result<Vec<u8>, String> {
+    let der = std::fs::read(path).map_err(|e| format!("failed to read certificate '{path}': {e}"))?;
+    if der.is_empty() {
+        return Err(format!("certificate file '{path}' is empty"));
+    }
+    if der.starts_with(b"-----BEGIN") {
+        return Err(format!(
+            "'{path}' is PEM; pass the raw DER file written by `agent --cert-out`"
+        ));
+    }
+    Ok(der)
+}
+
+/// Returns either a connected-mode config or None for legacy modes.
+fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
+    if !args.iter().any(|a| a == "--connect") {
+        return Ok(None);
+    }
+    let mut connect: Option<SocketAddr> = None;
+    let mut cert_der: Option<Vec<u8>> = None;
+    let mut fingerprint: Option<[u8; 32]> = None;
+    let mut server_key: Option<[u8; 32]> = None;
+    let mut target_frames: Option<u64> = None;
+    let mut bmp: Option<PathBuf> = None;
+    let mut timeout_ms: u64 = 30_000;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--connect" => {
+                i += 1;
+                let value = args.get(i).ok_or("--connect requires an address")?;
+                connect = Some(
+                    value
+                        .parse()
+                        .map_err(|e| format!("invalid --connect address '{value}': {e}"))?,
+                );
+            }
+            "--cert" => {
+                i += 1;
+                let value = args.get(i).ok_or("--cert requires a file path")?;
+                cert_der = Some(parse_cert_file(value)?);
+            }
+            "--fingerprint" => {
+                i += 1;
+                let value = args.get(i).ok_or("--fingerprint requires 64 hex chars")?;
+                fingerprint = Some(
+                    parse_hex_key::<32>(value)
+                        .ok_or("--fingerprint must be 64 hex characters (SHA-256)")?,
+                );
+            }
+            "--server-key" => {
+                i += 1;
+                let value = args.get(i).ok_or("--server-key requires 64 hex chars")?;
+                server_key = Some(
+                    parse_hex_key::<32>(value)
+                        .ok_or("--server-key must be 64 hex characters (Ed25519 public key)")?,
+                );
+            }
+            "--frames" => {
+                i += 1;
+                let value = args.get(i).ok_or("--frames requires a count")?;
+                let n: u64 = value
+                    .parse()
+                    .map_err(|e| format!("invalid --frames '{value}': {e}"))?;
+                if n == 0 {
+                    return Err("--frames must be >= 1".into());
+                }
+                target_frames = Some(n);
+            }
+            "--bmp" => {
+                i += 1;
+                let value = args.get(i).ok_or("--bmp requires a file path")?;
+                bmp = Some(PathBuf::from(value));
+            }
+            "--timeout-ms" => {
+                i += 1;
+                let value = args.get(i).ok_or("--timeout-ms requires milliseconds")?;
+                timeout_ms = value
+                    .parse()
+                    .map_err(|e| format!("invalid --timeout-ms '{value}': {e}"))?;
+                if timeout_ms < 100 {
+                    return Err("--timeout-ms must be >= 100".into());
+                }
+            }
+            other => return Err(format!("unknown argument '{other}' for --connect mode")),
+        }
+        i += 1;
+    }
+    let connect = connect.ok_or("--connect requires an address")?;
+    let pin = match (cert_der, fingerprint) {
+        (Some(der), None) => CertPin::Der(der),
+        (None, Some(fp)) => CertPin::Sha256(fp),
+        (Some(_), Some(_)) => {
+            return Err("pass only one of --cert or --fingerprint".into())
+        }
+        (None, None) => {
+            return Err("connected mode requires --cert <der-file> or --fingerprint <sha256hex>".into())
+        }
+    };
+    if bmp.is_some() && target_frames.is_none() {
+        return Err("--bmp requires --frames <N> so the viewer knows when to save".into());
+    }
+    Ok(Some(ClientConfig {
+        connect,
+        pin,
+        server_key,
+        target_frames,
+        bmp,
+        timeout_ms,
+    }))
 }
 
 fn main() {
@@ -320,6 +1162,15 @@ fn main() {
             println!("viewer {}", env!("CARGO_PKG_VERSION"));
             0
         }
+        Some("--connect") => match parse_connect_args(&args) {
+            Ok(Some(cfg)) => run_connect(cfg),
+            Ok(None) => 0,
+            Err(e) => {
+                eprintln!("viewer: {e}\n");
+                print_help();
+                2
+            }
+        },
         Some(other) => {
             eprintln!("viewer: unknown argument '{other}'\n");
             print_help();

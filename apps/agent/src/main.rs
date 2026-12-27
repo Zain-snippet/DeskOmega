@@ -3,26 +3,37 @@
 //! * `agent --probe` prints hardware/runtime probe results and exits.
 //! * `agent [--listen 127.0.0.1:4433] [--allow-input] [--no-control-pipe]`
 //!   listens for QUIC connections and serves:
-//!     - `Hello` -> `HelloAck`
-//!     - `SessionGrant` -> validated via `security::SessionGrant::new`, acknowledged
-//!       with `PermissionUpdate`
-//!     - `Heartbeat` -> echoed
+//!     - mutual Ed25519 handshake: `Hello`/`HelloAck` -> `AuthChallenge` ->
+//!       client `AuthResponse` (proof) -> agent `AuthResponse` (server proof)
+//!     - agent-issued short-lived `SessionGrant` bound to the authenticated
+//!       client and the connection's random session epoch
+//!     - live video: DXGI capture -> MFT encoder -> fragmented QUIC DATAGRAMs
+//!       (`VideoConfig` is sent reliably first; keyframes re-emitted on
+//!       `RequestKeyframe`)
 //!     - input messages (`KeyEvent`, `MouseMove`, `MouseButton`, `MouseWheel`,
 //!       `InputReset`) -> **every action** goes through `SessionGrant::require`
-//!       inside `InputDispatcher` before the sink is invoked
-//!     - anything else -> denied with `Goodbye { reason }`
+//!       inside `InputDispatcher` before the sink is invoked.
 //!   By default the input sink is a dry-run logger. Pass `--allow-input` to use
 //!   the real Win32 `SendInput` sink (still fully grant-gated).
 //! * An ACL'd session-scoped control pipe (`\\.\pipe\deskomega-<session>-control`,
 //!   DACL: SYSTEM + Administrators + current user only) answers `ping` -> `pong`
 //!   and `status` -> `agent: ok`.
 
-use capture::{probe_dxgi, enumerate_monitors};
+use capture::{enumerate_monitors, probe_dxgi, CaptureError, DxgiCapture, FrameCapture};
+use encoder::{Codec, MftEncoder, RawFrame, VideoEncoder};
 use input::{InputDispatcher, InputError, InputSink, Win32InputSink};
-use networking::QuicServer;
-use protocol::{Message, PROTOCOL_VERSION};
-use security::{SecurityError, SessionGrant};
+use networking::{CertPin, QuicServer};
+use protocol::{Message, Permissions, PROTOCOL_VERSION};
+use quinn::Connection;
+use security::{
+    create_server_proof, device_id_matches, random_nonce, verify_client_proof, DeviceIdentity,
+    SecurityError, SessionGrant,
+};
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 const GOODBYE_NO_GRANT: u16 = 1;
 const GOODBYE_BAD_GRANT: u16 = 2;
@@ -31,6 +42,11 @@ const GOODBYE_GRANT_INVALID: u16 = 4;
 const GOODBYE_EPOCH: u16 = 5;
 const GOODBYE_STALE_SEQ: u16 = 6;
 const GOODBYE_UNSUPPORTED: u16 = 7;
+const GOODBYE_AUTH_FAILED: u16 = 8;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_GRANT_TTL_MS: u64 = 30 * 60 * 1000;
+const MAX_GRANT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Input sink that logs by default or forwards to real Win32 `SendInput` when
 /// the operator explicitly opted in with `--allow-input`.
@@ -100,115 +116,435 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Pure-ish per-frame state machine (kept separate so it is easy to reason
-/// about and test). Returns the reply and whether the connection should close.
-fn process_frame(
-    epoch: u64,
-    msg: Message,
-    grant: &mut Option<SessionGrant>,
-    dispatcher: &mut InputDispatcher<AgentSink>,
-) -> (Message, bool) {
-    let now_ms = unix_ms();
-    match msg {
-        Message::Hello {
-            device_id,
-            versions,
-        } => {
-            eprintln!(
-                "[agent] Hello from device_id={device_id} versions={versions:?} (local protocol v{PROTOCOL_VERSION})"
-            );
-            let accepted = !device_id.is_empty();
-            (Message::HelloAck { accepted }, !accepted)
-        }
-        Message::SessionGrant(payload) => match SessionGrant::new(payload) {
-            Ok(g) => {
-                eprintln!(
-                    "[agent] SessionGrant accepted: permissions=0x{:02X} epoch={} valid={}..{}ms",
-                    g.permissions().bits(),
-                    g.session_epoch(),
-                    g.issued_at_ms(),
-                    g.expires_at_ms()
-                );
-                let reply = Message::PermissionUpdate {
-                    permissions: g.permissions(),
-                    expires_at_ms: g.expires_at_ms(),
-                };
-                *grant = Some(g);
-                (reply, false)
-            }
-            Err(e) => {
-                eprintln!("[agent] SessionGrant rejected: {e}");
-                (
-                    Message::Goodbye {
-                        reason: GOODBYE_BAD_GRANT,
-                    },
-                    true,
-                )
-            }
-        },
-        Message::Heartbeat { seq } => (Message::Heartbeat { seq }, false),
-        Message::Goodbye { reason } => {
-            eprintln!("[agent] peer Goodbye reason={reason}");
-            (Message::Goodbye { reason: 0 }, true)
-        }
-        other => {
-            let Some(g) = grant.as_ref() else {
-                eprintln!(
-                    "[agent] rejected message type {} without a SessionGrant",
-                    other.type_code()
-                );
-                return (
-                    Message::Goodbye {
-                        reason: GOODBYE_NO_GRANT,
-                    },
-                    true,
-                );
-            };
-            match dispatcher.handle_protocol_input(g, now_ms, epoch, &other) {
-                Ok(()) => (Message::Heartbeat { seq: 0 }, false),
-                Err(e) => {
-                    eprintln!("[agent] input rejected (type {}): {e}", other.type_code());
-                    let reason = match e {
-                        InputError::Security(SecurityError::PermissionDenied(_)) => {
-                            GOODBYE_PERMISSION
-                        }
-                        InputError::Security(
-                            SecurityError::GrantExpired { .. }
-                            | SecurityError::GrantNotYetValid { .. }
-                            | SecurityError::InvalidGrant(_)
-                            | SecurityError::Crypto(_),
-                        ) => GOODBYE_GRANT_INVALID,
-                        InputError::Security(SecurityError::EpochMismatch { .. })
-                        | InputError::EpochMismatch { .. } => GOODBYE_EPOCH,
-                        InputError::StaleSequence { .. } => GOODBYE_STALE_SEQ,
-                        InputError::UnsupportedMessage(_) => GOODBYE_UNSUPPORTED,
-                        InputError::SendFailed(_) | InputError::Sink(_) => GOODBYE_UNSUPPORTED,
-                    };
-                    (Message::Goodbye { reason }, true)
-                }
-            }
-        }
+/// Per-endpoint policy shared by all accepted connections.
+struct Policy {
+    identity: DeviceIdentity,
+    permissions: Permissions,
+    codec: Option<Codec>,
+    fps: u32,
+    bitrate_bps: u32,
+    no_video: bool,
+    allow_live_input: bool,
+    grant_ttl_ms: u64,
+}
+
+fn goodbye_reason(err: &InputError) -> u16 {
+    match err {
+        InputError::Security(SecurityError::PermissionDenied(_)) => GOODBYE_PERMISSION,
+        InputError::Security(
+            SecurityError::GrantExpired { .. }
+            | SecurityError::GrantNotYetValid { .. }
+            | SecurityError::InvalidGrant(_)
+            | SecurityError::Crypto(_),
+        ) => GOODBYE_GRANT_INVALID,
+        InputError::Security(SecurityError::EpochMismatch { .. })
+        | InputError::EpochMismatch { .. } => GOODBYE_EPOCH,
+        InputError::StaleSequence { .. } => GOODBYE_STALE_SEQ,
+        InputError::UnsupportedMessage(_) => GOODBYE_UNSUPPORTED,
+        InputError::SendFailed(_) | InputError::Sink(_) => GOODBYE_UNSUPPORTED,
     }
 }
 
-async fn handle_connection(conn: quinn::Connection, allow_input: bool) {
-    eprintln!("[agent] QUIC connection from {}", conn.remote_address());
-    let mut dispatcher = InputDispatcher::with_sink(AgentSink::new(allow_input));
-    let mut grant: Option<SessionGrant> = None;
+async fn accept_with_timeout(conn: &Connection) -> Result<(quinn::SendStream, u64, Message), String> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, networking::accept_message(conn))
+        .await
+        .map_err(|_| "timed out waiting for client message".to_string())?
+        .map(|(send, _recv, epoch, msg)| (send, epoch, msg))
+        .map_err(|e| format!("receive failed: {e}"))
+}
+
+async fn send_goodbye(send: &mut quinn::SendStream, reason: u16) {
+    let _ = networking::write_frame_and_wait(send, 0, &Message::Goodbye { reason }).await;
+}
+
+/// Mutual Ed25519 handshake plus agent-issued `SessionGrant`.
+async fn handshake(conn: &Connection, policy: &Policy) -> Result<(SessionGrant, String), String> {
+    // 1) Hello -> HelloAck
+    let (mut send, _epoch, msg) = accept_with_timeout(conn).await?;
+    let (device_id, versions) = match msg {
+        Message::Hello {
+            device_id,
+            versions,
+        } => (device_id, versions),
+        _ => {
+            send_goodbye(&mut send, GOODBYE_UNSUPPORTED).await;
+            return Err("expected Hello as first message".into());
+        }
+    };
+    let accepted = !device_id.is_empty() && versions.contains(&PROTOCOL_VERSION);
+    eprintln!(
+        "[agent] Hello from device_id={device_id} versions={versions:?} (local protocol v{PROTOCOL_VERSION}) accepted={accepted}"
+    );
+    networking::write_frame_to_stream(&mut send, 0, &Message::HelloAck { accepted })
+        .await
+        .map_err(|e| format!("HelloAck write: {e}"))?;
+    if !accepted {
+        return Err("Hello rejected (empty device_id or unsupported protocol version)".into());
+    }
+
+    // 2) AuthChallenge (agent nonce)
+    let server_nonce = random_nonce();
+    networking::send_message(
+        conn,
+        0,
+        &Message::AuthChallenge {
+            nonce: server_nonce,
+        },
+    )
+    .await
+    .map_err(|e| format!("AuthChallenge write: {e}"))?;
+
+    // 3) Client proof -> verify + bind device_id to key
+    let (mut send, _epoch, msg) = accept_with_timeout(conn).await?;
+    let (response, signature) = match msg {
+        Message::AuthResponse {
+            response,
+            signature,
+        } => (response, signature),
+        _ => {
+            send_goodbye(&mut send, GOODBYE_UNSUPPORTED).await;
+            return Err("expected AuthResponse".into());
+        }
+    };
+    let (client_pk, client_nonce) = match verify_client_proof(&server_nonce, &response, &signature)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[agent] auth failed: {e}");
+            send_goodbye(&mut send, GOODBYE_AUTH_FAILED).await;
+            return Err(format!("client authentication failed: {e}"));
+        }
+    };
+    if !device_id_matches(&device_id, &client_pk) {
+        eprintln!("[agent] auth failed: device_id does not match presented public key");
+        send_goodbye(&mut send, GOODBYE_AUTH_FAILED).await;
+        return Err("device_id does not match authenticated public key".into());
+    }
+
+    // 4) Server proof of possession
+    let (srv_resp, srv_sig) =
+        create_server_proof(&policy.identity, &server_nonce, &client_nonce, &client_pk);
+    networking::write_frame_to_stream(
+        &mut send,
+        0,
+        &Message::AuthResponse {
+            response: srv_resp,
+            signature: srv_sig,
+        },
+    )
+    .await
+    .map_err(|e| format!("server AuthResponse write: {e}"))?;
+
+    // 5) Agent-issued short-lived grant bound to a fresh random epoch.
+    let epoch = loop {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&random_nonce()[..8]);
+        let v = u64::from_le_bytes(b);
+        if v != 0 {
+            break v;
+        }
+    };
+    let mut session_id = [0u8; 16];
+    session_id.copy_from_slice(&random_nonce()[..16]);
+    if session_id == [0u8; 16] {
+        session_id[0] = 1;
+    }
+    let now = unix_ms();
+    let grant = SessionGrant::issue(
+        session_id,
+        epoch,
+        policy.permissions,
+        now,
+        now + policy.grant_ttl_ms,
+    )
+    .map_err(|e| format!("grant issue failed: {e}"))?;
+    networking::send_message(conn, epoch, &grant.to_message())
+        .await
+        .map_err(|e| format!("SessionGrant write: {e}"))?;
+    eprintln!(
+        "[agent] authenticated device_id={} session_epoch={} permissions=0x{:02X} ttl={}s",
+        device_id,
+        epoch,
+        grant.permissions().bits(),
+        policy.grant_ttl_ms / 1000
+    );
+    Ok((grant, device_id))
+}
+
+fn resolve_codec(requested: Option<Codec>) -> Codec {
+    if let Some(c) = requested {
+        return c;
+    }
+    let probes = decoder::probe_decoders();
+    let hevc_decodable = probes
+        .iter()
+        .any(|p| p.codec == Codec::Hevc && !p.decoders.is_empty());
+    if hevc_decodable {
+        Codec::Hevc
+    } else {
+        Codec::H264
+    }
+}
+
+/// Blocking capture -> encode -> QUIC DATAGRAM worker for one connection.
+fn run_video_worker(
+    conn: Connection,
+    rt: tokio::runtime::Handle,
+    epoch: u64,
+    policy: Arc<Policy>,
+    force_keyframe: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) {
+    let codec = resolve_codec(policy.codec);
+    let mut capture = match DxgiCapture::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[agent] video worker: DXGI capture unavailable: {e}");
+            return;
+        }
+    };
+    let mut encoder = match MftEncoder::new(codec) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[agent] video worker: no {} encoder available: {e}", codec.as_str());
+            return;
+        }
+    };
+    encoder.set_fps(policy.fps);
+    if policy.bitrate_bps > 0 {
+        encoder.set_bitrate(policy.bitrate_bps);
+    }
+    eprintln!(
+        "[agent] video worker ready: codec={} encoder='{}' hardware={} fps={} bitrate={}",
+        codec.as_str(),
+        encoder.mft_name(),
+        encoder.is_hardware(),
+        policy.fps,
+        policy.bitrate_bps
+    );
+
+    let mut frame_id: u32 = 0;
+    let mut prev_id: u32 = 0;
+    let mut first = true;
+    let mut sent_frames: u64 = 0;
+    let mut send_errors: u64 = 0;
+
+    while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
+        let captured = match capture.acquire_frame(100) {
+            Ok(f) => f,
+            Err(CaptureError::Timeout) => continue,
+            Err(e) => {
+                eprintln!("[agent] video worker capture error: {e}");
+                break;
+            }
+        };
+        let raw = RawFrame::bgra8(
+            captured.width,
+            captured.height,
+            captured.timestamp_us,
+            captured.pixels,
+        );
+        let force = force_keyframe.swap(false, Ordering::Relaxed);
+        let encoded = match encoder.encode(&raw, force) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("[agent] video worker encode error: {e}");
+                break;
+            }
+        };
+        if first {
+            let (w, h) = match (u16::try_from(encoded.width), u16::try_from(encoded.height)) {
+                (Ok(w), Ok(h)) => (w, h),
+                _ => {
+                    eprintln!("[agent] encoded dimensions exceed protocol u16");
+                    break;
+                }
+            };
+            let cfg = Message::VideoConfig {
+                codec: codec.wire_id(),
+                width: w,
+                height: h,
+                fps: policy.fps.min(u16::MAX as u32) as u16,
+            };
+            match rt.block_on(networking::send_message(&conn, epoch, &cfg)) {
+                Ok(()) => {
+                    eprintln!(
+                        "[agent] sent VideoConfig codec={} {}x{} @{}fps",
+                        codec.as_str(),
+                        w,
+                        h,
+                        policy.fps
+                    );
+                    first = false;
+                }
+                Err(e) => {
+                    eprintln!("[agent] failed to send VideoConfig: {e}");
+                    break;
+                }
+            }
+        }
+        frame_id = frame_id.wrapping_add(1);
+        if frame_id == 0 {
+            frame_id = 1;
+        }
+        let ref_id = if encoded.is_keyframe { 0 } else { prev_id };
+        match networking::send_video_frame(
+            &conn,
+            epoch,
+            frame_id,
+            ref_id,
+            encoded.is_keyframe,
+            encoded.timestamp_us,
+            &encoded.data,
+        ) {
+            Ok(fragments) => {
+                prev_id = frame_id;
+                sent_frames += 1;
+                if sent_frames <= 3 || sent_frames % 60 == 0 {
+                    eprintln!(
+                        "[agent] video frame {} codec={} key={} bytes={} fragments={} encoded={}x{} captured={}x{}",
+                        frame_id,
+                        codec.as_str(),
+                        encoded.is_keyframe,
+                        encoded.data.len(),
+                        fragments,
+                        encoded.width,
+                        encoded.height,
+                        captured.width,
+                        captured.height
+                    );
+                }
+            }
+            Err(e) => {
+                send_errors += 1;
+                if conn.close_reason().is_some() {
+                    break;
+                }
+                eprintln!("[agent] video send error (frame {frame_id} dropped): {e}");
+                // Next captured frame will be a keyframe so the viewer recovers.
+                force_keyframe.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    eprintln!(
+        "[agent] video worker stopped: sent_frames={sent_frames} send_errors={send_errors}"
+    );
+}
+
+async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
+    let remote = conn.remote_address();
+    eprintln!("[agent] QUIC connection from {remote}");
+    let mut dispatcher = InputDispatcher::with_sink(AgentSink::new(policy.allow_live_input));
+    let stop_video = Arc::new(AtomicBool::new(false));
+    let force_keyframe = Arc::new(AtomicBool::new(false));
+
+    let (grant, client_device_id) = match handshake(&conn, &policy).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[agent] handshake with {remote} failed: {e}");
+            conn.close(quinn::VarInt::from_u32(1), b"auth-failed");
+            dispatcher.on_disconnect();
+            return;
+        }
+    };
+    let epoch = grant.session_epoch();
+    let mut video_handle = None;
+    if !policy.no_video && grant.has_permission(security::Capability::ScreenView) {
+        let conn2 = conn.clone();
+        let policy2 = policy.clone();
+        let force = force_keyframe.clone();
+        let stop = stop_video.clone();
+        let rt = tokio::runtime::Handle::current();
+        video_handle = Some(std::thread::spawn(move || {
+            run_video_worker(conn2, rt, epoch, policy2, force, stop)
+        }));
+    } else if policy.no_video {
+        eprintln!("[agent] video disabled by --no-video");
+    }
 
     loop {
-        let (mut send, _recv, epoch, msg) = match networking::accept_message(&conn).await {
+        let (mut send, _recv, frame_epoch, msg) = match networking::accept_message(&conn).await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[agent] connection stream ended: {e}");
                 break;
             }
         };
-        let (reply, close) = process_frame(epoch, msg, &mut grant, &mut dispatcher);
+        let now = unix_ms();
+        let reply: Message;
+        let close: bool;
+        match msg {
+            Message::Heartbeat { seq } => {
+                if !grant.is_valid(now) {
+                    reply = Message::Goodbye {
+                        reason: GOODBYE_GRANT_INVALID,
+                    };
+                    close = true;
+                } else if frame_epoch != epoch {
+                    reply = Message::Goodbye {
+                        reason: GOODBYE_EPOCH,
+                    };
+                    close = true;
+                } else {
+                    reply = Message::Heartbeat { seq };
+                    close = false;
+                }
+            }
+            Message::Goodbye { reason } => {
+                eprintln!("[agent] peer Goodbye reason={reason}");
+                reply = Message::Goodbye { reason: 0 };
+                close = true;
+            }
+            Message::RequestKeyframe { reason } => {
+                match grant.require(now, frame_epoch, security::Capability::ScreenView) {
+                    Ok(()) => {
+                        force_keyframe.store(true, Ordering::Relaxed);
+                        eprintln!(
+                            "[agent] keyframe requested by {} reason={reason}",
+                            client_device_id
+                        );
+                        reply = Message::Heartbeat { seq: 0 };
+                        close = false;
+                    }
+                    Err(e) => {
+                        eprintln!("[agent] RequestKeyframe denied: {e}");
+                        reply = Message::Goodbye {
+                            reason: match e {
+                                SecurityError::PermissionDenied(_) => GOODBYE_PERMISSION,
+                                SecurityError::EpochMismatch { .. } => GOODBYE_EPOCH,
+                                _ => GOODBYE_GRANT_INVALID,
+                            },
+                        };
+                        close = true;
+                    }
+                }
+            }
+            Message::SessionGrant(_) => {
+                // Grants are issued only by the authenticated receiving endpoint.
+                eprintln!("[agent] rejected client-sent SessionGrant (agent issues grants)");
+                reply = Message::Goodbye {
+                    reason: GOODBYE_BAD_GRANT,
+                };
+                close = true;
+            }
+            other => match dispatcher.handle_protocol_input(&grant, now, frame_epoch, &other) {
+                Ok(()) => {
+                    reply = Message::Heartbeat { seq: 0 };
+                    close = false;
+                }
+                Err(e) => {
+                    eprintln!("[agent] input rejected (type {}): {e}", other.type_code());
+                    reply = Message::Goodbye {
+                        reason: goodbye_reason(&e),
+                    };
+                    close = true;
+                }
+            },
+        }
         let write_result = if close {
-            networking::write_frame_and_wait(&mut send, epoch, &reply).await
+            networking::write_frame_and_wait(&mut send, frame_epoch, &reply).await
         } else {
-            networking::write_frame_to_stream(&mut send, epoch, &reply).await
+            networking::write_frame_to_stream(&mut send, frame_epoch, &reply).await
         };
         if let Err(e) = write_result {
             eprintln!("[agent] failed to write reply: {e}");
@@ -219,11 +555,18 @@ async fn handle_connection(conn: quinn::Connection, allow_input: bool) {
         }
     }
 
-    // Safety: release any keys held under the authorized session.
+    // Stop the video worker promptly, then release any held keys.
+    stop_video.store(true, Ordering::Relaxed);
+    if let Some(handle) = video_handle {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        })
+        .await;
+    }
     dispatcher.on_disconnect();
+    conn.close(quinn::VarInt::from_u32(0), b"session-end");
     eprintln!(
-        "[agent] connection from {} closed",
-        conn.remote_address()
+        "[agent] connection from {remote} closed (client={client_device_id})"
     );
 }
 
@@ -276,10 +619,16 @@ fn print_probe() {
             probe.software_mfts
         );
     }
+    for probe in decoder::probe_decoders() {
+        println!(
+            "[agent] probe MFT decoders codec={} decoders={:?}",
+            probe.codec.as_str(),
+            probe.decoders
+        );
+    }
 
-    match capture::DxgiCapture::new() {
+    match DxgiCapture::new() {
         Ok(mut cap) => {
-            use capture::FrameCapture;
             println!(
                 "[agent] probe DxgiCapture constructed: {} monitor(s)",
                 cap.monitors().len()
@@ -301,7 +650,6 @@ fn print_probe() {
 
     match encoder::MftEncoder::select_best() {
         Ok(enc) => {
-            use encoder::VideoEncoder;
             println!(
                 "[agent] probe MftEncoder selected codec={} name='{}' hardware={} async={} force_keyframe={}",
                 enc.codec().as_str(),
@@ -355,6 +703,38 @@ struct Config {
     listen: SocketAddr,
     allow_input: bool,
     control_pipe: bool,
+    codec: Option<Codec>,
+    fps: u32,
+    bitrate_bps: u32,
+    no_video: bool,
+    cert_out: Option<PathBuf>,
+    allow_audio: bool,
+    allow_clipboard: bool,
+    allow_file_transfer: bool,
+    allow_tunnel: bool,
+    grant_ttl_ms: u64,
+}
+
+impl Config {
+    fn permissions(&self) -> Permissions {
+        let mut p = Permissions::SCREEN_VIEW;
+        if self.allow_input {
+            p |= Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT;
+        }
+        if self.allow_audio {
+            p |= Permissions::AUDIO;
+        }
+        if self.allow_clipboard {
+            p |= Permissions::CLIPBOARD;
+        }
+        if self.allow_file_transfer {
+            p |= Permissions::FILE_TRANSFER;
+        }
+        if self.allow_tunnel {
+            p |= Permissions::TCP_TUNNEL;
+        }
+        Permissions::from_bits(p)
+    }
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -363,6 +743,16 @@ fn parse_args() -> Result<Config, String> {
         listen: "127.0.0.1:4433".parse().unwrap(),
         allow_input: false,
         control_pipe: true,
+        codec: None,
+        fps: 30,
+        bitrate_bps: 4_000_000,
+        no_video: false,
+        cert_out: None,
+        allow_audio: false,
+        allow_clipboard: false,
+        allow_file_transfer: false,
+        allow_tunnel: false,
+        grant_ttl_ms: DEFAULT_GRANT_TTL_MS,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -370,13 +760,68 @@ fn parse_args() -> Result<Config, String> {
         match args[i].as_str() {
             "--probe" => cfg.probe_only = true,
             "--allow-input" => cfg.allow_input = true,
+            "--allow-audio" => cfg.allow_audio = true,
+            "--allow-clipboard" => cfg.allow_clipboard = true,
+            "--allow-file-transfer" => cfg.allow_file_transfer = true,
+            "--allow-tunnel" => cfg.allow_tunnel = true,
             "--no-control-pipe" => cfg.control_pipe = false,
+            "--no-video" => cfg.no_video = true,
             "--listen" => {
                 i += 1;
                 let value = args.get(i).ok_or("--listen requires an address")?;
                 cfg.listen = value
                     .parse()
                     .map_err(|e| format!("invalid --listen address '{value}': {e}"))?;
+            }
+            "--codec" => {
+                i += 1;
+                let value = args.get(i).ok_or("--codec requires auto|h264|hevc")?;
+                cfg.codec = match value.to_ascii_lowercase().as_str() {
+                    "auto" => None,
+                    "h264" | "h.264" => Some(Codec::H264),
+                    "hevc" | "h265" | "h.265" => Some(Codec::Hevc),
+                    other => return Err(format!("unsupported --codec '{other}' (use auto|h264|hevc)")),
+                };
+            }
+            "--fps" => {
+                i += 1;
+                let value = args.get(i).ok_or("--fps requires a value")?;
+                let fps: u32 = value.parse().map_err(|e| format!("invalid --fps '{value}': {e}"))?;
+                if !(1..=120).contains(&fps) {
+                    return Err("--fps must be in 1..=120".into());
+                }
+                cfg.fps = fps;
+            }
+            "--bitrate" => {
+                i += 1;
+                let value = args.get(i).ok_or("--bitrate requires bits-per-second")?;
+                let bps: u32 = value
+                    .parse()
+                    .map_err(|e| format!("invalid --bitrate '{value}': {e}"))?;
+                if !(100_000..=100_000_000).contains(&bps) {
+                    return Err("--bitrate must be in 100000..=100000000".into());
+                }
+                cfg.bitrate_bps = bps;
+            }
+            "--cert-out" => {
+                i += 1;
+                let value = args.get(i).ok_or("--cert-out requires a file path")?;
+                cfg.cert_out = Some(PathBuf::from(value));
+            }
+            "--grant-ttl-sec" => {
+                i += 1;
+                let value = args.get(i).ok_or("--grant-ttl-sec requires seconds")?;
+                let secs: u64 = value
+                    .parse()
+                    .map_err(|e| format!("invalid --grant-ttl-sec '{value}': {e}"))?;
+                let ms = secs.saturating_mul(1000);
+                if ms == 0 || ms > MAX_GRANT_TTL_MS {
+                    return Err(format!(
+                        "--grant-ttl-sec must be in 1..={}",
+                        MAX_GRANT_TTL_MS / 1000
+                    ));
+                }
+                cfg.grant_ttl_ms = ms;
             }
             "--help" | "-h" => {
                 print_help();
@@ -397,12 +842,16 @@ fn print_help() {
     println!("DeskOmega agent");
     println!("USAGE:");
     println!("  agent [--listen <ip:port>] [--allow-input] [--no-control-pipe]");
+    println!("        [--codec auto|h264|hevc] [--fps <1-120>] [--bitrate <bps>]");
+    println!("        [--no-video] [--cert-out <pinned-cert.der>] [--grant-ttl-sec <s>]");
+    println!("        [--allow-audio] [--allow-clipboard] [--allow-file-transfer] [--allow-tunnel]");
     println!("  agent --probe      Print hardware/runtime probes and exit");
     println!("  agent --help       Show this help");
     println!("  agent --version    Show version");
     println!();
-    println!("Defaults: --listen 127.0.0.1:4433, input sink is a dry-run logger.");
-    println!("Pass --allow-input to route authorized input to Win32 SendInput.");
+    println!("Defaults: --listen 127.0.0.1:4433, input sink is a dry-run logger, grant is");
+    println!("screen_view only for 30 minutes. Pass --allow-input to grant keyboard/mouse");
+    println!("and route authorized input to Win32 SendInput.");
 }
 
 #[tokio::main]
@@ -433,7 +882,54 @@ async fn main() {
         }
     };
     let local = server.local_addr().unwrap_or(cfg.listen);
-    eprintln!("[agent] QUIC listening on {local} (dev self-signed cert)");
+    eprintln!(
+        "[agent] QUIC listening on {local} (TLS cert sha256 fingerprint={})",
+        server.fingerprint_hex()
+    );
+    if let Some(path) = &cfg.cert_out {
+        match std::fs::write(path, server.certificate_der()) {
+            Ok(()) => eprintln!(
+                "[agent] wrote pinned TLS certificate DER to {} ({} bytes)",
+                path.display(),
+                server.certificate_der().len()
+            ),
+            Err(e) => {
+                eprintln!("agent: failed to write --cert-out {}: {e}", path.display());
+                std::process::exit(1);
+            }
+        }
+    }
+    let pin = CertPin::Sha256(server.certificate_sha256());
+    let _ = pin;
+
+    let identity = DeviceIdentity::generate();
+    eprintln!(
+        "[agent] device identity: device_id={} public_key={}",
+        identity.device_id(),
+        security::hex_encode(&identity.public_key())
+    );
+
+    let policy = Arc::new(Policy {
+        identity,
+        permissions: cfg.permissions(),
+        codec: cfg.codec,
+        fps: cfg.fps,
+        bitrate_bps: cfg.bitrate_bps,
+        no_video: cfg.no_video,
+        allow_live_input: cfg.allow_input,
+        grant_ttl_ms: cfg.grant_ttl_ms,
+    });
+    eprintln!(
+        "[agent] grant policy: permissions=0x{:02X} codec={} fps={} video={} ttl={}s",
+        policy.permissions.bits(),
+        policy
+            .codec
+            .map(|c| c.as_str().to_string())
+            .unwrap_or_else(|| format!("auto(decoder-aware -> {})", resolve_codec(None).as_str())),
+        policy.fps,
+        !policy.no_video,
+        policy.grant_ttl_ms / 1000
+    );
     eprintln!(
         "[agent] input sink: {}",
         if cfg.allow_input {
@@ -460,9 +956,9 @@ async fn main() {
             eprintln!("[agent] QUIC endpoint closed");
             break;
         };
-        let allow = cfg.allow_input;
+        let policy = policy.clone();
         tokio::spawn(async move {
-            handle_connection(conn, allow).await;
+            handle_connection(conn, policy).await;
         });
     }
 }

@@ -11,6 +11,7 @@ security = { path = "../../crates/security" }
 networking = { path = "../../crates/networking" }
 capture = { path = "../../crates/capture" }
 encoder = { path = "../../crates/encoder" }
+decoder = { path = "../../crates/decoder" }
 input = { path = "../../crates/input" }
 overlay_win32 = { path = "../../crates/overlay_win32" }
 ipc = { path = "../../crates/ipc" }

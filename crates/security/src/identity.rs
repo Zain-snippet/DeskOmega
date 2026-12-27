@@ -81,7 +81,8 @@ pub fn verify_with_public_key(
         .map_err(|_| SecurityError::Crypto("signature verification failed"))
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+/// Lowercase hex encoding.
+pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -89,6 +90,32 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Parse an exact-length hex string (used for pinned keys/fingerprints).
+pub fn parse_hex_key<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let bytes = hex.trim().as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; N];
+    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+        out[i] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+/// True when `device_id` is the `device_id()` hex prefix of `public_key`.
+pub fn device_id_matches(device_id: &str, public_key: &[u8; 32]) -> bool {
+    device_id.eq_ignore_ascii_case(&hex_encode(&public_key[..DEVICE_ID_PREFIX_BYTES]))
 }
 
 #[cfg(test)]
