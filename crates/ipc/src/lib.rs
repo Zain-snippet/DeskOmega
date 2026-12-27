@@ -43,6 +43,8 @@ const TOKEN_USER_CLASS: u32 = 1;
 const SDDL_REVISION_1: u32 = 1;
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 const SE_KERNEL_OBJECT: u32 = 6;
+const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
 const INVALID_HANDLE_VALUE: isize = -1;
 
@@ -57,6 +59,20 @@ struct SecurityAttributes {
 struct SidAndAttributes {
     sid: *mut c_void,
     attributes: u32,
+}
+
+#[repr(C)]
+struct AclSizeInformation {
+    ace_count: u32,
+    acl_bytes_in_use: u32,
+    acl_bytes_free: u32,
+}
+
+#[repr(C)]
+struct AceHeader {
+    ace_type: u8,
+    ace_flags: u8,
+    ace_size: u16,
 }
 
 // The protocol/service decoders in this crate are platform-neutral and are
@@ -129,6 +145,13 @@ extern "system" {
         string_sd: *mut *mut u16,
         string_sd_len: *mut u32,
     ) -> i32;
+    fn GetAclInformation(
+        acl: *mut c_void,
+        acl_information: *mut c_void,
+        acl_information_length: u32,
+        acl_information_class: u32,
+    ) -> i32;
+    fn GetAce(acl: *mut c_void, ace_index: u32, ace: *mut *mut c_void) -> i32;
     fn GetSecurityInfo(
         handle: isize,
         object_type: u32,
@@ -598,6 +621,78 @@ impl PipeServer {
             result
         }
     }
+
+    /// Check the live DACL by its actual ACE SID values rather than SDDL text.
+    /// Windows may format a well-known user SID (for example local RID 500) as
+    /// an SDDL alias such as `LA`, so string matching can misidentify a valid ACE.
+    pub fn active_dacl_contains_sid(&self, expected_sid: &str) -> Result<bool, IpcError> {
+        validate_sid(expected_sid)?;
+        unsafe {
+            let mut dacl: *mut c_void = core::ptr::null_mut();
+            let mut sd: *mut c_void = core::ptr::null_mut();
+            let err = GetSecurityInfo(
+                self.handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut dacl,
+                core::ptr::null_mut(),
+                &mut sd,
+            );
+            if err != 0 || sd.is_null() {
+                return Err(IpcError::Pipe {
+                    context: "GetSecurityInfo",
+                    code: err,
+                });
+            }
+
+            let result: Result<bool, IpcError> = (|| {
+                if dacl.is_null() {
+                    return Ok(false);
+                }
+                let mut acl_info = AclSizeInformation {
+                    ace_count: 0,
+                    acl_bytes_in_use: 0,
+                    acl_bytes_free: 0,
+                };
+                if GetAclInformation(
+                    dacl,
+                    &mut acl_info as *mut AclSizeInformation as *mut c_void,
+                    core::mem::size_of::<AclSizeInformation>() as u32,
+                    ACL_SIZE_INFORMATION_CLASS,
+                ) == 0
+                {
+                    return Err(last_error("GetAclInformation"));
+                }
+                for index in 0..acl_info.ace_count {
+                    let mut ace: *mut c_void = core::ptr::null_mut();
+                    if GetAce(dacl, index, &mut ace) == 0 || ace.is_null() {
+                        return Err(last_error("GetAce"));
+                    }
+                    let header = &*(ace as *const AceHeader);
+                    if header.ace_type != ACCESS_ALLOWED_ACE_TYPE {
+                        continue;
+                    }
+                    // ACCESS_ALLOWED_ACE is ACE_HEADER + ACCESS_MASK + SID.
+                    let sid_ptr = (ace as *const u8)
+                        .add(core::mem::size_of::<AceHeader>() + core::mem::size_of::<u32>())
+                        as *mut c_void;
+                    let mut sid_text: *mut u16 = core::ptr::null_mut();
+                    if ConvertSidToStringSidW(sid_ptr, &mut sid_text) == 0 {
+                        return Err(last_error("ConvertSidToStringSidW(ACE)"));
+                    }
+                    let actual_sid = wide_ptr_to_string(sid_text).ok_or(IpcError::PeerClosed)?;
+                    if actual_sid.eq_ignore_ascii_case(expected_sid) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })();
+            LocalFree(sd);
+            result
+        }
+    }
 }
 
 impl Drop for PipeServer {
@@ -805,8 +900,8 @@ mod tests {
         let active = server.active_dacl_sddl().unwrap();
         let sid = current_user_sid_string().unwrap();
         assert!(
-            active.contains(&sid),
-            "live DACL missing user SID: {active}"
+            server.active_dacl_contains_sid(&sid).unwrap(),
+            "live DACL does not contain the current user's SID {sid}: {active}"
         );
         assert!(active.contains("SY"), "live DACL missing SYSTEM: {active}");
         assert!(
