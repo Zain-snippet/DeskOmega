@@ -46,10 +46,21 @@ const SERVICE_DISPLAY_NAME: &str = "DeskOmega System Service";
 const SERVICE_DESCRIPTION: &str =
     "DeskOmega Session 0 service: ACL-protected agent registration and control pipe";
 
+fn recovery_policy_label(policy: RecoveryPolicy) -> &'static str {
+    match policy {
+        RecoveryPolicy::Restart => "restart(5s,15s,60s;reset=24h)",
+        RecoveryPolicy::None => "none",
+    }
+}
+
 mod win {
     pub const SC_MANAGER_CONNECT: u32 = 0x0001;
     pub const SC_MANAGER_CREATE_SERVICE: u32 = 0x0002;
     pub const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    pub const SERVICE_CHANGE_CONFIG: u32 = 0x0002;
+    pub const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFF;
+    pub const SERVICE_DEMAND_START: u32 = 0x0003;
+    pub const SERVICE_DISABLED: u32 = 0x0004;
     pub const SERVICE_START: u32 = 0x0010;
     pub const SERVICE_STOP: u32 = 0x0020;
     pub const DELETE: u32 = 0x0001_0000;
@@ -144,6 +155,19 @@ extern "system" {
         desired_access: u32,
     ) -> isize;
     fn OpenServiceW(scm: isize, service_name: *const u16, desired_access: u32) -> isize;
+    fn ChangeServiceConfigW(
+        service: isize,
+        service_type: u32,
+        start_type: u32,
+        error_control: u32,
+        binary_path_name: *const u16,
+        load_order_group: *const u16,
+        tag_id: *mut u32,
+        dependencies: *const u16,
+        service_start_name: *const u16,
+        password: *const u16,
+        display_name: *const u16,
+    ) -> i32;
     fn CreateServiceW(
         scm: isize,
         service_name: *const u16,
@@ -170,12 +194,21 @@ extern "system" {
         bytes_needed: *mut u32,
     ) -> i32;
     fn CloseServiceHandle(handle: isize) -> i32;
-    fn ChangeServiceConfig2W(service: isize, info_level: u32, info: *const core::ffi::c_void) -> i32;
+    fn ChangeServiceConfig2W(
+        service: isize,
+        info_level: u32,
+        info: *const core::ffi::c_void,
+    ) -> i32;
     fn StartServiceCtrlDispatcherW(table: *const ServiceTableEntryW) -> i32;
     fn RegisterServiceCtrlHandlerExW(
         service_name: *const u16,
         handler: Option<
-            unsafe extern "system" fn(u32, u32, *mut core::ffi::c_void, *mut core::ffi::c_void) -> u32,
+            unsafe extern "system" fn(
+                u32,
+                u32,
+                *mut core::ffi::c_void,
+                *mut core::ffi::c_void,
+            ) -> u32,
         >,
         context: *mut core::ffi::c_void,
     ) -> isize;
@@ -236,7 +269,39 @@ enum Mode {
     Start,
     Stop,
     Restart,
+    Configure,
     ScmStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupType {
+    Auto,
+    Demand,
+    Disabled,
+}
+
+impl StartupType {
+    fn scm_value(self) -> u32 {
+        match self {
+            Self::Auto => win::SERVICE_AUTO_START,
+            Self::Demand => win::SERVICE_DEMAND_START,
+            Self::Disabled => win::SERVICE_DISABLED,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Demand => "demand",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryPolicy {
+    Restart,
+    None,
 }
 
 #[derive(Debug, Clone)]
@@ -246,6 +311,8 @@ struct Options {
     allow_sessions: Vec<u32>,
     audit_log: Option<PathBuf>,
     pipe_suffix: String,
+    startup_type: StartupType,
+    recovery_policy: RecoveryPolicy,
 }
 
 fn is_valid_sid(sid: &str) -> bool {
@@ -261,6 +328,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String
         allow_sessions: Vec::new(),
         audit_log: None,
         pipe_suffix: "service".into(),
+        startup_type: StartupType::Auto,
+        recovery_policy: RecoveryPolicy::Restart,
     };
     let mut iter = args.into_iter().peekable();
     let mut mode_set = false;
@@ -329,6 +398,36 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String
                 opts.mode = Mode::Restart;
                 mode_set = true;
             }
+            "--configure" => {
+                if mode_set {
+                    return Err("only one mode flag may be given".into());
+                }
+                opts.mode = Mode::Configure;
+                mode_set = true;
+            }
+            "--startup-type" => {
+                opts.startup_type = match iter.next().as_deref() {
+                    Some("auto") => StartupType::Auto,
+                    Some("demand") => StartupType::Demand,
+                    Some("disabled") => StartupType::Disabled,
+                    Some(value) => return Err(format!(
+                        "--startup-type: invalid value '{value}' (expected auto|demand|disabled)"
+                    )),
+                    None => return Err("--startup-type requires auto|demand|disabled".into()),
+                };
+            }
+            "--recovery" => {
+                opts.recovery_policy = match iter.next().as_deref() {
+                    Some("restart") => RecoveryPolicy::Restart,
+                    Some("none") => RecoveryPolicy::None,
+                    Some(value) => {
+                        return Err(format!(
+                            "--recovery: invalid value '{value}' (expected restart|none)"
+                        ))
+                    }
+                    None => return Err("--recovery requires restart|none".into()),
+                };
+            }
             "--scm-status" => {
                 if mode_set {
                     return Err("only one mode flag may be given".into());
@@ -377,6 +476,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
+    if (opts.startup_type != StartupType::Auto || opts.recovery_policy != RecoveryPolicy::Restart)
+        && !matches!(opts.mode, Mode::Install | Mode::Configure)
+    {
+        return Err(
+            "--startup-type and --recovery are only valid with --install or --configure".into(),
+        );
+    }
     Ok(opts)
 }
 
@@ -420,9 +526,8 @@ fn service_call(
     payload: &[u8],
     audit: &AuditLog,
 ) -> Result<WireResponse, String> {
-    let mut conn = PipeConnection::connect(pipe_name, 1500).map_err(|e| {
-        format!("service pipe {pipe_name} not reachable: {e}")
-    })?;
+    let mut conn = PipeConnection::connect(pipe_name, 1500)
+        .map_err(|e| format!("service pipe {pipe_name} not reachable: {e}"))?;
     let server = conn
         .peer_identity()
         .map_err(|e| format!("cannot resolve service peer identity: {e}"))?;
@@ -447,7 +552,10 @@ fn service_call(
                 ("server_session", server_session_s.as_str()),
             ],
         );
-        return Err(format!("service rejected request: {} ({detail})", resp.status.as_str()));
+        return Err(format!(
+            "service rejected request: {} ({detail})",
+            resp.status.as_str()
+        ));
     }
     Ok(resp)
 }
@@ -582,7 +690,10 @@ fn handle_client(
         Ok(p) => p,
         Err(e) => {
             eprintln!("[system_service] cannot resolve peer identity: {e}");
-            audit.record("ipc.peer_identity_failed", &[("error", e.to_string().as_str())]);
+            audit.record(
+                "ipc.peer_identity_failed",
+                &[("error", e.to_string().as_str())],
+            );
             return;
         }
     };
@@ -650,7 +761,12 @@ fn handle_client(
                 ],
             );
             let body = format!("bad request: {e}");
-            let _ = wire::send_response(conn, WireStatus::BadRequest, req.request_id, body.as_bytes());
+            let _ = wire::send_response(
+                conn,
+                WireStatus::BadRequest,
+                req.request_id,
+                body.as_bytes(),
+            );
             return;
         }
     };
@@ -703,7 +819,7 @@ fn handle_client(
     }
 }
 
-fn run_foreground(opts: &Options) -> i32 {
+fn run_foreground(opts: &Options, stop_requested: Option<&AtomicBool>) -> i32 {
     let _ = telemetry::init_tracing("info");
     let audit = match build_audit_log(opts) {
         Ok(a) => a,
@@ -772,20 +888,42 @@ fn run_foreground(opts: &Options) -> i32 {
         ],
     );
 
-    let mut state = ServiceState::new(env!("CARGO_PKG_VERSION"), ipc::current_session_id(), unix_ms());
+    let mut state = ServiceState::new(
+        env!("CARGO_PKG_VERSION"),
+        ipc::current_session_id(),
+        unix_ms(),
+    );
+    let mut exit_code = 0;
     loop {
+        if stop_requested.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+            break;
+        }
         let mut conn = match server.accept() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("[system_service] accept error: {e}");
+                if !stop_requested.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+                    eprintln!("[system_service] accept error: {e}");
+                    exit_code = 1;
+                }
                 break;
             }
         };
+        // SCM shutdown wakes this blocking accept with a local connection.
+        // Do not process it; drop it and leave the loop cleanly.
+        if stop_requested.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+            break;
+        }
         handle_client(&mut conn, &mut state, &policy, &audit);
     }
-    audit.record("service.stop", &[("registered_agents", state.registered_count().to_string().as_str())]);
+    audit.record(
+        "service.stop",
+        &[(
+            "registered_agents",
+            state.registered_count().to_string().as_str(),
+        )],
+    );
     eprintln!("[system_service] stopped");
-    0
+    exit_code
 }
 
 fn quote_service_arg(value: &str) -> Result<String, String> {
@@ -851,7 +989,11 @@ fn query_scm_status(service: isize) -> Result<ServiceStatusProcess, u32> {
     }
 }
 
-fn wait_scm_state(service: isize, target: u32, timeout_ms: u64) -> Result<ServiceStatusProcess, String> {
+fn wait_scm_state(
+    service: isize,
+    target: u32,
+    timeout_ms: u64,
+) -> Result<ServiceStatusProcess, String> {
     let start = Instant::now();
     loop {
         let status = query_scm_status(service)
@@ -951,9 +1093,101 @@ fn start_service_handle(service: isize) -> Result<(), String> {
     wait_scm_state(service, win::SERVICE_RUNNING, 20_000).map(|_| ())
 }
 
+fn configure_service_handle(
+    service: isize,
+    startup_type: StartupType,
+    recovery_policy: RecoveryPolicy,
+) -> Result<(), String> {
+    let changed = unsafe {
+        ChangeServiceConfigW(
+            service,
+            win::SERVICE_NO_CHANGE,
+            startup_type.scm_value(),
+            win::SERVICE_NO_CHANGE,
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    };
+    if changed == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "ChangeServiceConfigW startup type failed (win32 error {code}){}",
+            win_error_hint(code)
+        ));
+    }
+
+    let restart_actions = [
+        ScAction {
+            Type: win::SC_ACTION_RESTART,
+            Delay: 5_000,
+        },
+        ScAction {
+            Type: win::SC_ACTION_RESTART,
+            Delay: 15_000,
+        },
+        ScAction {
+            Type: win::SC_ACTION_RESTART,
+            Delay: 60_000,
+        },
+    ];
+    let failure = match recovery_policy {
+        RecoveryPolicy::Restart => ServiceFailureActionsW {
+            dwResetPeriod: 86_400,
+            lpRebootMsg: core::ptr::null(),
+            lpCommand: core::ptr::null(),
+            cActions: restart_actions.len() as u32,
+            lpsaActions: restart_actions.as_ptr(),
+        },
+        RecoveryPolicy::None => ServiceFailureActionsW {
+            dwResetPeriod: 0,
+            lpRebootMsg: core::ptr::null(),
+            lpCommand: core::ptr::null(),
+            cActions: 0,
+            lpsaActions: core::ptr::null(),
+        },
+    };
+    let configured = unsafe {
+        ChangeServiceConfig2W(
+            service,
+            win::SERVICE_CONFIG_FAILURE_ACTIONS,
+            &failure as *const ServiceFailureActionsW as *const core::ffi::c_void,
+        )
+    };
+    if configured == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "ChangeServiceConfig2W failure recovery policy failed (win32 error {code}){}",
+            win_error_hint(code)
+        ));
+    }
+    let flag = ServiceFailureActionsFlag {
+        fFailureActionsOnNonCrashFailures: i32::from(recovery_policy == RecoveryPolicy::Restart),
+    };
+    let configured = unsafe {
+        ChangeServiceConfig2W(
+            service,
+            win::SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            &flag as *const ServiceFailureActionsFlag as *const core::ffi::c_void,
+        )
+    };
+    if configured == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "ChangeServiceConfig2W non-crash recovery flag failed (win32 error {code}){}",
+            win_error_hint(code)
+        ));
+    }
+    Ok(())
+}
+
 fn install_scm_service(opts: &Options, audit: &AuditLog) -> Result<String, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot resolve current executable: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot resolve current executable: {e}"))?;
     let bin = build_service_command_line(&exe, opts)?;
     let scm = match open_scm(win::SC_MANAGER_CONNECT | win::SC_MANAGER_CREATE_SERVICE) {
         Ok(scm) => scm,
@@ -972,7 +1206,7 @@ fn install_scm_service(opts: &Options, audit: &AuditLog) -> Result<String, Strin
             display_w.as_ptr(),
             win::SERVICE_ALL_ACCESS,
             win::SERVICE_WIN32_OWN_PROCESS,
-            win::SERVICE_AUTO_START,
+            opts.startup_type.scm_value(),
             win::SERVICE_ERROR_NORMAL,
             bin_w.as_ptr(),
             core::ptr::null(),
@@ -984,10 +1218,73 @@ fn install_scm_service(opts: &Options, audit: &AuditLog) -> Result<String, Strin
     };
     if service == 0 {
         let code = unsafe { GetLastError() };
+        if code == win::ERROR_SERVICE_EXISTS {
+            let existing = unsafe {
+                OpenServiceW(
+                    scm,
+                    name_w.as_ptr(),
+                    win::SERVICE_CHANGE_CONFIG | win::SERVICE_QUERY_STATUS,
+                )
+            };
+            if existing != 0 {
+                let update = unsafe {
+                    ChangeServiceConfigW(
+                        existing,
+                        win::SERVICE_WIN32_OWN_PROCESS,
+                        opts.startup_type.scm_value(),
+                        win::SERVICE_ERROR_NORMAL,
+                        bin_w.as_ptr(),
+                        core::ptr::null(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        display_w.as_ptr(),
+                    )
+                };
+                let result = if update == 0 {
+                    let update_code = unsafe { GetLastError() };
+                    Err(format!(
+                        "updating existing service failed (win32 error {update_code}){}",
+                        win_error_hint(update_code)
+                    ))
+                } else {
+                    configure_service_handle(existing, opts.startup_type, opts.recovery_policy)
+                        .map(|()| format!("updated existing service {SERVICE_NAME}"))
+                };
+                unsafe {
+                    CloseServiceHandle(existing);
+                    CloseServiceHandle(scm);
+                }
+                match result {
+                    Ok(summary) => {
+                        audit.record(
+                            "service.install_updated",
+                            &[
+                                ("service", SERVICE_NAME),
+                                ("start_type", opts.startup_type.label()),
+                                ("recovery", recovery_policy_label(opts.recovery_policy)),
+                            ],
+                        );
+                        return Ok(summary);
+                    }
+                    Err(e) => {
+                        audit.record(
+                            "service.install_failed",
+                            &[("error", e.as_str()), ("command", bin.as_str())],
+                        );
+                        return Err(e);
+                    }
+                }
+            }
+        }
         unsafe { CloseServiceHandle(scm) };
         audit.record(
             "service.install_failed",
-            &[("error", code.to_string().as_str()), ("command", bin.as_str())],
+            &[
+                ("error", code.to_string().as_str()),
+                ("command", bin.as_str()),
+            ],
         );
         return Err(format!(
             "CreateServiceW({SERVICE_NAME}) failed (win32 error {code}){}",
@@ -1005,53 +1302,35 @@ fn install_scm_service(opts: &Options, audit: &AuditLog) -> Result<String, Strin
             &desc as *const ServiceDescriptionW as *const core::ffi::c_void,
         )
     };
-    let actions = [
-        ScAction {
-            Type: win::SC_ACTION_RESTART,
-            Delay: 5_000,
-        },
-        ScAction {
-            Type: win::SC_ACTION_RESTART,
-            Delay: 15_000,
-        },
-        ScAction {
-            Type: win::SC_ACTION_RESTART,
-            Delay: 60_000,
-        },
-    ];
-    let failure = ServiceFailureActionsW {
-        dwResetPeriod: 86_400,
-        lpRebootMsg: core::ptr::null(),
-        lpCommand: core::ptr::null(),
-        cActions: actions.len() as u32,
-        lpsaActions: actions.as_ptr(),
+    let config_result = if desc_ok == 0 {
+        let code = unsafe { GetLastError() };
+        Err(format!(
+            "setting service description failed (win32 error {code}){}",
+            win_error_hint(code)
+        ))
+    } else {
+        configure_service_handle(service, opts.startup_type, opts.recovery_policy)
     };
-    let fail_ok = unsafe {
-        ChangeServiceConfig2W(
-            service,
-            win::SERVICE_CONFIG_FAILURE_ACTIONS,
-            &failure as *const ServiceFailureActionsW as *const core::ffi::c_void,
-        )
-    };
-    let flag = ServiceFailureActionsFlag {
-        fFailureActionsOnNonCrashFailures: 1,
-    };
-    let flag_ok = unsafe {
-        ChangeServiceConfig2W(
-            service,
-            win::SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-            &flag as *const ServiceFailureActionsFlag as *const core::ffi::c_void,
-        )
-    };
+    if let Err(e) = config_result {
+        unsafe {
+            DeleteService(service);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+        }
+        audit.record(
+            "service.install_failed",
+            &[("error", e.as_str()), ("command", bin.as_str())],
+        );
+        return Err(e);
+    }
     unsafe {
         CloseServiceHandle(service);
         CloseServiceHandle(scm);
     }
     let summary = format!(
-        "installed service name={SERVICE_NAME} start=AUTO_START recovery=restart(5s,15s,60s) description={} failure_actions={} non_crash_recovery={} command={bin}",
-        desc_ok != 0,
-        fail_ok != 0,
-        flag_ok != 0
+        "installed service name={SERVICE_NAME} start={} recovery={} command={bin}",
+        opts.startup_type.label(),
+        recovery_policy_label(opts.recovery_policy),
     );
     audit.record(
         "service.installed",
@@ -1083,10 +1362,27 @@ fn manage_scm(mode: &Mode, opts: &Options, audit: &AuditLog) -> Result<String, S
             unsafe { CloseServiceHandle(scm) };
             return install_scm_service(opts, audit);
         }
+        Mode::Configure => {
+            let r = (|| {
+                let service =
+                    open_deskomega_service(scm, win::SERVICE_CHANGE_CONFIG).map_err(|(_, e)| e)?;
+                let result =
+                    configure_service_handle(service, opts.startup_type, opts.recovery_policy);
+                unsafe { CloseServiceHandle(service) };
+                result?;
+                Ok(format!(
+                    "configured {SERVICE_NAME} startup={} recovery={}",
+                    opts.startup_type.label(),
+                    recovery_policy_label(opts.recovery_policy),
+                ))
+            })();
+            r
+        }
         Mode::Start => {
             let r = (|| {
-                let service = open_deskomega_service(scm, win::SERVICE_START | win::SERVICE_QUERY_STATUS)
-                    .map_err(|(_, e)| e)?;
+                let service =
+                    open_deskomega_service(scm, win::SERVICE_START | win::SERVICE_QUERY_STATUS)
+                        .map_err(|(_, e)| e)?;
                 let r = start_service_handle(service);
                 let status = query_scm_status(service).ok();
                 unsafe { CloseServiceHandle(service) };
@@ -1102,11 +1398,9 @@ fn manage_scm(mode: &Mode, opts: &Options, audit: &AuditLog) -> Result<String, S
         }
         Mode::Stop => {
             let r = (|| {
-                let service = open_deskomega_service(
-                    scm,
-                    win::SERVICE_STOP | win::SERVICE_QUERY_STATUS,
-                )
-                .map_err(|(_, e)| e)?;
+                let service =
+                    open_deskomega_service(scm, win::SERVICE_STOP | win::SERVICE_QUERY_STATUS)
+                        .map_err(|(_, e)| e)?;
                 let r = stop_service_handle(service);
                 unsafe { CloseServiceHandle(service) };
                 r?;
@@ -1124,8 +1418,9 @@ fn manage_scm(mode: &Mode, opts: &Options, audit: &AuditLog) -> Result<String, S
                 let r = (|| {
                     stop_service_handle(service)?;
                     start_service_handle(service)?;
-                    let status = query_scm_status(service)
-                        .map_err(|code| format!("QueryServiceStatusEx failed (win32 error {code})"))?;
+                    let status = query_scm_status(service).map_err(|code| {
+                        format!("QueryServiceStatusEx failed (win32 error {code})")
+                    })?;
                     Ok(format!(
                         "restarted {SERVICE_NAME} state={} pid={}",
                         service_state_label(status.dwCurrentState),
@@ -1155,7 +1450,11 @@ fn manage_scm(mode: &Mode, opts: &Options, audit: &AuditLog) -> Result<String, S
                     return Err(e);
                 }
                 let ok = unsafe { DeleteService(service) };
-                let code = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+                let code = if ok == 0 {
+                    unsafe { GetLastError() }
+                } else {
+                    0
+                };
                 unsafe { CloseServiceHandle(service) };
                 if ok == 0
                     && code != win::ERROR_SERVICE_MARKED_FOR_DELETE
@@ -1169,7 +1468,8 @@ fn manage_scm(mode: &Mode, opts: &Options, audit: &AuditLog) -> Result<String, S
                 let deadline = Instant::now() + Duration::from_secs(10);
                 loop {
                     let name_w = wide_null(SERVICE_NAME);
-                    let probe = unsafe { OpenServiceW(scm, name_w.as_ptr(), win::SERVICE_QUERY_STATUS) };
+                    let probe =
+                        unsafe { OpenServiceW(scm, name_w.as_ptr(), win::SERVICE_QUERY_STATUS) };
                     if probe == 0 {
                         let probe_code = unsafe { GetLastError() };
                         if probe_code == win::ERROR_SERVICE_DOES_NOT_EXIST {
@@ -1191,8 +1491,8 @@ fn manage_scm(mode: &Mode, opts: &Options, audit: &AuditLog) -> Result<String, S
         }
         Mode::ScmStatus => {
             let r = (|| {
-                let service = open_deskomega_service(scm, win::SERVICE_QUERY_STATUS)
-                    .map_err(|(_, e)| e)?;
+                let service =
+                    open_deskomega_service(scm, win::SERVICE_QUERY_STATUS).map_err(|(_, e)| e)?;
                 let status = query_scm_status(service)
                     .map_err(|code| format!("QueryServiceStatusEx failed (win32 error {code})"))?;
                 unsafe { CloseServiceHandle(service) };
@@ -1274,6 +1574,22 @@ unsafe extern "system" fn service_ctrl_handler(
     }
 }
 
+fn wake_service_worker(opts: &Options) {
+    let Ok(name) = ipc::service_pipe_name(&opts.pipe_suffix) else {
+        return;
+    };
+    // The local connection exists solely to release ConnectNamedPipe after
+    // SCM has requested stop. The worker checks SVC_STOP before processing it.
+    for _ in 0..20 {
+        if PipeConnection::connect(&name, 100).is_ok() {
+            return;
+        }
+        if SVC_STOP.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let name_w = wide_null(SERVICE_NAME);
     let handle = RegisterServiceCtrlHandlerExW(
@@ -1294,12 +1610,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let worker_opts = opts.clone();
     let worker = match std::thread::Builder::new()
         .name("deskomega-service-pipe".into())
-        .spawn(move || {
-            let code = run_foreground(&worker_opts);
-            if code != 0 {
-                eprintln!("[system_service] service worker exited with code {code}");
-            }
-        })
+        .spawn(move || run_foreground(&worker_opts, Some(&SVC_STOP)))
     {
         Ok(h) => h,
         Err(e) => {
@@ -1313,6 +1624,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     std::thread::sleep(Duration::from_millis(300));
     if worker.is_finished() {
         eprintln!("[system_service] service worker exited during startup (pipe bind failed)");
+        let _ = worker.join();
         set_svc_status_with(win::SERVICE_STOPPED, 1, 0, 0);
         return;
     }
@@ -1321,13 +1633,40 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         "[system_service] SCM service {SERVICE_NAME} running pid={}",
         std::process::id()
     );
-    while !SVC_STOP.load(Ordering::SeqCst) {
+    loop {
+        if worker.is_finished() {
+            eprintln!("[system_service] service worker exited unexpectedly");
+            let code = worker.join().ok().unwrap_or(1).max(1);
+            set_svc_status_with(win::SERVICE_STOPPED, code as u32, 0, 0);
+            return;
+        }
+        if SVC_STOP.load(Ordering::SeqCst) {
+            set_svc_status_with(win::SERVICE_STOP_PENDING, 0, 2, 5_000);
+            // Wake the worker's blocking ConnectNamedPipe, allow its loop to
+            // observe SVC_STOP, then join before reporting STOPPED.
+            if let Some(opts) = SVC_OPTS.get() {
+                wake_service_worker(opts);
+            }
+            for checkpoint in 3..=100 {
+                if worker.is_finished() {
+                    break;
+                }
+                set_svc_status_with(win::SERVICE_STOP_PENDING, 0, checkpoint, 1_000);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if worker.is_finished() {
+                let code = worker.join().ok().unwrap_or(1);
+                set_svc_status_with(win::SERVICE_STOPPED, code as u32, 0, 0);
+            } else {
+                eprintln!("[system_service] worker did not stop within 10 seconds");
+                // Returning lets SCM terminate this process after its own
+                // service timeout; report a failure rather than false success.
+                set_svc_status_with(win::SERVICE_STOPPED, 1, 0, 0);
+            }
+            return;
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
-    set_svc_status_with(win::SERVICE_STOP_PENDING, 0, 2, 5_000);
-    // Returning from ServiceMain lets the dispatcher finish and the process
-    // exit; the worker thread (blocked in ConnectNamedPipe) ends with it.
-    set_svc_status_with(win::SERVICE_STOPPED, 0, 0, 0);
 }
 
 fn run_under_scm(opts: Options) -> i32 {
@@ -1391,6 +1730,9 @@ fn print_help() {
     println!("                 Install DeskOmegaSystemService in the SCM (auto-start, recovery restarts)");
     println!("  system_service --uninstall | --start | --stop | --restart");
     println!("                 Manage the installed SCM service (requires Administrator)");
+    println!("  system_service --configure [--startup-type auto|demand|disabled]");
+    println!("                 [--recovery restart|none]");
+    println!("                 Update startup and recovery policy (requires Administrator)");
     println!("  system_service --scm-status");
     println!("                 Query the SCM service state/pid (no pipe IPC)");
     println!("  system_service --service");
@@ -1402,10 +1744,14 @@ fn print_help() {
     println!("current session. Deployed as a Session 0 service, pass the interactive user's");
     println!("SID and session explicitly (e.g. --allow-sid S-1-5-21-... --allow-session 1).");
     println!("Audit lines are JSON on stderr and, with --audit-log, appended to a JSONL file.");
-    println!("SCM notes: --install stores the current executable with --service and the resolved");
-    println!("allow-lists in the service ImagePath, configures auto-start and failure recovery");
-    println!("(restart 5s/15s/60s, reset 24h) and is idempotent only after --uninstall; SCM operations");
-    println!("require an elevated Administrator token. The service runs in Session 0 as LocalSystem;");
+    println!("SCM notes: --install creates or updates the service ImagePath and configuration;");
+    println!("default startup is auto and recovery is restart at 5s/15s/60s (reset 24h).");
+    println!(
+        "--configure changes startup/recovery without replacing the executable. SCM operations"
+    );
+    println!(
+        "require an elevated Administrator token. The service runs in Session 0 as LocalSystem;"
+    );
     println!("agents are still launched in interactive user sessions after logon.");
 }
 
@@ -1419,14 +1765,18 @@ fn main() {
         }
     };
     let code = match opts.mode {
-        Mode::Serve => run_foreground(&opts),
+        Mode::Serve => run_foreground(&opts, None),
         Mode::Service => run_under_scm(opts),
         Mode::Status => run_status(&opts),
         Mode::Agents => run_agents(&opts),
         Mode::Sddl => print_sddl(&opts),
-        Mode::Install | Mode::Uninstall | Mode::Start | Mode::Stop | Mode::Restart | Mode::ScmStatus => {
-            run_scm_command(&opts)
-        }
+        Mode::Install
+        | Mode::Uninstall
+        | Mode::Start
+        | Mode::Stop
+        | Mode::Restart
+        | Mode::Configure
+        | Mode::ScmStatus => run_scm_command(&opts),
         Mode::Help => {
             print_help();
             0
@@ -1507,13 +1857,47 @@ mod tests {
     }
     #[test]
     fn cli_parses_scm_modes_and_rejects_conflicts() {
-        assert_eq!(parse_args(args(&["--service"])).unwrap().mode, Mode::Service);
-        assert_eq!(parse_args(args(&["--install"])).unwrap().mode, Mode::Install);
-        assert_eq!(parse_args(args(&["--uninstall"])).unwrap().mode, Mode::Uninstall);
+        assert_eq!(
+            parse_args(args(&["--service"])).unwrap().mode,
+            Mode::Service
+        );
+        assert_eq!(
+            parse_args(args(&["--install"])).unwrap().mode,
+            Mode::Install
+        );
+        assert_eq!(
+            parse_args(args(&["--uninstall"])).unwrap().mode,
+            Mode::Uninstall
+        );
         assert_eq!(parse_args(args(&["--start"])).unwrap().mode, Mode::Start);
         assert_eq!(parse_args(args(&["--stop"])).unwrap().mode, Mode::Stop);
-        assert_eq!(parse_args(args(&["--restart"])).unwrap().mode, Mode::Restart);
-        assert_eq!(parse_args(args(&["--scm-status"])).unwrap().mode, Mode::ScmStatus);
+        assert_eq!(
+            parse_args(args(&["--restart"])).unwrap().mode,
+            Mode::Restart
+        );
+        assert_eq!(
+            parse_args(args(&["--configure"])).unwrap().mode,
+            Mode::Configure
+        );
+        assert_eq!(
+            parse_args(args(&["--scm-status"])).unwrap().mode,
+            Mode::ScmStatus
+        );
+        let config = parse_args(args(&[
+            "--configure",
+            "--startup-type",
+            "disabled",
+            "--recovery",
+            "none",
+        ]))
+        .unwrap();
+        assert_eq!(config.startup_type, StartupType::Disabled);
+        assert_eq!(config.recovery_policy, RecoveryPolicy::None);
+        let install = parse_args(args(&["--install", "--startup-type", "demand"])).unwrap();
+        assert_eq!(install.startup_type, StartupType::Demand);
+        assert_eq!(install.recovery_policy, RecoveryPolicy::Restart);
+        assert!(parse_args(args(&["--configure", "--startup-type", "manual"])).is_err());
+        assert!(parse_args(args(&["--stop", "--recovery", "none"])).is_err());
         assert!(parse_args(args(&["--install", "--start"])).is_err());
         assert!(parse_args(args(&["--service", "--status"])).is_err());
         assert!(parse_args(args(&["--service", "--pipe-suffix", "bad/name"])).is_err());
@@ -1552,5 +1936,4 @@ mod tests {
         bad.audit_log = Some(PathBuf::from("bad\"path"));
         assert!(build_service_command_line(std::path::Path::new("a.exe"), &bad).is_err());
     }
-
 }
