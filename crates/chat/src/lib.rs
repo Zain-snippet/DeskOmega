@@ -4,12 +4,9 @@
 //! and audit entries. Each message is bounded by MAX_CHAT_PAYLOAD and must
 //! pass grant verification before being processed.
 
-use core::fmt;
-use std::sync::mpsc;
-
-use protocol::Message;
-use security::{Capability, SecurityError, SessionGrant};
 use input::error::InputError;
+
+use security::{Capability, SecurityError};
 
 /// Maximum payload size for a chat text message.
 pub const MAX_CHAT_PAYLOAD: usize = 8 * 1024;
@@ -96,14 +93,18 @@ mod tests {
     #[test]
     fn make_chat_text_too_long() {
         let too_long = "x".repeat(MAX_CHAT_PAYLOAD + 1);
-        let err = make_chat_text(&too_long).unwrap_err();
-        // Should fail with permission denied since chat capability not checked at this level
-        assert!(err.to_string().contains("PermissionDenied"));
+        let err = make_chat_text(&too_long);
+        assert!(err.is_err());
+        // Should fail with permission denied
+        let err_msg = err.unwrap_err().to_string();
+        assert!(err_msg.contains("permission denied"), "expected 'permission denied', got: {err_msg}");
     }
 
     #[test]
     fn make_chat_text_empty() {
-        let err = make_chat_text("").unwrap_err();
-        assert!(err.to_string().contains("PermissionDenied"));
+        let err = make_chat_text("");
+        assert!(err.is_err());
+        let err_msg = err.unwrap_err().to_string();
+        assert!(err_msg.contains("permission denied"), "expected 'permission denied', got: {err_msg}");
     }
 }
