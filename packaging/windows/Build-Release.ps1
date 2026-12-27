@@ -48,6 +48,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-DeskOmega.ps1') -Destination (Join-Path $stage 'Install-DeskOmega.ps1')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $stage 'README.md')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config') -Destination (Join-Path $stage 'config') -Recurse
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'docs') -Destination (Join-Path $stage 'docs') -Recurse
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'SECURITY.md') -Destination (Join-Path $stage 'SECURITY.md')
 
     $hashes = foreach ($name in $binaryNames) {
         $hash = Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $stage $name)

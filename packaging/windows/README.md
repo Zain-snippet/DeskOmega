@@ -1,6 +1,6 @@
 # Windows release package
 
-The release ZIP contains `agent.exe`, `viewer.exe`, `system_service.exe`, configuration reference templates, and `Install-DeskOmega.ps1`.
+The release ZIP contains `agent.exe`, `viewer.exe`, `system_service.exe`, `Install-DeskOmega.ps1`, configuration reference templates, and documentation under `docs/` (`INSTALLATION.md`, `CONFIGURATION.md`, plus the root `README.md` and `SECURITY.md`).
 
 ## Install or upgrade
 
