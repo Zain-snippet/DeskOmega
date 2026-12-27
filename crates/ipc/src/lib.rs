@@ -59,7 +59,10 @@ struct SidAndAttributes {
     attributes: u32,
 }
 
-#[link(name = "kernel32")]
+// The protocol/service decoders in this crate are platform-neutral and are
+// fuzzed on Linux. Keep the native library dependency target-specific so those
+// parser-only consumers do not ask a Unix linker for Windows system libraries.
+#[cfg_attr(windows, link(name = "kernel32"))]
 extern "system" {
     fn GetCurrentProcess() -> isize;
     fn GetCurrentProcessId() -> u32;
@@ -111,7 +114,7 @@ extern "system" {
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
-#[link(name = "advapi32")]
+#[cfg_attr(windows, link(name = "advapi32"))]
 extern "system" {
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         string_sd: *const u16,
