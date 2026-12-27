@@ -44,7 +44,7 @@ pub fn is_sensitive_key(key: &str) -> bool {
         return true;
     }
     lower
-        .split(|c| c == '_' || c == '-' || c == '.' || c == ' ')
+        .split(['_', '-', '.', ' '])
         .any(|segment| !segment.is_empty() && SENSITIVE_SEGMENTS.contains(&segment))
 }
 
@@ -210,7 +210,7 @@ mod tests {
             "user_sid",
             "registration_id",
             "agent_version",
-            "monkey", // no exact segment match
+            "monkey",   // no exact segment match
             "keyboard", // segment is "keyboard", not "key"
         ] {
             assert!(!is_sensitive_key(key), "key should not be sensitive: {key}");

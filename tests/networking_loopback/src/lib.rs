@@ -289,16 +289,11 @@ mod tests {
             let Some(conn) = server.accept().await else {
                 return;
             };
-            loop {
-                match recv_datagram(&conn).await {
-                    Ok(dgram) => {
-                        let mut v = dgram.to_vec();
-                        v.reverse(); // echo reversed so we prove ordering
-                        if send_datagram(&conn, &v).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok(dgram) = recv_datagram(&conn).await {
+                let mut v = dgram.to_vec();
+                v.reverse(); // echo reversed so we prove ordering
+                if send_datagram(&conn, &v).is_err() {
+                    break;
                 }
             }
         });
@@ -385,7 +380,10 @@ mod tests {
         let other = RelayClient::connect(addr, "localhost", relay_pin, tag2)
             .await
             .expect("other connect");
-        peer_a.send_opaque(b"for-tag-5a-only").await.expect("a send2");
+        peer_a
+            .send_opaque(b"for-tag-5a-only")
+            .await
+            .expect("a send2");
         let _ = timeout(Duration::from_secs(10), peer_b.recv_opaque())
             .await
             .expect("b recv2 timeout")
@@ -398,7 +396,7 @@ mod tests {
         accept_task.abort();
     }
 
-    async fn connect_with_pin(pin: CertPin, server: &Arc<QuicServer>, addr: SocketAddr) -> Result<quinn::Connection, String> {
+    async fn connect_with_pin(pin: CertPin, addr: SocketAddr) -> Result<quinn::Connection, String> {
         let client = QuicClient::bind_pinned(pin).expect("client bind");
         match timeout(Duration::from_secs(5), client.connect(addr, "localhost")).await {
             Ok(Ok(c)) => Ok(c),
@@ -425,24 +423,22 @@ mod tests {
         // 1) DER pin of a different (valid) certificate is rejected.
         let other = QuicServer::bind(loopback()).expect("bind other");
         assert_ne!(other.certificate_sha256(), server.certificate_sha256());
-        let r2 = connect_with_pin(
-            CertPin::Der(other.certificate_der().to_vec()),
-            &server,
-            addr,
-        )
-        .await;
+        let r2 = connect_with_pin(CertPin::Der(other.certificate_der().to_vec()), addr).await;
         assert!(r2.is_err(), "client accepted mismatched DER pin: {r2:?}");
         eprintln!("[test] wrong DER pin rejected: {}", r2.unwrap_err());
 
         // 2) SHA-256 pin of a different certificate is rejected.
         let mut wrong_fp = server.certificate_sha256();
         wrong_fp[0] ^= 0xFF;
-        let r1 = connect_with_pin(CertPin::Sha256(wrong_fp), &server, addr).await;
-        assert!(r1.is_err(), "client accepted mismatched SHA-256 fingerprint pin: {r1:?}");
+        let r1 = connect_with_pin(CertPin::Sha256(wrong_fp), addr).await;
+        assert!(
+            r1.is_err(),
+            "client accepted mismatched SHA-256 fingerprint pin: {r1:?}"
+        );
         eprintln!("[test] wrong sha256 pin rejected: {}", r1.unwrap_err());
 
         // 3) Correct pin succeeds.
-        let r3 = connect_with_pin(server.pin(), &server, addr).await;
+        let r3 = connect_with_pin(server.pin(), addr).await;
         assert!(r3.is_ok(), "correct pin rejected: {r3:?}");
         eprintln!("[test] correct pin accepted");
         accept_task.abort();

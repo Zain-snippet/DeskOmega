@@ -39,9 +39,7 @@ fn transcript(
     client_pk: &[u8; 32],
     server_pk: Option<&[u8; 32]>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        AUTH_DOMAIN.len() + 1 + label.len() + 1 + 32 + 32 + 32 + 32,
-    );
+    let mut out = Vec::with_capacity(AUTH_DOMAIN.len() + 1 + label.len() + 1 + 32 + 32 + 32 + 32);
     out.extend_from_slice(AUTH_DOMAIN);
     out.push(0);
     out.extend_from_slice(label);
@@ -82,7 +80,9 @@ pub fn verify_client_proof(
         ));
     }
     if signature.len() != 64 {
-        return Err(SecurityError::Crypto("client auth signature must be 64 bytes"));
+        return Err(SecurityError::Crypto(
+            "client auth signature must be 64 bytes",
+        ));
     }
     let mut client_pk = [0u8; 32];
     client_pk.copy_from_slice(&response[..32]);
@@ -125,16 +125,22 @@ pub fn verify_server_proof(
     signature: &[u8],
 ) -> Result<[u8; 32], SecurityError> {
     if response.len() != 32 {
-        return Err(SecurityError::Crypto("server auth response must be 32 bytes"));
+        return Err(SecurityError::Crypto(
+            "server auth response must be 32 bytes",
+        ));
     }
     if signature.len() != 64 {
-        return Err(SecurityError::Crypto("server auth signature must be 64 bytes"));
+        return Err(SecurityError::Crypto(
+            "server auth signature must be 64 bytes",
+        ));
     }
     let mut server_pk = [0u8; 32];
     server_pk.copy_from_slice(response);
     if let Some(expected) = expected_server_pk {
         if expected != &server_pk {
-            return Err(SecurityError::Crypto("server identity key does not match pinned key"));
+            return Err(SecurityError::Crypto(
+                "server identity key does not match pinned key",
+            ));
         }
     }
     let mut sig = [0u8; 64];
@@ -167,12 +173,17 @@ mod tests {
         assert_eq!(got_pk, client_pk);
         assert_eq!(got_nonce, client_nonce);
 
-        let (srv_resp, srv_sig) =
-            create_server_proof(&server, &server_nonce, &got_nonce, &got_pk);
+        let (srv_resp, srv_sig) = create_server_proof(&server, &server_nonce, &got_nonce, &got_pk);
         let pinned = server.public_key();
-        let got_server =
-            verify_server_proof(&server_nonce, &client_nonce, &client_pk, Some(&pinned), &srv_resp, &srv_sig)
-                .expect("server proof");
+        let got_server = verify_server_proof(
+            &server_nonce,
+            &client_nonce,
+            &client_pk,
+            Some(&pinned),
+            &srv_resp,
+            &srv_sig,
+        )
+        .expect("server proof");
         assert_eq!(got_server, pinned);
     }
 

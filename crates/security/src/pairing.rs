@@ -12,24 +12,41 @@ use std::path::{Path, PathBuf};
 pub const MAX_PAIRED_DEVICES: usize = 256;
 /// Maximum pairing file size read into memory.
 pub const MAX_PAIRING_FILE_BYTES: u64 = 64 * 1024;
-const HEADER: &str = "# DeskOmega paired devices v1 - trusted viewer Ed25519 public keys (not secrets)";
+const HEADER: &str =
+    "# DeskOmega paired devices v1 - trusted viewer Ed25519 public keys (not secrets)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingError {
-    Io { path: PathBuf, message: String },
-    Format { path: Option<PathBuf>, message: String },
+    Io {
+        path: PathBuf,
+        message: String,
+    },
+    Format {
+        path: Option<PathBuf>,
+        message: String,
+    },
 }
 
 impl core::fmt::Display for PairingError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             PairingError::Io { path, message } => {
-                write!(f, "pairing store I/O error at {}: {message}", path.display())
+                write!(
+                    f,
+                    "pairing store I/O error at {}: {message}",
+                    path.display()
+                )
             }
-            PairingError::Format { path: Some(path), message } => {
+            PairingError::Format {
+                path: Some(path),
+                message,
+            } => {
                 write!(f, "pairing file {} is malformed: {message}", path.display())
             }
-            PairingError::Format { path: None, message } => {
+            PairingError::Format {
+                path: None,
+                message,
+            } => {
                 write!(f, "pairing data is malformed: {message}")
             }
         }
@@ -49,7 +66,10 @@ pub fn parse_pairings(text: &str) -> Result<Vec<[u8; 32]>, PairingError> {
         }
         let key = parse_hex_key::<32>(line).ok_or_else(|| PairingError::Format {
             path: None,
-            message: format!("line {}: expected a 64-hex-character Ed25519 public key", idx + 1),
+            message: format!(
+                "line {}: expected a 64-hex-character Ed25519 public key",
+                idx + 1
+            ),
         })?;
         if !keys.contains(&key) {
             if keys.len() >= MAX_PAIRED_DEVICES {
@@ -139,10 +159,7 @@ pub fn add_pairing(path: &Path, key: [u8; 32]) -> Result<(Vec<[u8; 32]>, bool), 
 }
 
 /// Remove a paired viewer public key. Returns `(keys, removed)`.
-pub fn remove_pairing(
-    path: &Path,
-    key: &[u8; 32],
-) -> Result<(Vec<[u8; 32]>, bool), PairingError> {
+pub fn remove_pairing(path: &Path, key: &[u8; 32]) -> Result<(Vec<[u8; 32]>, bool), PairingError> {
     let mut keys = load_pairings(path)?;
     let before = keys.len();
     keys.retain(|k| k != key);
@@ -209,7 +226,10 @@ mod tests {
         let (keys, added) = add_pairing(&path, b.public_key()).unwrap();
         assert!(added);
         assert_eq!(keys.len(), 2);
-        assert_eq!(load_pairings(&path).unwrap(), vec![a.public_key(), b.public_key()]);
+        assert_eq!(
+            load_pairings(&path).unwrap(),
+            vec![a.public_key(), b.public_key()]
+        );
 
         let (keys, removed) = remove_pairing(&path, &a.public_key()).unwrap();
         assert!(removed);
@@ -219,7 +239,10 @@ mod tests {
 
         // A malformed file is an error, never an empty list.
         fs::write(&path, "garbage\n").unwrap();
-        assert!(matches!(load_pairings(&path), Err(PairingError::Format { .. })));
+        assert!(matches!(
+            load_pairings(&path),
+            Err(PairingError::Format { .. })
+        ));
         assert!(add_pairing(&path, a.public_key()).is_err());
 
         // Oversized file rejected.

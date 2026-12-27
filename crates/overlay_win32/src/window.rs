@@ -13,6 +13,10 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 /// Default window procedure: posts quit on `WM_DESTROY`, else DefWindowProc.
+/// # Safety
+/// This function is an unsafe FFI wrapper around `DefWindowProcW`. It must only be called
+/// with a valid window handle (`hwnd`) and a valid window message (`msg`), and the
+/// caller must ensure that the window is not accessed from multiple threads simultaneously.
 pub unsafe extern "system" fn default_wndproc(
     hwnd: Hwnd,
     msg: u32,
@@ -120,15 +124,7 @@ pub fn pump_for(duration_ms: u64) -> u32 {
     let mut dispatched = 0u32;
     while start.elapsed() < Duration::from_millis(duration_ms) {
         let mut msg = Msg::zeroed();
-        let r = unsafe {
-            PeekMessageW(
-                &mut msg,
-                core::ptr::null_mut(),
-                0,
-                0,
-                PM_REMOVE,
-            )
-        };
+        let r = unsafe { PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) };
         if r != 0 {
             unsafe {
                 TranslateMessage(&msg);

@@ -15,8 +15,8 @@ use ipc::service::{
 use ipc::wire::{decode_request, decode_response, Reader as IpcReader};
 use networking::{RelayPacket, VideoReassembler};
 use protocol::{
-    decode_audio_datagram, decode_frame, decode_video_datagram, encode_frame, FrameHeader,
-    Message, HEADER_LEN, PROTOCOL_VERSION,
+    decode_audio_datagram, decode_frame, decode_video_datagram, encode_frame, FrameHeader, Message,
+    HEADER_LEN, PROTOCOL_VERSION,
 };
 
 pub const ITERATIONS: usize = 40_000;
@@ -58,9 +58,7 @@ fn random_bytes(rng: &mut Rng, max_len: usize) -> Vec<u8> {
 }
 
 fn structured_protocol_frame(rng: &mut Rng, max_payload: usize) -> Vec<u8> {
-    let types: [u16; 15] = [
-        1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 20, 30, 40,
-    ];
+    let types: [u16; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 20, 30, 40];
     let msg_type = if rng.next() & 1 == 0 {
         types[rng.below(types.len())]
     } else {
@@ -103,7 +101,11 @@ fn structured_ipc_frame(rng: &mut Rng) -> Vec<u8> {
     } else {
         rng.byte()
     });
-    let flags: u16 = if rng.next() & 1 == 0 { 0 } else { rng.next() as u16 };
+    let flags: u16 = if rng.next() & 1 == 0 {
+        0
+    } else {
+        rng.next() as u16
+    };
     buf.extend_from_slice(&flags.to_le_bytes());
     buf.extend_from_slice(&(rng.next() as u32).to_le_bytes());
     let len = match rng.below(5) {
@@ -216,7 +218,7 @@ pub fn run_boundary_checks() -> usize {
             buf.extend_from_slice(&msg_type.to_le_bytes());
             buf.extend_from_slice(&declared.to_le_bytes());
             assert!(decode_frame(&buf).is_err());
-            buf.extend_from_slice(&vec![0u8; 64]);
+            buf.extend_from_slice(&[0u8; 64]);
             let _ = decode_frame(&buf);
             let _ = decode_video_datagram(&buf);
             let _ = decode_audio_datagram(&buf);

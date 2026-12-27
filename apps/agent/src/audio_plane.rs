@@ -218,7 +218,7 @@ fn run_send_worker(
                 Ok(()) => {
                     seq = seq.wrapping_add(1);
                     packets += 1;
-                    if packets <= 3 || packets % 100 == 0 {
+                    if packets <= 3 || packets.is_multiple_of(100) {
                         eprintln!(
                             "[agent] audio packet seq={} opus_bytes={} captured_packets={}",
                             seq,
@@ -440,7 +440,11 @@ async fn run_receive_worker(
     );
 }
 
-fn dispatch_frames(player: &mut Option<AudioPlayer>, frames: Vec<Vec<i16>>, playback_dropped: &mut u64) {
+fn dispatch_frames(
+    player: &mut Option<AudioPlayer>,
+    frames: Vec<Vec<i16>>,
+    playback_dropped: &mut u64,
+) {
     let Some(p) = player.as_mut() else {
         return;
     };

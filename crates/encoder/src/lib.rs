@@ -7,9 +7,7 @@ pub mod simulated;
 
 pub use aqc::{AdaptiveQualityController, AqcConfig, AqcSample, QualitySettings};
 pub use convert::{align16, align2, bgra_to_nv12, repack_nv12, Nv12Frame};
-pub use mft::{
-    probe_mft_codecs, probe_mft_runtime, MftCodecProbe, MftEncoder, MftEncoderOptions,
-};
+pub use mft::{probe_mft_codecs, probe_mft_runtime, MftCodecProbe, MftEncoder, MftEncoderOptions};
 pub use simulated::SimulatedEncoder;
 
 use core::fmt;

@@ -104,7 +104,7 @@ pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>, StoreError> {
             cb_data: entropy.len() as u32,
             pb_data: entropy.as_mut_ptr(),
         };
-        let mut input_blob = DataBlob {
+        let input_blob = DataBlob {
             cb_data: input.len() as u32,
             pb_data: input.as_mut_ptr(),
         };
@@ -113,7 +113,7 @@ pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>, StoreError> {
             pb_data: core::ptr::null_mut(),
         };
         let ok = CryptProtectData(
-            &mut input_blob,
+            &input_blob,
             core::ptr::null(),
             &entropy_blob,
             core::ptr::null_mut(),
@@ -170,7 +170,7 @@ pub fn unprotect(envelope: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError> {
             cb_data: entropy.len() as u32,
             pb_data: entropy.as_mut_ptr(),
         };
-        let mut input_blob = DataBlob {
+        let input_blob = DataBlob {
             cb_data: blob.len() as u32,
             pb_data: blob.as_mut_ptr(),
         };
@@ -179,7 +179,7 @@ pub fn unprotect(envelope: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError> {
             pb_data: core::ptr::null_mut(),
         };
         let ok = CryptUnprotectData(
-            &mut input_blob,
+            &input_blob,
             core::ptr::null_mut(),
             &entropy_blob,
             core::ptr::null_mut(),
@@ -305,7 +305,9 @@ pub fn data_dir() -> Result<PathBuf, StoreError> {
 /// Resolve `file` under [`data_dir`].
 pub fn default_data_path(file: &str) -> Result<PathBuf, StoreError> {
     if file.is_empty() || file.contains(['/', '\\']) || file == "." || file == ".." {
-        return Err(StoreError::Format(format!("invalid data file name '{file}'")));
+        return Err(StoreError::Format(format!(
+            "invalid data file name '{file}'"
+        )));
     }
     Ok(data_dir()?.join(file))
 }
@@ -453,7 +455,9 @@ mod tests {
     fn default_data_path_is_confined_to_localappdata() {
         if std::env::var_os("LOCALAPPDATA").is_some() {
             let p = default_data_path("identity.bin").unwrap();
-            assert!(p.ends_with("DeskOmega\\identity.bin") || p.ends_with("DeskOmega/identity.bin"));
+            assert!(
+                p.ends_with("DeskOmega\\identity.bin") || p.ends_with("DeskOmega/identity.bin")
+            );
             assert!(default_data_path("../escape").is_err());
             assert!(default_data_path("").is_err());
         }

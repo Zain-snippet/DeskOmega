@@ -41,16 +41,19 @@ async fn request_feature(
     match tokio::time::timeout(FEATURE_TIMEOUT, networking::request(conn, epoch, msg)).await {
         Ok(Ok((_, reply))) => Ok(reply),
         Ok(Err(e)) => Err(format!("{what} request failed: {e}")),
-        Err(_) => Err(format!("{what} timed out after {}s", FEATURE_TIMEOUT.as_secs())),
+        Err(_) => Err(format!(
+            "{what} timed out after {}s",
+            FEATURE_TIMEOUT.as_secs()
+        )),
     }
 }
 
 fn expect_ack(reply: Message, what: &str) -> Result<(), String> {
     match reply {
         Message::Heartbeat { .. } => Ok(()),
-        Message::Goodbye { reason } => {
-            Err(format!("{what} rejected by agent (Goodbye reason={reason})"))
-        }
+        Message::Goodbye { reason } => Err(format!(
+            "{what} rejected by agent (Goodbye reason={reason})"
+        )),
         other => Err(format!(
             "{what}: unexpected reply type {}",
             other.type_code()
@@ -69,17 +72,15 @@ fn expect_file_ok(reply: Message, transfer_id: u32, what: &str) -> Result<String
             transfer_id: tid,
             ok: false,
             detail,
-        } => Err(format!(
-            "{what} rejected (transfer_id={tid}): {detail}"
-        )),
+        } => Err(format!("{what} rejected (transfer_id={tid}): {detail}")),
         Message::FileResult {
             transfer_id: tid, ..
         } => Err(format!(
             "{what}: reply transfer_id {tid} does not match {transfer_id}"
         )),
-        Message::Goodbye { reason } => {
-            Err(format!("{what} rejected by agent (Goodbye reason={reason})"))
-        }
+        Message::Goodbye { reason } => Err(format!(
+            "{what} rejected by agent (Goodbye reason={reason})"
+        )),
         other => Err(format!(
             "{what}: unexpected reply type {}",
             other.type_code()
@@ -146,7 +147,11 @@ pub async fn send_file(
     let manifest = sender.manifest().clone();
     eprintln!(
         "[viewer] sending file '{}' ({} bytes, {} chunks of {}): checksum={:016x}",
-        manifest.name, manifest.total_len, manifest.chunk_count, manifest.chunk_size, manifest.checksum
+        manifest.name,
+        manifest.total_len,
+        manifest.chunk_count,
+        manifest.chunk_size,
+        manifest.checksum
     );
     let reply = request_feature(
         conn,

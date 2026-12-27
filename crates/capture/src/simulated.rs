@@ -52,7 +52,8 @@ impl FrameCapture for SimulatedCapture {
         let x = (id as i32 * 7) % (w / 2).max(1);
         let y = (id as i32 * 5) % (h / 2).max(1);
         let dirty = Rect::new(x, y, (x + 64).min(w), (y + 48).min(h));
-        let mut pixels = vec![0u8; CapturedFrame::expected_buffer_len(self.width, self.height).unwrap_or(0)];
+        let mut pixels =
+            vec![0u8; CapturedFrame::expected_buffer_len(self.width, self.height).unwrap_or(0)];
         // Deterministic BGRA test pattern (opaque, moving marker at the cursor).
         for row in 0..self.height {
             for col in 0..self.width {

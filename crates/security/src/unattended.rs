@@ -127,7 +127,9 @@ impl Argon2Params {
 
 fn validate_password(password: &[u8]) -> Result<(), UnattendedError> {
     if password.is_empty() {
-        return Err(UnattendedError::Password("password must not be empty".into()));
+        return Err(UnattendedError::Password(
+            "password must not be empty".into(),
+        ));
     }
     if password.len() > MAX_PASSWORD_LEN {
         return Err(UnattendedError::Password(format!(
@@ -337,7 +339,9 @@ impl UnattendedRecord {
             )));
         }
         if &bytes[..8] != UNATTENDED_MAGIC {
-            return Err(UnattendedError::Format("bad unattended profile magic".into()));
+            return Err(UnattendedError::Format(
+                "bad unattended profile magic".into(),
+            ));
         }
         if bytes[8] != UNATTENDED_PROTOCOL_VERSION {
             return Err(UnattendedError::Format(format!(
@@ -532,13 +536,35 @@ mod tests {
             }
         );
         for bad in [
-            Argon2Params { m_cost_kib: 1024, ..fast_params() }, // too little memory
-            Argon2Params { m_cost_kib: MAX_M_COST_KIB + 1, ..fast_params() },
-            Argon2Params { t_cost: 0, ..fast_params() },
-            Argon2Params { t_cost: MAX_T_COST + 1, ..fast_params() },
-            Argon2Params { p_cost: 0, ..fast_params() },
-            Argon2Params { p_cost: MAX_P_COST + 1, ..fast_params() },
-            Argon2Params { m_cost_kib: 8, p_cost: 4, t_cost: 1 },
+            Argon2Params {
+                m_cost_kib: 1024,
+                ..fast_params()
+            }, // too little memory
+            Argon2Params {
+                m_cost_kib: MAX_M_COST_KIB + 1,
+                ..fast_params()
+            },
+            Argon2Params {
+                t_cost: 0,
+                ..fast_params()
+            },
+            Argon2Params {
+                t_cost: MAX_T_COST + 1,
+                ..fast_params()
+            },
+            Argon2Params {
+                p_cost: 0,
+                ..fast_params()
+            },
+            Argon2Params {
+                p_cost: MAX_P_COST + 1,
+                ..fast_params()
+            },
+            Argon2Params {
+                m_cost_kib: 8,
+                p_cost: 4,
+                t_cost: 1,
+            },
         ] {
             assert!(bad.validate().is_err(), "{bad:?} should be rejected");
         }

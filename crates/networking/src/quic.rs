@@ -203,10 +203,7 @@ impl QuicServer {
             .map_err(|e| NetworkingError::Config(format!("server cert: {e}")))?;
         cfg.transport_config(transport_config());
         let endpoint = Endpoint::server(cfg, addr)?;
-        Ok(Self {
-            endpoint,
-            cert_der,
-        })
+        Ok(Self { endpoint, cert_der })
     }
 
     /// DER bytes of the certificate presented by this server. Distribute this

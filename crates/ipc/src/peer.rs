@@ -19,7 +19,9 @@ pub enum AuthError {
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AuthError::SelfConnection => write!(f, "peer is the same process (self-connection denied)"),
+            AuthError::SelfConnection => {
+                write!(f, "peer is the same process (self-connection denied)")
+            }
             AuthError::UserNotAllowed => write!(f, "peer user SID is not allowed"),
             AuthError::SessionNotAllowed => write!(f, "peer session id is not allowed"),
         }
@@ -44,7 +46,11 @@ pub struct PeerPolicy {
 }
 
 impl PeerPolicy {
-    pub fn new(allowed_user_sids: Vec<String>, allowed_sessions: Vec<u32>, deny_self: bool) -> Self {
+    pub fn new(
+        allowed_user_sids: Vec<String>,
+        allowed_sessions: Vec<u32>,
+        deny_self: bool,
+    ) -> Self {
         Self {
             allowed_user_sids: allowed_user_sids
                 .into_iter()
@@ -108,11 +114,7 @@ mod tests {
 
     #[test]
     fn explicit_sid_and_session_allowlist_is_enforced() {
-        let policy = PeerPolicy::new(
-            vec!["S-1-5-21-100-200-300-1001".into()],
-            vec![1, 2],
-            false,
-        );
+        let policy = PeerPolicy::new(vec!["S-1-5-21-100-200-300-1001".into()], vec![1, 2], false);
         assert!(policy
             .authorize(&peer(100, 1, "s-1-5-21-100-200-300-1001"))
             .is_ok());
@@ -138,7 +140,9 @@ mod tests {
         );
         let deny_sessions = PeerPolicy::new(vec!["S-1-5-18".into()], vec![], false);
         assert_eq!(
-            deny_sessions.authorize(&peer(100, 0, "S-1-5-18")).unwrap_err(),
+            deny_sessions
+                .authorize(&peer(100, 0, "S-1-5-18"))
+                .unwrap_err(),
             AuthError::SessionNotAllowed
         );
     }
@@ -149,7 +153,10 @@ mod tests {
         let sid = crate::current_user_sid_string().unwrap();
         let session = crate::current_session_id();
         let own = peer(crate::current_process_id(), session, &sid);
-        assert_eq!(policy.authorize(&own).unwrap_err(), AuthError::SelfConnection);
+        assert_eq!(
+            policy.authorize(&own).unwrap_err(),
+            AuthError::SelfConnection
+        );
         let other = peer(crate::current_process_id().wrapping_add(4), session, &sid);
         assert!(policy.authorize(&other).is_ok());
     }

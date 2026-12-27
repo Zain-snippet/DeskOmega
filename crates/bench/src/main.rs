@@ -5,13 +5,13 @@
 //!
 //! * `lan`   - direct loopback QUIC connection, no artificial delay.
 //! * `wan`   - direct loopback QUIC connection with emulated one-way network
-//!             delay in both directions (25 ms base + 0..=5 ms deterministic
-//!             jitter agent-side before processing, and the same again
-//!             client-side after reply), i.e. ~50-60 ms RTT. The measurement
-//!             starts before the request and ends after the client-side
-//!             post-reply delay (simulating the input -> photon commit point).
+//!   delay in both directions (25 ms base + 0..=5 ms deterministic
+//!   jitter agent-side before processing, and the same again
+//!   client-side after reply), i.e. ~50-60 ms RTT. The measurement
+//!   starts before the request and ends after the client-side
+//!   post-reply delay (simulating the input -> photon commit point).
 //! * `relay` - real `RelayHub`/`RelayClient` opaque relay forwarding over
-//!             loopback QUIC, no artificial delay.
+//!   loopback QUIC, no artificial delay.
 //!
 //! The reported figures are "input-to-commit" proxy latencies (client submit
 //! -> `InputDispatcher` grant check -> reply -> client commit). They do not
@@ -25,10 +25,8 @@
 
 use capture::{CapturedFrame, FrameCapture, SimulatedCapture};
 use encoder::{Codec, RawFrame, SimulatedEncoder, VideoEncoder};
-use protocol::{
-    decode_frame, decode_video_datagram, fragment_video_frame, Message,
-};
 use networking::VideoReassembler;
+use protocol::{decode_frame, decode_video_datagram, fragment_video_frame, Message};
 use quinn::Connection;
 use security::{Permissions, SessionGrant};
 use std::net::SocketAddr;
@@ -110,7 +108,7 @@ fn percentile_us(sorted: &[u64], percentile: u32) -> u64 {
         return 0;
     }
     let p = percentile.clamp(1, 100) as usize;
-    let rank = (p * sorted.len() + 99) / 100; // ceil(p/100 * n)
+    let rank = (p * sorted.len()).div_ceil(100); // ceil(p/100 * n)
     sorted[(rank.max(1) - 1).min(sorted.len() - 1)]
 }
 
@@ -148,12 +146,9 @@ async fn emulated_delay(profile: Profile, seq: u64) {
 }
 
 /// Server loop mirroring the agent's grant-gated input handling.
-async fn serve_direct_connection(
-    conn: Connection,
-    grant: SessionGrant,
-    profile: Profile,
-) {
-    let mut dispatcher = input::InputDispatcher::with_sink(input::testing::RecordingSink::default());
+async fn serve_direct_connection(conn: Connection, grant: SessionGrant, profile: Profile) {
+    let mut dispatcher =
+        input::InputDispatcher::with_sink(input::testing::RecordingSink::default());
     loop {
         let Ok((mut send, _recv, epoch, msg)) = networking::accept_message(&conn).await else {
             break;
@@ -207,11 +202,7 @@ async fn spawn_direct_server_arc(
     (server, addr, pin, task)
 }
 
-async fn bench_direct(
-    profile: Profile,
-    warmup: usize,
-    samples: usize,
-) -> Result<Stats, String> {
+async fn bench_direct(profile: Profile, warmup: usize, samples: usize) -> Result<Stats, String> {
     let (_server, addr, pin, task) = spawn_direct_server_arc(profile).await;
     let client = networking::QuicClient::bind_pinned(pin).map_err(|e| e.to_string())?;
     let conn = tokio::time::timeout(Duration::from_secs(10), client.connect(addr, "localhost"))
@@ -261,7 +252,8 @@ async fn bench_direct(
 }
 
 async fn serve_relay_agent(relay: networking::RelayClient, grant: SessionGrant) {
-    let mut dispatcher = input::InputDispatcher::with_sink(input::testing::RecordingSink::default());
+    let mut dispatcher =
+        input::InputDispatcher::with_sink(input::testing::RecordingSink::default());
     loop {
         let packet = match relay.recv_opaque().await {
             Ok(p) => p,
@@ -367,23 +359,20 @@ async fn bench_relay(warmup: usize, samples: usize) -> Result<Stats, String> {
             .map_err(|_| "relay recv timed out".to_string())?
             .map_err(|e| format!("relay recv: {e}"))?;
         let elapsed_us = started.elapsed().as_micros() as u64;
-        let frame = decode_frame(&reply_packet.payload)
-            .map_err(|e| format!("relay reply decode: {e}"))?;
+        let frame =
+            decode_frame(&reply_packet.payload).map_err(|e| format!("relay reply decode: {e}"))?;
         match frame.message {
             Message::Heartbeat { .. } => {}
-            other => {
-                return Err(format!(
-                    "relay unexpected reply type {}",
-                    other.type_code()
-                ))
-            }
+            other => return Err(format!("relay unexpected reply type {}", other.type_code())),
         }
         if i >= warmup {
             latencies_us.push(elapsed_us);
         }
     }
     let stats = Stats::from_samples_us(latencies_us);
-    client.connection().close(quinn::VarInt::from_u32(0), b"bench-done");
+    client
+        .connection()
+        .close(quinn::VarInt::from_u32(0), b"bench-done");
     agent_task.abort();
     task.abort();
     Ok(stats)
@@ -465,7 +454,9 @@ fn parse_args() -> Result<(usize, usize), String> {
             "--help" | "-h" => {
                 println!("DeskOmega Phase 10 latency benchmark");
                 println!("USAGE: deskomega-bench [--warmup N] [--samples N]");
-                println!("  LAN direct loopback QUIC, WAN emulated (25ms + 0..5ms jitter one-way),");
+                println!(
+                    "  LAN direct loopback QUIC, WAN emulated (25ms + 0..5ms jitter one-way),"
+                );
                 println!("  relay via real RelayHub loopback, plus simulated media pipeline.");
                 std::process::exit(0);
             }

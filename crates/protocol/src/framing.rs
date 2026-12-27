@@ -51,7 +51,8 @@ impl FrameHeader {
 
     /// Total frame length (header + payload) with checked arithmetic.
     pub fn total_len(&self) -> Result<usize, ProtocolError> {
-        let payload = usize::try_from(self.payload_len).map_err(|_| ProtocolError::InvalidLength)?;
+        let payload =
+            usize::try_from(self.payload_len).map_err(|_| ProtocolError::InvalidLength)?;
         let max = max_payload_for(self.msg_type)
             .ok_or(ProtocolError::InvalidMessageType(self.msg_type))?;
         if payload > max {
@@ -245,7 +246,7 @@ mod unit_tests {
     fn roundtrip_every_message() {
         for msg in all_messages() {
             let bytes = encode_frame(0xDEAD_BEEF, &msg).expect("encode");
-            assert_eq!(bytes.len() >= HEADER_LEN, true);
+            assert!(bytes.len() >= HEADER_LEN);
             let frame = decode_frame(&bytes).expect("decode");
             assert_eq!(frame.session_epoch, 0xDEAD_BEEF);
             assert_eq!(frame.message, msg);
@@ -256,7 +257,10 @@ mod unit_tests {
     fn rejects_wrong_version() {
         let mut bytes = encode_frame(1, &Message::Heartbeat { seq: 1 }).unwrap();
         bytes[0] = 3; // bump version byte (LE low byte)
-        assert_eq!(decode_frame(&bytes), Err(ProtocolError::UnsupportedVersion(3)));
+        assert_eq!(
+            decode_frame(&bytes),
+            Err(ProtocolError::UnsupportedVersion(3))
+        );
     }
 
     #[test]

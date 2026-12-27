@@ -116,8 +116,7 @@ impl AdaptiveQualityController {
         }
 
         // Stale frame policy: bound queue to 1-2 frames and drop old frames.
-        q.drop_stale =
-            s.render_queue_depth > cfg.target_queue_depth || s.frame_age_ms > 100.0;
+        q.drop_stale = s.render_queue_depth > cfg.target_queue_depth || s.frame_age_ms > 100.0;
 
         self.settings = q.clone();
         q

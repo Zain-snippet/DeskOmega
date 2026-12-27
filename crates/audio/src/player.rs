@@ -167,7 +167,10 @@ mod tests {
                 for _ in 0..(PLAYBACK_QUEUE_FRAMES * 4) {
                     let _ = player.try_push(vec![0i16; crate::AUDIO_FRAME_SAMPLES]);
                 }
-                assert_eq!(player.frames_queued() + player.frames_dropped(), (PLAYBACK_QUEUE_FRAMES * 4) as u64);
+                assert_eq!(
+                    player.frames_queued() + player.frames_dropped(),
+                    (PLAYBACK_QUEUE_FRAMES * 4) as u64
+                );
                 player.stop();
             }
             Err(_) => {

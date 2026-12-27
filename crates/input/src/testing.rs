@@ -1,7 +1,7 @@
 //! Testing sinks (no real input injection).
 
-use crate::win32::InputSink;
 use crate::error::InputError;
+use crate::win32::InputSink;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordedEvent {
@@ -43,7 +43,8 @@ impl InputSink for RecordingSink {
     }
 
     fn clipboard_text(&mut self, text: &str) -> Result<(), InputError> {
-        self.events.push(RecordedEvent::ClipboardText { len: text.len() });
+        self.events
+            .push(RecordedEvent::ClipboardText { len: text.len() });
         Ok(())
     }
 }

@@ -11,7 +11,7 @@
 //! protocol messages). Incoming frames are fed back through [`TunnelHub::open`],
 //! [`TunnelHub::handle_data`] and [`TunnelHub::handle_close`].
 
-use protocol::{MAX_TUNNEL_PAYLOAD, Permissions};
+use protocol::{Permissions, MAX_TUNNEL_PAYLOAD};
 use security::{Capability, SecurityError, SessionGrant};
 use std::collections::HashMap;
 use std::fmt;
@@ -48,15 +48,10 @@ pub enum TunnelError {
     InvalidTunnelId(u32),
     InvalidDestination(String),
     PolicyDenied(String),
-    TooManyTunnels {
-        max: usize,
-    },
+    TooManyTunnels { max: usize },
     DuplicateTunnel(u32),
     UnknownTunnel(u32),
-    PayloadTooLarge {
-        len: usize,
-        max: usize,
-    },
+    PayloadTooLarge { len: usize, max: usize },
     EmptyPayload,
     Dial(String),
     Io(String),
@@ -68,7 +63,9 @@ impl fmt::Display for TunnelError {
             TunnelError::Security(e) => write!(f, "tunnel denied by grant: {e}"),
             TunnelError::InvalidTunnelId(id) => write!(f, "tunnel_id {id} must be non-zero"),
             TunnelError::InvalidDestination(why) => write!(f, "invalid tunnel destination: {why}"),
-            TunnelError::PolicyDenied(why) => write!(f, "tunnel destination denied by policy: {why}"),
+            TunnelError::PolicyDenied(why) => {
+                write!(f, "tunnel destination denied by policy: {why}")
+            }
             TunnelError::TooManyTunnels { max } => {
                 write!(f, "tunnel limit reached (max {max} concurrent tunnels)")
             }
@@ -245,14 +242,7 @@ impl HubInner {
         );
     }
 
-    fn audit_closed(
-        &self,
-        epoch: u64,
-        tunnel_id: u32,
-        reason: &str,
-        rx_bytes: u64,
-        tx_bytes: u64,
-    ) {
+    fn audit_closed(&self, epoch: u64, tunnel_id: u32, reason: &str, rx_bytes: u64, tx_bytes: u64) {
         self.closed.fetch_add(1, Ordering::Relaxed);
         let epoch_s = epoch.to_string();
         let id_s = tunnel_id.to_string();
@@ -380,10 +370,10 @@ impl TunnelHub {
                 return Err(TunnelError::Dial("timed out".into()));
             }
         };
-        self.spawn_reader(epoch, tunnel_id, stream, host, port, "dial").map_err(|e| {
-            self.inner.reject(epoch, tunnel_id, &e.to_string());
-            e
-        })
+        self.spawn_reader(epoch, tunnel_id, stream, host, port, "dial")
+            .inspect_err(|e| {
+                self.inner.reject(epoch, tunnel_id, &e.to_string());
+            })
     }
 
     /// Bind an already-accepted local listener connection to `tunnel_id` and
@@ -406,17 +396,18 @@ impl TunnelHub {
             return Err(TunnelError::InvalidTunnelId(tunnel_id));
         }
         if let Err(e) = validate_target_syntax(host, port) {
-            self.inner.reject(epoch, tunnel_id, &format!("target syntax: {e}"));
+            self.inner
+                .reject(epoch, tunnel_id, &format!("target syntax: {e}"));
             return Err(e);
         }
         let peer = stream
             .peer_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "unknown".into());
-        self.spawn_reader(epoch, tunnel_id, stream, &peer, 0, "listener").map_err(|e| {
-            self.inner.reject(epoch, tunnel_id, &e.to_string());
-            e
-        })?;
+        self.spawn_reader(epoch, tunnel_id, stream, &peer, 0, "listener")
+            .inspect_err(|e| {
+                self.inner.reject(epoch, tunnel_id, &e.to_string());
+            })?;
         if self
             .inner
             .outbound
@@ -593,18 +584,16 @@ impl TunnelHub {
         let Some(entry) = entry else {
             return false;
         };
-        if let Some(abort) = entry
-            .abort
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
+        if let Some(abort) = entry.abort.lock().unwrap_or_else(|p| p.into_inner()).take() {
             abort.abort();
         }
         let rx = entry.rx_bytes.load(Ordering::Relaxed);
         let tx = entry.tx_bytes.load(Ordering::Relaxed);
         if notify_peer {
-            let _ = self.inner.outbound.send(TunnelOutbound::Close { tunnel_id });
+            let _ = self
+                .inner
+                .outbound
+                .send(TunnelOutbound::Close { tunnel_id });
         }
         self.inner.audit_closed(epoch, tunnel_id, reason, rx, tx);
         true
@@ -623,12 +612,7 @@ impl TunnelHub {
             state.tunnels.drain().collect()
         };
         for (tunnel_id, entry) in drained {
-            if let Some(abort) = entry
-                .abort
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take()
-            {
+            if let Some(abort) = entry.abort.lock().unwrap_or_else(|p| p.into_inner()).take() {
                 abort.abort();
             }
             let rx = entry.rx_bytes.load(Ordering::Relaxed);
@@ -740,12 +724,7 @@ mod tests {
         .unwrap()
     }
 
-    fn hub_with(
-        policy: TunnelPolicy,
-    ) -> (
-        Arc<TunnelHub>,
-        mpsc::UnboundedReceiver<TunnelOutbound>,
-    ) {
+    fn hub_with(policy: TunnelPolicy) -> (Arc<TunnelHub>, mpsc::UnboundedReceiver<TunnelOutbound>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Arc::new(TunnelHub::new(policy, tx, audit())), rx)
     }
@@ -944,10 +923,7 @@ mod tests {
             Err(TunnelError::TooManyTunnels { max: 1 })
         ));
         // Bad syntax is rejected before taking a slot.
-        assert!(matches!(
-            parse_host_port("127.0.0.1"),
-            Err(_)
-        ));
+        assert!(parse_host_port("127.0.0.1").is_err());
         assert_eq!(
             parse_host_port("127.0.0.1:443").unwrap(),
             ("127.0.0.1".to_string(), 443)

@@ -393,10 +393,7 @@ mod tests {
         let bytes = p.encode();
         assert_eq!(ClipboardPayload::decode(&bytes).unwrap(), p);
         assert_eq!(p.len(), "hello clipboard — 日本語 ✓".len());
-        assert_eq!(
-            ClipboardPayload::from_utf8(p.text().as_bytes()).unwrap(),
-            p
-        );
+        assert_eq!(ClipboardPayload::from_utf8(p.text().as_bytes()).unwrap(), p);
     }
 
     #[test]
@@ -485,17 +482,14 @@ mod tests {
         // out of bounds.
         let text = "deskomega clipboard self-test ✓";
         let result = write_clipboard_text_with_retry(text, 8, Duration::from_millis(25));
-        if result.is_ok() {
-            let read = read_clipboard_text_with_retry(8, Duration::from_millis(25)).unwrap();
-            assert_eq!(read, text);
-        } else {
+        if let Err(error) = result {
             assert!(
-                matches!(
-                    result.unwrap_err(),
-                    ClipboardError::Win32(_) | ClipboardError::Empty
-                ),
+                matches!(error, ClipboardError::Win32(_) | ClipboardError::Empty),
                 "unexpected error"
             );
+        } else {
+            let read = read_clipboard_text_with_retry(8, Duration::from_millis(25)).unwrap();
+            assert_eq!(read, text);
         }
     }
     #[test]
@@ -505,7 +499,7 @@ mod tests {
         g.record("hello");
         assert!(g.is_suppressed("hello", std::time::Duration::from_secs(5)));
         assert!(!g.is_suppressed("hello!", std::time::Duration::from_secs(5)));
-        assert!(g.is_suppressed("hello", std::time::Duration::from_millis(0)) == false);
+        assert!(!g.is_suppressed("hello", std::time::Duration::from_millis(0)));
         g.record("other");
         assert!(!g.is_suppressed("hello", std::time::Duration::from_secs(5)));
         assert!(g.is_suppressed("other", std::time::Duration::from_secs(5)));

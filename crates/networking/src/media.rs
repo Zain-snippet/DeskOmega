@@ -23,13 +23,22 @@ impl core::fmt::Display for ReassemblyError {
         match self {
             ReassemblyError::InvalidFragment => write!(f, "invalid fragment index/count"),
             ReassemblyError::FragmentTooLarge { len } => {
-                write!(f, "fragment of {len} bytes exceeds max {VIDEO_FRAGMENT_PAYLOAD}")
+                write!(
+                    f,
+                    "fragment of {len} bytes exceeds max {VIDEO_FRAGMENT_PAYLOAD}"
+                )
             }
             ReassemblyError::FrameTooLarge { len } => {
-                write!(f, "frame of {len} bytes exceeds max {MAX_VIDEO_FRAME_BYTES}")
+                write!(
+                    f,
+                    "frame of {len} bytes exceeds max {MAX_VIDEO_FRAME_BYTES}"
+                )
             }
             ReassemblyError::FragmentCountMismatch { expected, got } => {
-                write!(f, "fragment_count changed mid-frame: expected {expected}, got {got}")
+                write!(
+                    f,
+                    "fragment_count changed mid-frame: expected {expected}, got {got}"
+                )
             }
             ReassemblyError::StaleFrame { frame_id } => write!(f, "stale frame {frame_id}"),
         }
@@ -111,9 +120,7 @@ impl VideoReassembler {
             return Err(ReassemblyError::InvalidFragment);
         }
         if payload.len() > VIDEO_FRAGMENT_PAYLOAD {
-            return Err(ReassemblyError::FragmentTooLarge {
-                len: payload.len(),
-            });
+            return Err(ReassemblyError::FragmentTooLarge { len: payload.len() });
         }
         if let Some(last) = self.last_delivered {
             if header.frame_id == last || !is_newer(header.frame_id, last) {
@@ -269,7 +276,10 @@ mod tests {
         let mismatch = r.push(header(2, 3, 4), b"dd");
         assert!(matches!(
             mismatch,
-            Err(ReassemblyError::FragmentCountMismatch { expected: 3, got: 4 })
+            Err(ReassemblyError::FragmentCountMismatch {
+                expected: 3,
+                got: 4
+            })
         ));
         assert_eq!(r.buffered_bytes(), 0);
     }

@@ -19,7 +19,9 @@ fn print_help() {
     println!("  relay_server --version");
     println!();
     println!("Default listen address: 0.0.0.0:4434");
-    println!("Uses a dev self-signed QUIC certificate; production deployments must pin certificates.");
+    println!(
+        "Uses a dev self-signed QUIC certificate; production deployments must pin certificates."
+    );
 }
 
 #[tokio::main]
@@ -81,10 +83,7 @@ async fn main() {
             eprintln!("[relay_server] QUIC endpoint closed");
             break;
         };
-        eprintln!(
-            "[relay_server] connection from {}",
-            conn.remote_address()
-        );
+        eprintln!("[relay_server] connection from {}", conn.remote_address());
         let hub = hub.clone();
         tokio::spawn(async move {
             hub.serve_connection(conn).await;

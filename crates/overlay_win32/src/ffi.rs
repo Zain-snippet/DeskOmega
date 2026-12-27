@@ -280,12 +280,7 @@ extern "system" {
         cy: i32,
         flags: u32,
     ) -> i32;
-    pub fn RegisterHotKey(
-        hwnd: *mut c_void,
-        id: i32,
-        fs_modifiers: u32,
-        vk: u32,
-    ) -> i32;
+    pub fn RegisterHotKey(hwnd: *mut c_void, id: i32, fs_modifiers: u32, vk: u32) -> i32;
     pub fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
     pub fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
     pub fn UnregisterClassW(lpclass_name: *const u16, hinstance: Hmodule) -> i32;
@@ -303,12 +298,7 @@ extern "system" {
         h_instance: Hmodule,
         lp_param: *mut c_void,
     ) -> *mut c_void;
-    pub fn DefWindowProcW(
-        hwnd: *mut c_void,
-        msg: u32,
-        wparam: Wparam,
-        lparam: Lparam,
-    ) -> Lresult;
+    pub fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
     pub fn DestroyWindow(hwnd: *mut c_void) -> i32;
     pub fn GetMessageW(
         lp_msg: *mut Msg,

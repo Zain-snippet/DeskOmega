@@ -13,9 +13,7 @@ pub mod messages;
 
 pub use codec::{Reader, Writer};
 pub use error::ProtocolError;
-pub use framing::{
-    decode_frame, encode_frame, Frame, FrameHeader, HEADER_LEN, PROTOCOL_VERSION,
-};
+pub use framing::{decode_frame, encode_frame, Frame, FrameHeader, HEADER_LEN, PROTOCOL_VERSION};
 pub use media::{
     decode_audio_datagram, decode_video_datagram, encode_audio_datagram, encode_video_datagram,
     fragment_video_frame, AudioDatagram, VideoDatagram, MAX_FRAGMENT_COUNT, VIDEO_FRAGMENT_PAYLOAD,

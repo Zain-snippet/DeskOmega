@@ -24,30 +24,28 @@ use core::ffi::c_void;
 use decoder::MfVideoDecoder;
 use encoder::Codec;
 use file_transfer::{FileManifest, TransferQuota, TransferReceiver};
-use networking::{
-    read_frame_from_stream, request, CertPin, QuicClient, VideoReassembler,
-};
+use networking::{read_frame_from_stream, request, CertPin, QuicClient, VideoReassembler};
 use overlay_win32::ffi::*;
 use overlay_win32::window;
 use overlay_win32::{
     apply_overlay_styles, check_wda_supported, current_capture_affinity, current_opacity,
     current_os_build, default_hotkeys, is_click_through, register_hotkeys, set_click_through,
-    set_opacity, step_opacity, toggle_visibility, unregister_hotkeys, Hwnd, OPACITY_STEP,
-    OverlayConfig, OS_BUILD_WDA_EXCLUDEFROMCAPTURE,
+    set_opacity, step_opacity, toggle_visibility, unregister_hotkeys, Hwnd, OverlayConfig,
+    OPACITY_STEP, OS_BUILD_WDA_EXCLUDEFROMCAPTURE,
 };
 use protocol::{decode_video_datagram, Message, Permissions, PROTOCOL_VERSION};
 use security::unattended::{self, Argon2Params, UNATTENDED_PROTOCOL_VERSION};
 use security::{
     create_client_proof, parse_hex_key, store, verify_server_proof, Capability, SessionGrant,
 };
-use zeroize::Zeroizing;
 use std::collections::BTreeSet;
 use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 mod features;
 
@@ -70,9 +68,9 @@ struct FrameBuf {
     width: u32,
     height: u32,
     bgra: Vec<u8>,
-    timestamp_us: u64,
 }
 
+#[derive(Default)]
 struct RenderState {
     active: bool,
     hwnd: Hwnd,
@@ -90,29 +88,6 @@ struct RenderState {
     error: Option<String>,
     server_device_id: Option<String>,
     video: Option<VideoInfo>,
-}
-
-impl Default for RenderState {
-    fn default() -> Self {
-        Self {
-            active: false,
-            hwnd: 0,
-            frame: None,
-            generation: 0,
-            painted_generation: 0,
-            painted_frames: 0,
-            decoded_frames: 0,
-            replaced_frames: 0,
-            target_frames: None,
-            bmp_path: None,
-            exit_code: 0,
-            failed: false,
-            completed: false,
-            error: None,
-            server_device_id: None,
-            video: None,
-        }
-    }
 }
 
 static RENDER: OnceLock<Mutex<RenderState>> = OnceLock::new();
@@ -289,11 +264,7 @@ unsafe fn handle_input_message(
             }
             Some(0)
         }
-        WM_LBUTTONDOWN
-        | WM_LBUTTONUP
-        | WM_RBUTTONDOWN
-        | WM_RBUTTONUP
-        | WM_MBUTTONDOWN
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP
             if caps & INPUT_CAP_MOUSE != 0 =>
         {
@@ -542,12 +513,12 @@ fn save_bmp_bgra(path: &Path, width: u32, height: u32, bgra: &[u8]) -> std::io::
     let pad = row_padded - row_bytes;
     for y in (0..h).rev() {
         let row = &bgra[y * stride..y * stride + stride];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             out.push(px[0]);
             out.push(px[1]);
             out.push(px[2]);
         }
-        out.extend(std::iter::repeat(0u8).take(pad));
+        out.extend(std::iter::repeat_n(0u8, pad));
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -628,14 +599,8 @@ fn print_banner(hwnd: Hwnd, hotkeys_registered: bool) {
 fn run_overlay() -> i32 {
     let _ = telemetry::init_tracing("info");
     window::register_window_class(CLASS_NAME, overlay_wndproc).expect("register window class");
-    let hwnd = window::create_window(
-        CLASS_NAME,
-        "DeskOmega Overlay",
-        640,
-        200,
-        true,
-    )
-    .expect("create overlay window");
+    let hwnd = window::create_window(CLASS_NAME, "DeskOmega Overlay", 640, 200, true)
+        .expect("create overlay window");
 
     let config = OverlayConfig::default();
     if let Err(e) = apply_overlay_styles(hwnd, &config) {
@@ -724,15 +689,12 @@ fn push_decoded_frame(frame: decoder::DecodedFrame) {
         width,
         height,
         bgra: frame.bgra,
-        timestamp_us: ts,
     });
     st.generation += 1;
     let hwnd = st.hwnd;
     drop(st);
-    if n <= 3 || n % 30 == 0 {
-        eprintln!(
-            "[viewer] decoded frame #{n} {width}x{height} ts_us={ts} (queue depth 1)"
-        );
+    if n <= 3 || n.is_multiple_of(30) {
+        eprintln!("[viewer] decoded frame #{n} {width}x{height} ts_us={ts} (queue depth 1)");
     }
     if hwnd != 0 {
         unsafe {
@@ -927,21 +889,26 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
         None => store::default_data_path("viewer-identity.bin")
             .map_err(|e| format!("identity path resolution failed: {e}"))?,
     };
-    let (identity, identity_created) = store::load_or_create_identity(&identity_path).map_err(|e| {
-        format!(
-            "cannot load viewer identity {} (failing closed): {e}",
-            identity_path.display()
-        )
-    })?;
+    let (identity, identity_created) =
+        store::load_or_create_identity(&identity_path).map_err(|e| {
+            format!(
+                "cannot load viewer identity {} (failing closed): {e}",
+                identity_path.display()
+            )
+        })?;
     eprintln!(
         "[viewer] client device_id={} identity={} ({}) connecting to {}",
         identity.device_id(),
-        if identity_created { "created" } else { "loaded" },
+        if identity_created {
+            "created"
+        } else {
+            "loaded"
+        },
         identity_path.display(),
         cfg.connect
     );
-    let client = QuicClient::bind_pinned(cfg.pin.clone())
-        .map_err(|e| format!("client bind failed: {e}"))?;
+    let client =
+        QuicClient::bind_pinned(cfg.pin.clone()).map_err(|e| format!("client bind failed: {e}"))?;
     let conn = tokio::time::timeout(
         Duration::from_secs(10),
         client.connect(cfg.connect, "localhost"),
@@ -974,17 +941,19 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     }
 
     // 2) AuthChallenge (agent sends on a server-initiated stream)
-    let (_, challenge) = tokio::time::timeout(Duration::from_secs(10), networking::recv_message(&conn))
-        .await
-        .map_err(|_| "timed out waiting for AuthChallenge".to_string())?
-        .map_err(|e| format!("AuthChallenge receive failed: {e}"))?;
+    let (_, challenge) =
+        tokio::time::timeout(Duration::from_secs(10), networking::recv_message(&conn))
+            .await
+            .map_err(|_| "timed out waiting for AuthChallenge".to_string())?
+            .map_err(|e| format!("AuthChallenge receive failed: {e}"))?;
     let server_nonce = match challenge {
         Message::AuthChallenge { nonce } => nonce,
         other => return Err(format!("expected AuthChallenge, got {other:?}")),
     };
 
     // 3) Client proof -> agent reply with server proof
-    let (client_pk, client_nonce, response, signature) = create_client_proof(&identity, &server_nonce);
+    let (client_pk, client_nonce, response, signature) =
+        create_client_proof(&identity, &server_nonce);
     let (_, proof_reply) = request(
         &conn,
         0,
@@ -1001,7 +970,9 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
             signature,
         } => (response, signature),
         Message::Goodbye { reason } => {
-            return Err(format!("agent rejected authentication (Goodbye reason={reason})"))
+            return Err(format!(
+                "agent rejected authentication (Goodbye reason={reason})"
+            ))
         }
         other => return Err(format!("expected server AuthResponse, got {other:?}")),
     };
@@ -1075,13 +1046,8 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                 &params,
                 &salt,
             );
-            let proof = unattended::client_proof(
-                password.as_bytes(),
-                &params,
-                &salt,
-                &transcript,
-            )
-            .map_err(|e| format!("password derivation failed: {e}"))?;
+            let proof = unattended::client_proof(password.as_bytes(), &params, &salt, &transcript)
+                .map_err(|e| format!("password derivation failed: {e}"))?;
             let (_, reply) = request(
                 &conn,
                 0,
@@ -1099,9 +1065,7 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                         goodbye_hint(reason)
                     ))
                 }
-                other => {
-                    return Err(format!("unexpected reply to PasswordResponse: {other:?}"))
-                }
+                other => return Err(format!("unexpected reply to PasswordResponse: {other:?}")),
             }
             eprintln!("[viewer] unattended password accepted; waiting for SessionGrant");
             let (_, next) =
@@ -1267,7 +1231,9 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
             let sync_audit = audit.clone();
             let monitor = clipboard_monitor.clone();
             let echo = clipboard_echo.clone();
-            eprintln!("[viewer] clipboard sync enabled (polls local clipboard, grant allows Clipboard)");
+            eprintln!(
+                "[viewer] clipboard sync enabled (polls local clipboard, grant allows Clipboard)"
+            );
             Some(tokio::spawn(async move {
                 if let Ok(mut m) = monitor.lock() {
                     let _ = m.poll();
@@ -1779,7 +1745,7 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                         }
                         Err(e) => {
                             decode_failures += 1;
-                            if decode_failures <= 5 || decode_failures % 30 == 0 {
+                            if decode_failures <= 5 || decode_failures.is_multiple_of(30) {
                                 eprintln!(
                                     "[viewer] decode error #{decode_failures} (frame {} key={} bytes={}): {e}",
                                     frame.header.frame_id,
@@ -2656,13 +2622,13 @@ fn run_connect(cfg: ClientConfig) -> i32 {
             }
             let (cw, ch) = {
                 let mut rc = WinRect::zeroed();
-                unsafe { GetClientRect(demo_hwnd as *mut c_void, &mut rc); }
+                unsafe {
+                    GetClientRect(demo_hwnd as *mut c_void, &mut rc);
+                }
                 (rc.width().max(1), rc.height().max(1))
             };
             let (cx, cy) = (cw / 2, ch / 2);
-            let xy = |x: i32, y: i32| -> Lparam {
-                (((y & 0xFFFF) << 16) | (x & 0xFFFF)) as Lparam
-            };
+            let xy = |x: i32, y: i32| -> Lparam { (((y & 0xFFFF) << 16) | (x & 0xFFFF)) as Lparam };
             let post = |msg: u32, wp: Wparam, lp: Lparam| unsafe {
                 PostMessageW(demo_hwnd as *mut c_void, msg, wp, lp);
             };
@@ -2779,7 +2745,10 @@ fn run_smoke() -> i32 {
     check(
         "not_click_through_by_default",
         (ex & WS_EX_TRANSPARENT) == 0,
-        format!("WS_EX_TRANSPARENT bit set = {}", (ex & WS_EX_TRANSPARENT) != 0),
+        format!(
+            "WS_EX_TRANSPARENT bit set = {}",
+            (ex & WS_EX_TRANSPARENT) != 0
+        ),
     );
 
     let alpha = current_opacity(hwnd);
@@ -2856,7 +2825,9 @@ fn run_smoke() -> i32 {
     let hotkeys = default_hotkeys();
     match register_hotkeys(hwnd, &hotkeys) {
         Ok(()) => {
-            println!("[viewer] smoke INFO hotkeys: registered all 5 default hotkeys, then unregistered");
+            println!(
+                "[viewer] smoke INFO hotkeys: registered all 5 default hotkeys, then unregistered"
+            );
             unregister_hotkeys(hwnd, &hotkeys);
         }
         Err(e) => {
@@ -2890,18 +2861,24 @@ fn print_help() {
     println!("                    Connect to an agent, authenticate, decode and render live video");
     println!("                    --control lets the overlay send keyboard/mouse input when the");
     println!("                    agent-issued grant allows it (overlay window must have focus);");
-    println!("                    --input-demo posts a scripted input sequence for automated tests");
+    println!(
+        "                    --input-demo posts a scripted input sequence for automated tests"
+    );
     println!("                    --password-stdin reads one unattended password line from stdin");
     println!("                    (zeroized; used only if the agent sends PasswordChallenge);");
     println!("                    --identity overrides the DPAPI-protected identity file");
-    println!("                    --chat-stdin reads chat lines from stdin after connect and sends");
+    println!(
+        "                    --chat-stdin reads chat lines from stdin after connect and sends"
+    );
     println!("                    them to the agent; incoming agent chat is displayed and acked;");
     println!("                    --send-clipboard/--send-file/--chat send Phase 9 requests");
     println!("                    over reliable channels (agent grant required);");
     println!("                    --send-clipboard-local reads the local clipboard first;");
     println!("                    audio playback is automatic when the grant allows Audio");
     println!("                    (--no-audio disables it); --audio-mic streams microphone Opus");
-    println!("                    --tunnel-listen/--tunnel-target open an isolated reverse TCP tunnel");
+    println!(
+        "                    --tunnel-listen/--tunnel-target open an isolated reverse TCP tunnel"
+    );
     println!("                    (requires explicit TcpTunnel grant; agent must be started with --allow-tunnel);");
     println!("                    --tunnel-remote permits non-loopback tunnel destination hosts;");
     println!("                    --printer-dir spools verified PrintJob redirections (FileTransfer grant)");
@@ -2925,7 +2902,8 @@ fn print_help() {
 }
 
 fn parse_cert_file(path: &str) -> Result<Vec<u8>, String> {
-    let der = std::fs::read(path).map_err(|e| format!("failed to read certificate '{path}': {e}"))?;
+    let der =
+        std::fs::read(path).map_err(|e| format!("failed to read certificate '{path}': {e}"))?;
     if der.is_empty() {
         return Err(format!("certificate file '{path}' is empty"));
     }
@@ -2973,7 +2951,10 @@ fn run_show_identity(args: &[String]) -> i32 {
     match store::load_or_create_identity(&path) {
         Ok((identity, created)) => {
             println!("device_id: {}", identity.device_id());
-            println!("public_key: {}", security::hex_encode(&identity.public_key()));
+            println!(
+                "public_key: {}",
+                security::hex_encode(&identity.public_key())
+            );
             println!(
                 "identity_file: {} ({})",
                 path.display(),
@@ -3162,11 +3143,11 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
     let pin = match (cert_der, fingerprint) {
         (Some(der), None) => CertPin::Der(der),
         (None, Some(fp)) => CertPin::Sha256(fp),
-        (Some(_), Some(_)) => {
-            return Err("pass only one of --cert or --fingerprint".into())
-        }
+        (Some(_), Some(_)) => return Err("pass only one of --cert or --fingerprint".into()),
         (None, None) => {
-            return Err("connected mode requires --cert <der-file> or --fingerprint <sha256hex>".into())
+            return Err(
+                "connected mode requires --cert <der-file> or --fingerprint <sha256hex>".into(),
+            )
         }
     };
     if bmp.is_some() && target_frames.is_none() {
@@ -3312,7 +3293,13 @@ mod tests {
         assert!(cfg.chat.is_empty());
 
         // Flags requiring values reject a missing value.
-        for flag in ["--chat-stdin", "--send-clipboard", "--send-file", "--printer-dir", "--receive-dir"] {
+        for flag in [
+            "--chat-stdin",
+            "--send-clipboard",
+            "--send-file",
+            "--printer-dir",
+            "--receive-dir",
+        ] {
             let mut a = args(&[
                 "--connect",
                 "127.0.0.1:4595",
@@ -3325,7 +3312,10 @@ mod tests {
                 assert!(parse_connect_args(&a).is_ok(), "--chat-stdin should parse");
             } else {
                 a.push(flag.into());
-                assert!(parse_connect_args(&a).is_err(), "{flag} without value must fail");
+                assert!(
+                    parse_connect_args(&a).is_err(),
+                    "{flag} without value must fail"
+                );
             }
         }
     }

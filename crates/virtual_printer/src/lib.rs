@@ -193,7 +193,8 @@ pub fn spool_job(
         });
     }
     fs::create_dir_all(dir).map_err(|e| PrinterError::Io(format!("create spool dir: {e}")))?;
-    let canonical = fs::canonicalize(dir).map_err(|e| PrinterError::Io(format!("canonicalize: {e}")))?;
+    let canonical =
+        fs::canonicalize(dir).map_err(|e| PrinterError::Io(format!("canonicalize: {e}")))?;
     let mut last_err = None;
     for attempt in 0..10_000u32 {
         let final_name = if attempt == 0 {
@@ -302,7 +303,13 @@ mod tests {
             );
         }
         assert!(matches!(
-            spool_job(&dir, 1, &"a".repeat(MAX_PRINT_DOCUMENT_NAME_LEN + 1), data, sum),
+            spool_job(
+                &dir,
+                1,
+                &"a".repeat(MAX_PRINT_DOCUMENT_NAME_LEN + 1),
+                data,
+                sum
+            ),
             Err(PrinterError::InvalidName(_))
         ));
         assert!(matches!(

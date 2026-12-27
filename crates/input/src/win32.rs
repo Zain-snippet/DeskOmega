@@ -82,9 +82,7 @@ pub struct Win32InputSink;
 
 impl Win32InputSink {
     fn send(input: raw::Input) -> Result<(), InputError> {
-        let sent = unsafe {
-            raw::SendInput(1, &input, core::mem::size_of::<raw::Input>() as i32)
-        };
+        let sent = unsafe { raw::SendInput(1, &input, core::mem::size_of::<raw::Input>() as i32) };
         if sent != 1 {
             return Err(InputError::SendFailed(unsafe { raw::GetLastError() }));
         }
@@ -189,9 +187,13 @@ impl InputSink for Win32InputSink {
     }
 
     fn clipboard_text(&mut self, text: &str) -> Result<(), InputError> {
-        clipboard::write_clipboard_text(text)
-            .map_err(|e| InputError::ClipboardError(e.to_string()))
+        clipboard::write_clipboard_text(text).map_err(|e| InputError::ClipboardError(e.to_string()))
     }
+}
+
+#[cfg(test)]
+fn input_struct_size() -> usize {
+    core::mem::size_of::<raw::Input>()
 }
 
 #[cfg(test)]
@@ -211,10 +213,22 @@ mod tests {
 
     #[test]
     fn button_flags_mapping() {
-        assert_eq!(Win32InputSink::mouse_flags(0, true).unwrap(), MOUSEEVENTF_LEFTDOWN);
-        assert_eq!(Win32InputSink::mouse_flags(0, false).unwrap(), MOUSEEVENTF_LEFTUP);
-        assert_eq!(Win32InputSink::mouse_flags(1, true).unwrap(), MOUSEEVENTF_RIGHTDOWN);
-        assert_eq!(Win32InputSink::mouse_flags(2, false).unwrap(), MOUSEEVENTF_MIDDLEUP);
+        assert_eq!(
+            Win32InputSink::mouse_flags(0, true).unwrap(),
+            MOUSEEVENTF_LEFTDOWN
+        );
+        assert_eq!(
+            Win32InputSink::mouse_flags(0, false).unwrap(),
+            MOUSEEVENTF_LEFTUP
+        );
+        assert_eq!(
+            Win32InputSink::mouse_flags(1, true).unwrap(),
+            MOUSEEVENTF_RIGHTDOWN
+        );
+        assert_eq!(
+            Win32InputSink::mouse_flags(2, false).unwrap(),
+            MOUSEEVENTF_MIDDLEUP
+        );
         assert!(Win32InputSink::mouse_flags(9, true).is_err());
     }
 
@@ -231,9 +245,4 @@ mod tests {
         let result = sink.clipboard_text("test clipboard text");
         assert!(result.is_ok() || result.is_err());
     }
-}
-
-#[cfg(test)]
-fn input_struct_size() -> usize {
-    core::mem::size_of::<raw::Input>()
 }

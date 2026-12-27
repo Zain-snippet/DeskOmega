@@ -136,8 +136,11 @@ extern "system" {
         ppsacl: *mut *mut c_void,
         ppsecurity_descriptor: *mut *mut c_void,
     ) -> u32;
-    fn OpenProcessToken(process_handle: isize, desired_access: u32, token_handle: *mut isize)
-        -> i32;
+    fn OpenProcessToken(
+        process_handle: isize,
+        desired_access: u32,
+        token_handle: *mut isize,
+    ) -> i32;
     fn GetTokenInformation(
         token_handle: isize,
         token_information_class: u32,
@@ -281,7 +284,13 @@ pub fn process_user_sid(pid: u32) -> Result<String, IpcError> {
 unsafe fn token_user_sid(token: isize) -> Result<String, IpcError> {
     let mut needed = 0u32;
     // First call sizes the buffer.
-    let _ = GetTokenInformation(token, TOKEN_USER_CLASS, core::ptr::null_mut(), 0, &mut needed);
+    let _ = GetTokenInformation(
+        token,
+        TOKEN_USER_CLASS,
+        core::ptr::null_mut(),
+        0,
+        &mut needed,
+    );
     if needed == 0 || needed > 4096 {
         return Err(IpcError::NoCurrentUserSid(format!(
             "GetTokenInformation size failed ({})",
@@ -310,8 +319,7 @@ unsafe fn token_user_sid(token: isize) -> Result<String, IpcError> {
             GetLastError()
         )));
     }
-    wide_ptr_to_string(sid_str)
-        .ok_or_else(|| IpcError::NoCurrentUserSid("empty SID string".into()))
+    wide_ptr_to_string(sid_str).ok_or_else(|| IpcError::NoCurrentUserSid("empty SID string".into()))
 }
 
 /// Resolve the current process user's SID string (e.g. `S-1-5-21-...`).
@@ -331,7 +339,10 @@ pub fn current_user_sid_string() -> Result<String, IpcError> {
 }
 
 fn validate_sid(sid: &str) -> Result<(), IpcError> {
-    if !sid.starts_with("S-1-") || sid.len() > 184 || !sid[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+    if !sid.starts_with("S-1-")
+        || sid.len() > 184
+        || !sid[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
         return Err(IpcError::NoCurrentUserSid("malformed SID".into()));
     }
     Ok(())
@@ -358,11 +369,15 @@ pub fn pipe_sddl_for(sids: &[String]) -> Result<String, IpcError> {
 /// Reject unsafe or weak DACL strings before creating a pipe.
 fn validate_protected_sddl(sddl: &str) -> Result<(), IpcError> {
     if !sddl.starts_with("D:P(") || !sddl.ends_with(')') || sddl.len() > 1024 {
-        return Err(IpcError::Sddl("SDDL must be a protected DACL (D:P(...))".into()));
+        return Err(IpcError::Sddl(
+            "SDDL must be a protected DACL (D:P(...))".into(),
+        ));
     }
     for forbidden in [";;;WD)", ";;;AN)", ";;;AU)", "NO_ACCESS_CONTROL"] {
         if sddl.contains(forbidden) {
-            return Err(IpcError::Sddl(format!("unsafe SDDL entry rejected: {forbidden}")));
+            return Err(IpcError::Sddl(format!(
+                "unsafe SDDL entry rejected: {forbidden}"
+            )));
         }
     }
     Ok(())
@@ -574,8 +589,7 @@ impl PipeServer {
                     "ConvertSecurityDescriptorToStringSecurityDescriptorW",
                 ))
             } else {
-                wide_ptr_to_string(sddl_ptr)
-                    .ok_or(IpcError::PeerClosed)
+                wide_ptr_to_string(sddl_ptr).ok_or(IpcError::PeerClosed)
             };
             LocalFree(sd);
             result
@@ -610,7 +624,8 @@ impl PipeConnection {
         let sddl = pipe_sddl()?;
         let security = PipeSecurity::from_sddl(&sddl)?;
         let wide = to_wide(pipe_name);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
         loop {
             let handle = unsafe {
                 CreateFileW(
@@ -761,7 +776,10 @@ mod tests {
         assert!(sddl.contains(&format!("(A;;GA;;;{sid})")));
         assert!(!sddl.contains(";;;WD)"), "must not grant Everyone");
         assert!(!sddl.contains(";;;AN)"), "must not grant Anonymous");
-        assert!(!sddl.contains(";;;AU)"), "must not grant Authenticated Users");
+        assert!(
+            !sddl.contains(";;;AU)"),
+            "must not grant Authenticated Users"
+        );
         assert!(!sddl.contains("NO_ACCESS_CONTROL"));
     }
 
@@ -783,10 +801,19 @@ mod tests {
         // Verify the live DACL contains the protected flag and current user.
         let active = server.active_dacl_sddl().unwrap();
         let sid = current_user_sid_string().unwrap();
-        assert!(active.contains(&sid), "live DACL missing user SID: {active}");
+        assert!(
+            active.contains(&sid),
+            "live DACL missing user SID: {active}"
+        );
         assert!(active.contains("SY"), "live DACL missing SYSTEM: {active}");
-        assert!(active.contains("BA"), "live DACL missing Administrators: {active}");
-        assert!(!active.contains("WD"), "live DACL grants Everyone: {active}");
+        assert!(
+            active.contains("BA"),
+            "live DACL missing Administrators: {active}"
+        );
+        assert!(
+            !active.contains("WD"),
+            "live DACL grants Everyone: {active}"
+        );
 
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let client_name = name.clone();
@@ -846,7 +873,7 @@ mod tests {
     #[test]
     fn protected_sddl_builder_rejects_weak_dacls() {
         let sid = current_user_sid_string().unwrap();
-        let sddl = pipe_sddl_for(&[sid.clone()]).unwrap();
+        let sddl = pipe_sddl_for(std::slice::from_ref(&sid)).unwrap();
         assert!(sddl.starts_with("D:P(A;;GA;;;SY)(A;;GA;;;BA)"));
         assert!(sddl.contains(&format!("(A;;GA;;;{sid})")));
 
@@ -920,7 +947,10 @@ mod tests {
         let body = format!("unauthorized: {rejection}").into_bytes();
         send_response(&mut srv, WireStatus::Unauthorized, req.request_id, &body).unwrap();
         drop(srv);
-        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), WireStatus::Unauthorized);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            WireStatus::Unauthorized
+        );
         client.join().unwrap();
 
         // Positive control: owner policy accepts this process.

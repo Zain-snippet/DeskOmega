@@ -75,8 +75,8 @@ pub fn verify_with_public_key(
     message: &[u8],
     signature: &[u8; 64],
 ) -> Result<(), SecurityError> {
-    let vk =
-        VerifyingKey::from_bytes(public_key).map_err(|_| SecurityError::Crypto("bad public key"))?;
+    let vk = VerifyingKey::from_bytes(public_key)
+        .map_err(|_| SecurityError::Crypto("bad public key"))?;
     vk.verify_strict(message, &Signature::from_bytes(signature))
         .map_err(|_| SecurityError::Crypto("signature verification failed"))
 }
@@ -107,7 +107,7 @@ pub fn parse_hex_key<const N: usize>(hex: &str) -> Option<[u8; N]> {
         }
     };
     let mut out = [0u8; N];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         out[i] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(out)

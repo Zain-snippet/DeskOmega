@@ -4,12 +4,12 @@
 
 #[cfg(test)]
 mod tests {
+    use protocol::messages::{MAX_AUTH_RESPONSE_LEN, MAX_DEVICE_ID_LEN, MAX_VERSIONS};
     use protocol::{
         decode_frame, encode_frame, AudioHeader, FrameHeader, Message, Permissions, ProtocolError,
         SessionGrantPayload, VideoHeader, HEADER_LEN, MAX_AUDIO_PAYLOAD, MAX_CONTROL_PAYLOAD,
         MAX_INPUT_PAYLOAD, MAX_VIDEO_PAYLOAD, PROTOCOL_VERSION,
     };
-    use protocol::messages::{MAX_AUTH_RESPONSE_LEN, MAX_DEVICE_ID_LEN, MAX_VERSIONS};
     use security::{
         verify_with_public_key, Capability, DeviceIdentity, SecurityError, SessionGrant,
     };
@@ -31,7 +31,9 @@ mod tests {
             Message::SessionGrant(SessionGrantPayload {
                 session_id: [0x33; 16],
                 session_epoch: 42,
-                permissions: Permissions::from_bits(Permissions::SCREEN_VIEW | Permissions::MOUSE_INPUT),
+                permissions: Permissions::from_bits(
+                    Permissions::SCREEN_VIEW | Permissions::MOUSE_INPUT,
+                ),
                 issued_at_ms: 1000,
                 expires_at_ms: 2000,
             }),
@@ -187,7 +189,12 @@ mod tests {
     #[test]
     fn hostile_declared_lengths_rejected_per_channel_before_allocation() {
         // Input channel cap: 512 bytes.
-        let bytes = raw_header(PROTOCOL_VERSION, 1, protocol::msg_type::KEY_EVENT, (MAX_INPUT_PAYLOAD + 1) as u32);
+        let bytes = raw_header(
+            PROTOCOL_VERSION,
+            1,
+            protocol::msg_type::KEY_EVENT,
+            (MAX_INPUT_PAYLOAD + 1) as u32,
+        );
         assert_eq!(
             decode_frame(&bytes),
             Err(ProtocolError::PayloadTooLarge {
@@ -197,7 +204,12 @@ mod tests {
         );
 
         // Video channel cap: 1 MiB.
-        let bytes = raw_header(PROTOCOL_VERSION, 1, protocol::msg_type::VIDEO_DATAGRAM, (MAX_VIDEO_PAYLOAD + 1) as u32);
+        let bytes = raw_header(
+            PROTOCOL_VERSION,
+            1,
+            protocol::msg_type::VIDEO_DATAGRAM,
+            (MAX_VIDEO_PAYLOAD + 1) as u32,
+        );
         assert_eq!(
             decode_frame(&bytes),
             Err(ProtocolError::PayloadTooLarge {
@@ -207,7 +219,12 @@ mod tests {
         );
 
         // Audio channel cap: 16 KiB.
-        let bytes = raw_header(PROTOCOL_VERSION, 1, protocol::msg_type::AUDIO_DATAGRAM, (MAX_AUDIO_PAYLOAD + 1) as u32);
+        let bytes = raw_header(
+            PROTOCOL_VERSION,
+            1,
+            protocol::msg_type::AUDIO_DATAGRAM,
+            (MAX_AUDIO_PAYLOAD + 1) as u32,
+        );
         assert_eq!(
             decode_frame(&bytes),
             Err(ProtocolError::PayloadTooLarge {
@@ -263,7 +280,12 @@ mod tests {
         payload.extend_from_slice(&1u64.to_le_bytes());
         payload.extend_from_slice(&30u16.to_le_bytes());
         payload.push(2);
-        let mut frame = raw_header(PROTOCOL_VERSION, 1, protocol::msg_type::KEY_EVENT, payload.len() as u32);
+        let mut frame = raw_header(
+            PROTOCOL_VERSION,
+            1,
+            protocol::msg_type::KEY_EVENT,
+            payload.len() as u32,
+        );
         frame.extend_from_slice(&payload);
         assert_eq!(decode_frame(&frame), Err(ProtocolError::InvalidBool(2)));
 
@@ -272,7 +294,12 @@ mod tests {
         payload.extend_from_slice(&2u32.to_le_bytes());
         payload.extend_from_slice(&[0xFF, 0xFE]);
         payload.extend_from_slice(&0u16.to_le_bytes()); // zero versions
-        let mut frame = raw_header(PROTOCOL_VERSION, 1, protocol::msg_type::HELLO, payload.len() as u32);
+        let mut frame = raw_header(
+            PROTOCOL_VERSION,
+            1,
+            protocol::msg_type::HELLO,
+            payload.len() as u32,
+        );
         frame.extend_from_slice(&payload);
         assert_eq!(decode_frame(&frame), Err(ProtocolError::InvalidUtf8));
     }
@@ -325,7 +352,13 @@ mod tests {
             Err(ProtocolError::PayloadTooLarge { .. })
         ));
         // Exact proof cap is accepted and both new messages are control-plane.
-        assert!(encode_frame(1, &Message::PasswordResponse { proof: vec![0u8; 64] }).is_ok());
+        assert!(encode_frame(
+            1,
+            &Message::PasswordResponse {
+                proof: vec![0u8; 64]
+            }
+        )
+        .is_ok());
         assert_eq!(
             protocol::channel_of(protocol::msg_type::PASSWORD_CHALLENGE),
             protocol::Channel::Control
@@ -404,11 +437,7 @@ mod tests {
             .authorize(2_000, 9, &[Capability::ScreenView, Capability::Clipboard])
             .is_ok());
         assert!(decoded
-            .authorize(
-                2_000,
-                9,
-                &[Capability::ScreenView, Capability::Admin]
-            )
+            .authorize(2_000, 9, &[Capability::ScreenView, Capability::Admin])
             .is_err());
     }
 

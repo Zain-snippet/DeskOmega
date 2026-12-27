@@ -81,27 +81,34 @@ mod tests {
                 &out.data[..out.data.len().min(24)]
             );
             if i == 0 {
-                dec.configure(out.width, out.height).expect("decoder configure");
+                dec.configure(out.width, out.height)
+                    .expect("decoder configure");
             }
-            let frames = dec.decode_with_keyframe(&out.data, out.timestamp_us, out.is_keyframe).unwrap_or_else(|e| {
-                panic!(
-                    "{} decode of frame {i} ({} bytes, key={}) failed on '{}': {e}",
-                    codec.as_str(),
-                    out.data.len(),
-                    out.is_keyframe,
-                    dec.mft_name()
-                )
-            });
+            let frames = dec
+                .decode_with_keyframe(&out.data, out.timestamp_us, out.is_keyframe)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "{} decode of frame {i} ({} bytes, key={}) failed on '{}': {e}",
+                        codec.as_str(),
+                        out.data.len(),
+                        out.is_keyframe,
+                        dec.mft_name()
+                    )
+                });
             for f in frames {
                 assert_eq!(f.width, w);
                 assert_eq!(f.height, h);
                 assert_eq!(f.bgra.len(), (w * h * 4) as usize);
                 assert_eq!(f.stride, w * 4);
-                assert!(f.bgra.chunks_exact(4).any(|px| px[3] == 0xFF));
+                assert!(f.bgra.as_chunks::<4>().0.iter().any(|px| px[3] == 0xFF));
                 // Real picture content must not be a single flat color.
                 let first = &f.bgra[0..3];
                 assert!(
-                    f.bgra.chunks_exact(4).any(|px| &px[0..3] != first),
+                    f.bgra
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|px| &px[0..3] != first),
                     "decoded frame is flat"
                 );
                 decoded_total += 1;

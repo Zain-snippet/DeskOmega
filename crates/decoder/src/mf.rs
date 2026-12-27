@@ -4,23 +4,21 @@ use crate::convert::nv12_to_bgra;
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 use encoder::Codec;
-use windows::core::{GUID, HRESULT, Interface};
+use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaType,
-    IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFTEnumEx,
-    MFSampleExtension_CleanPoint, MFSampleExtension_Discontinuity,
+    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    MFSampleExtension_CleanPoint, MFSampleExtension_Discontinuity, MFShutdown, MFStartup,
+    MFTEnumEx, MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_FULL,
     MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MF_E_NO_MORE_TYPES,
-    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MFT_INPUT_STREAM_INFO, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING,
+    MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MFT_INPUT_STREAM_INFO,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MFMediaType_Video, MF_TRANSFORM_ASYNC,
-    MF_VERSION,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -107,8 +105,13 @@ fn codec_subtype(codec: Codec) -> Option<GUID> {
 
 fn friendly_name(activate: &IMFActivate) -> String {
     let mut buf = [0u16; 256];
-    match unsafe { activate.GetString(&MFT_FRIENDLY_NAME_Attribute as *const GUID, &mut buf[..], None) }
-    {
+    match unsafe {
+        activate.GetString(
+            &MFT_FRIENDLY_NAME_Attribute as *const GUID,
+            &mut buf[..],
+            None,
+        )
+    } {
         Ok(()) => {
             let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             let s = String::from_utf16_lossy(&buf[..len]);
@@ -124,8 +127,14 @@ fn friendly_name(activate: &IMFActivate) -> String {
 
 fn is_hardware(activate: &IMFActivate) -> bool {
     let mut buf = [0u16; 8];
-    unsafe { activate.GetString(&MFT_ENUM_HARDWARE_URL_Attribute as *const GUID, &mut buf[..], None) }
-        .is_ok()
+    unsafe {
+        activate.GetString(
+            &MFT_ENUM_HARDWARE_URL_Attribute as *const GUID,
+            &mut buf[..],
+            None,
+        )
+    }
+    .is_ok()
 }
 
 fn enum_decoders(codec: Codec) -> Result<Vec<IMFActivate>, DecoderError> {
@@ -267,10 +276,21 @@ fn make_type(
             ))
         })
     };
-    set(unsafe { mt.SetGUID(&MF_MT_MAJOR_TYPE as *const GUID, &MFMediaType_Video) }, "MAJOR_TYPE")?;
-    set(unsafe { mt.SetGUID(&MF_MT_SUBTYPE as *const GUID, &subtype) }, "SUBTYPE")?;
     set(
-        unsafe { mt.SetUINT64(&MF_MT_FRAME_SIZE as *const GUID, ((width as u64) << 32) | height as u64) },
+        unsafe { mt.SetGUID(&MF_MT_MAJOR_TYPE as *const GUID, &MFMediaType_Video) },
+        "MAJOR_TYPE",
+    )?;
+    set(
+        unsafe { mt.SetGUID(&MF_MT_SUBTYPE as *const GUID, &subtype) },
+        "SUBTYPE",
+    )?;
+    set(
+        unsafe {
+            mt.SetUINT64(
+                &MF_MT_FRAME_SIZE as *const GUID,
+                ((width as u64) << 32) | height as u64,
+            )
+        },
         "FRAME_SIZE",
     )?;
     set(
@@ -349,7 +369,9 @@ impl MfVideoDecoder {
                     let attrs: Option<IMFAttributes> = unsafe { transform.GetAttributes() }.ok();
                     let is_async = attrs
                         .as_ref()
-                        .and_then(|a| unsafe { a.GetUINT32(&MF_TRANSFORM_ASYNC as *const GUID) }.ok())
+                        .and_then(|a| {
+                            unsafe { a.GetUINT32(&MF_TRANSFORM_ASYNC as *const GUID) }.ok()
+                        })
                         .map(|v| v != 0)
                         .unwrap_or(false);
                     if is_async {
@@ -424,7 +446,9 @@ impl MfVideoDecoder {
         sequence_header: Option<&[u8]>,
     ) -> Result<(), DecoderError> {
         let transform = self.transform.clone().ok_or_else(|| {
-            DecoderError::Config("decoder transform missing at crates/decoder/src/mf.rs::configure".into())
+            DecoderError::Config(
+                "decoder transform missing at crates/decoder/src/mf.rs::configure".into(),
+            )
         })?;
         let subtype = codec_subtype(self.codec).ok_or_else(|| {
             DecoderError::Unsupported(format!("no decoder for {}", self.codec.as_str()))
@@ -435,7 +459,7 @@ impl MfVideoDecoder {
         // Microsoft's H.264 MFT rejects duplicate sequence headers.
         // Input interlace hint: mixed/progressive is what the inbox decoder
         // documents for H.264 input types.
-        let mut in_type = make_type(subtype, width, height, 30)?;
+        let in_type = make_type(subtype, width, height, 30)?;
         if self.codec == Codec::H264 {
             let _ = unsafe {
                 in_type.SetUINT32(
@@ -446,9 +470,7 @@ impl MfVideoDecoder {
             };
         }
         let _ = sequence_header;
-        let mut in_err = None;
-        if let Err(e) = unsafe { transform.SetInputType(0, &in_type, 0) } {
-            in_err = Some(e.code());
+        if let Err(first_error) = unsafe { transform.SetInputType(0, &in_type, 0) } {
             // Try the decoder's own advertised input types.
             let mut ok = false;
             for idx in 0..16u32 {
@@ -473,22 +495,20 @@ impl MfVideoDecoder {
                     self.codec.as_str(),
                     width,
                     height,
-                    in_err.map(hr_hex).unwrap_or_else(|| "none".into())
+                    hr_hex(first_error.code())
                 )));
             }
         }
         // Output type NV12.
         let out_type = make_type(MFVideoFormat_NV12, width, height, 30)?;
-        let mut out_err = None;
-        let mut out_ok = false;
-        match unsafe { transform.SetOutputType(0, &out_type, 0) } {
+        let out_ok = match unsafe { transform.SetOutputType(0, &out_type, 0) } {
             Ok(()) => {
-                out_ok = true;
                 self.out_width = width;
                 self.out_height = height;
+                true
             }
-            Err(e) => out_err = Some(e.code()),
-        }
+            Err(_) => false,
+        };
         if !out_ok {
             self.negotiate_output_type()?;
         }
@@ -535,27 +555,34 @@ impl MfVideoDecoder {
             .saturating_mul(3)
             / 2;
         self.output_buffer_size = info.cbSize.max(fallback).max(256 * 1024);
-        unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }.map_err(|e| {
-            DecoderError::Config(format!(
-                "decoder '{}' BEGIN_STREAMING hr={} at crates/decoder/src/mf.rs::configure",
-                self.mft_name,
-                hr_hex(e.code())
-            ))
-        })?;
-        unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }.map_err(|e| {
-            DecoderError::Config(format!(
-                "decoder '{}' START_OF_STREAM hr={} at crates/decoder/src/mf.rs::configure",
-                self.mft_name,
-                hr_hex(e.code())
-            ))
-        })?;
+        unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0) }.map_err(
+            |e| {
+                DecoderError::Config(format!(
+                    "decoder '{}' BEGIN_STREAMING hr={} at crates/decoder/src/mf.rs::configure",
+                    self.mft_name,
+                    hr_hex(e.code())
+                ))
+            },
+        )?;
+        unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }.map_err(
+            |e| {
+                DecoderError::Config(format!(
+                    "decoder '{}' START_OF_STREAM hr={} at crates/decoder/src/mf.rs::configure",
+                    self.mft_name,
+                    hr_hex(e.code())
+                ))
+            },
+        )?;
         self.configured = true;
         Ok(())
     }
 
     fn negotiate_output_type(&mut self) -> Result<(), DecoderError> {
         let transform = self.transform.clone().ok_or_else(|| {
-            DecoderError::Config("decoder transform missing at crates/decoder/src/mf.rs::negotiate_output_type".into())
+            DecoderError::Config(
+                "decoder transform missing at crates/decoder/src/mf.rs::negotiate_output_type"
+                    .into(),
+            )
         })?;
         let mut last_err = None;
         for idx in 0..32u32 {
@@ -567,7 +594,8 @@ impl MfVideoDecoder {
                     }
                     match unsafe { transform.SetOutputType(0, &mt, 0) } {
                         Ok(()) => {
-                            let fs = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE as *const GUID) }.unwrap_or(0);
+                            let fs = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE as *const GUID) }
+                                .unwrap_or(0);
                             let w = (fs >> 32) as u32;
                             let h = fs as u32;
                             if w > 0 && h > 0 {
@@ -682,7 +710,8 @@ impl MfVideoDecoder {
         })?;
         if count == 0 {
             return Err(DecoderError::Decode(
-                "decoder output sample has no buffers at crates/decoder/src/mf.rs::extract_decoded".into(),
+                "decoder output sample has no buffers at crates/decoder/src/mf.rs::extract_decoded"
+                    .into(),
             ));
         }
         let buffer: IMFMediaBuffer = unsafe { sample.GetBufferByIndex(0) }.map_err(|e| {
@@ -768,7 +797,11 @@ impl MfVideoDecoder {
     }
 
     /// Decode one access unit / frame of compressed bitstream.
-    pub fn decode(&mut self, data: &[u8], timestamp_us: u64) -> Result<Vec<DecodedFrame>, DecoderError> {
+    pub fn decode(
+        &mut self,
+        data: &[u8],
+        timestamp_us: u64,
+    ) -> Result<Vec<DecodedFrame>, DecoderError> {
         self.decode_with_keyframe(data, timestamp_us, false)
     }
 
@@ -805,11 +838,7 @@ impl MfVideoDecoder {
                 while i + 3 < data.len() {
                     if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
                         if i + 3 < data.len() {
-                            types.push(format!(
-                                "{}@{}",
-                                data[i + 3] & 0x1F,
-                                i
-                            ));
+                            types.push(format!("{}@{}", data[i + 3] & 0x1F, i));
                         }
                         i += 4;
                     } else {
@@ -821,15 +850,16 @@ impl MfVideoDecoder {
             self.configure_types(w, h, seq.as_deref())?;
         }
         let transform = self.transform.clone().ok_or_else(|| {
-            DecoderError::Decode("decoder transform missing at crates/decoder/src/mf.rs::decode".into())
+            DecoderError::Decode(
+                "decoder transform missing at crates/decoder/src/mf.rs::decode".into(),
+            )
         })?;
         let sample = self.build_sample(data, timestamp_us)?;
         if is_keyframe {
             let _ = unsafe { sample.SetUINT32(&MFSampleExtension_CleanPoint as *const GUID, 1) };
             if !self.seen_input {
-                let _ = unsafe {
-                    sample.SetUINT32(&MFSampleExtension_Discontinuity as *const GUID, 1)
-                };
+                let _ =
+                    unsafe { sample.SetUINT32(&MFSampleExtension_Discontinuity as *const GUID, 1) };
             }
         }
         self.seen_input = true;
@@ -873,7 +903,9 @@ impl MfVideoDecoder {
         timestamp_us: u64,
     ) -> Result<(), DecoderError> {
         let transform = self.transform.clone().ok_or_else(|| {
-            DecoderError::Decode("decoder transform missing at crates/decoder/src/mf.rs::drain_outputs".into())
+            DecoderError::Decode(
+                "decoder transform missing at crates/decoder/src/mf.rs::drain_outputs".into(),
+            )
         })?;
         for _ in 0..16 {
             let provides = self.output_provides_samples;
@@ -888,7 +920,8 @@ impl MfVideoDecoder {
                 buf.pSample = ManuallyDrop::new(Some(s));
             }
             let mut status = 0u32;
-            let res = unsafe { transform.ProcessOutput(0, core::slice::from_mut(&mut buf), &mut status) };
+            let res =
+                unsafe { transform.ProcessOutput(0, core::slice::from_mut(&mut buf), &mut status) };
             if debug_enabled() {
                 eprintln!(
                     "[decoder-debug] ProcessOutput res={:?} dwStatus=0x{:X} has_sample={} out_dims={}x{}",

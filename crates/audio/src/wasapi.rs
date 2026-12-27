@@ -15,9 +15,9 @@ use windows::core::GUID;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
-    IMMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_NOPERSIST, MMDeviceEnumerator,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_NOPERSIST, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -99,7 +99,9 @@ fn format_from_waveformat_ptr(ptr: *const WAVEFORMATEX) -> Result<PcmFormat, Aud
             } else if sub == SUBTYPE_PCM {
                 WAVE_FORMAT_PCM
             } else {
-                return Err(AudioError::Wasapi("unsupported extensible subformat".into()));
+                return Err(AudioError::Wasapi(
+                    "unsupported extensible subformat".into(),
+                ));
             };
             (tag, base_bits)
         }
@@ -153,7 +155,8 @@ fn decode_sample(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
                 i16::from_le_bytes(arr) as f32 / 32_768.0
             }
             24 => {
-                let mut v = (bytes[0] as i32) | ((bytes[1] as i32) << 8) | ((bytes[2] as i32) << 16);
+                let mut v =
+                    (bytes[0] as i32) | ((bytes[1] as i32) << 8) | ((bytes[2] as i32) << 16);
                 if v & 0x0080_0000 != 0 {
                     v |= !0x00FF_FFFF;
                 }
@@ -215,7 +218,9 @@ impl LinearResampler {
     }
 }
 
-fn mix_format_and_free(client: &IAudioClient) -> Result<(PcmFormat, *mut WAVEFORMATEX), AudioError> {
+fn mix_format_and_free(
+    client: &IAudioClient,
+) -> Result<(PcmFormat, *mut WAVEFORMATEX), AudioError> {
     let mix_ptr = unsafe { client.GetMixFormat() }
         .map_err(|e| AudioError::Wasapi(format!("GetMixFormat: {e:?}")))?;
     match format_from_waveformat_ptr(mix_ptr) {
@@ -486,7 +491,8 @@ impl WasapiPlayback {
         let frame_bytes = self.format.block_align as usize;
         let total_frames = at_device_rate.len();
         let buffer_frames = unsafe { self.client.GetBufferSize() }
-            .map_err(|e| AudioError::Wasapi(format!("GetBufferSize: {e:?}")))? as usize;
+            .map_err(|e| AudioError::Wasapi(format!("GetBufferSize: {e:?}")))?
+            as usize;
         if buffer_frames == 0 {
             return Err(AudioError::Wasapi("zero render buffer".into()));
         }

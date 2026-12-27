@@ -55,13 +55,17 @@ pub fn bgra_to_nv12(
             align2(height)
         ));
     }
-    if out_width % 2 != 0 || out_height % 2 != 0 {
+    if !out_width.is_multiple_of(2) || !out_height.is_multiple_of(2) {
         return Err(format!(
             "NV12 output dimensions must be even, got {}x{}",
             out_width, out_height
         ));
     }
-    let stride = if src_stride == 0 { width * 4 } else { src_stride } as usize;
+    let stride = if src_stride == 0 {
+        width * 4
+    } else {
+        src_stride
+    } as usize;
     let row_bytes = (width as usize)
         .checked_mul(4)
         .ok_or_else(|| "BGRA row byte overflow".to_string())?;
@@ -159,12 +163,16 @@ pub fn repack_nv12(
     out_width: u32,
     out_height: u32,
 ) -> Result<Nv12Frame, String> {
-    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(format!(
             "NV12 source must have non-zero even dimensions, got {width}x{height}"
         ));
     }
-    if out_width < width || out_height < height || out_width % 2 != 0 || out_height % 2 != 0 {
+    if out_width < width
+        || out_height < height
+        || !out_width.is_multiple_of(2)
+        || !out_height.is_multiple_of(2)
+    {
         return Err(format!(
             "invalid NV12 output dimensions {out_width}x{out_height} for source {width}x{height}"
         ));

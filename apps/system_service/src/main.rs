@@ -410,9 +410,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String
                     Some("auto") => StartupType::Auto,
                     Some("demand") => StartupType::Demand,
                     Some("disabled") => StartupType::Disabled,
-                    Some(value) => return Err(format!(
+                    Some(value) => {
+                        return Err(format!(
                         "--startup-type: invalid value '{value}' (expected auto|demand|disabled)"
-                    )),
+                    ))
+                    }
                     None => return Err("--startup-type requires auto|demand|disabled".into()),
                 };
             }

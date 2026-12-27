@@ -1,4 +1,4 @@
-﻿//! DXGI Desktop Duplication capture (`IDXGIOutput1::DuplicateOutput` +
+//! DXGI Desktop Duplication capture (`IDXGIOutput1::DuplicateOutput` +
 //! `IDXGIOutputDuplication::AcquireNextFrame`) with a D3D11 staging texture
 //! readback into a tightly packed BGRA8 buffer, dirty-rect / move-rect
 //! metadata and cursor position.
@@ -13,14 +13,15 @@ use crate::{
     MoveRect, Rect,
 };
 use windows::core::{Interface, HRESULT};
+use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_9_3,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -29,7 +30,6 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
     DXGI_ERROR_MORE_DATA, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
 };
-use windows::Win32::Foundation::{HMODULE, RECT};
 
 /// Hard cap on metadata copied per frame (dirty + move rects). Protects
 /// against an adversarial/buggy driver requesting unbounded allocation.
@@ -59,10 +59,7 @@ pub fn probe_dxgi() -> DxgiProbe {
     let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
         Ok(f) => f,
         Err(e) => {
-            probe.note = format!(
-                "CreateDXGIFactory1 failed (hr={})",
-                hr_hex(e.code())
-            );
+            probe.note = format!("CreateDXGIFactory1 failed (hr={})", hr_hex(e.code()));
             return probe;
         }
     };
@@ -126,10 +123,7 @@ impl DxgiCapture {
         if monitors.is_empty() {
             return Err(CaptureError::NoDisplay);
         }
-        let monitor_index = monitors
-            .iter()
-            .position(|m| m.primary)
-            .unwrap_or(0);
+        let monitor_index = monitors.iter().position(|m| m.primary).unwrap_or(0);
         let wanted_name = monitors[monitor_index].device_name.clone();
         let probe = probe_dxgi();
         if !probe.desktop_duplication_supported {
@@ -197,7 +191,7 @@ impl DxgiCapture {
 
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
-        let first_err = match unsafe {
+        let first_err = unsafe {
             D3D11CreateDevice(
                 &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
@@ -209,10 +203,8 @@ impl DxgiCapture {
                 None,
                 Some(&mut context),
             )
-        } {
-            Ok(()) => None,
-            Err(e) => Some(e),
-        };
+        }
+        .err();
         let (device, context) = if let (Some(d), Some(c)) = (device.clone(), context.clone()) {
             (d, c)
         } else {
@@ -242,7 +234,9 @@ impl DxgiCapture {
                             .as_ref()
                             .map(|e| hr_hex(e.code()))
                             .unwrap_or_else(|| "none".into()),
-                        unsafe { adapter.GetDesc1() }.map(|d| wide_to_string(&d.Description)).ok(),
+                        unsafe { adapter.GetDesc1() }
+                            .map(|d| wide_to_string(&d.Description))
+                            .ok(),
                         hr_hex(e2.code())
                     )));
                 }
@@ -283,7 +277,10 @@ impl DxgiCapture {
         probe_dxgi()
     }
 
-    fn ensure_staging(&mut self, desc: &windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC) -> Result<(), CaptureError> {
+    fn ensure_staging(
+        &mut self,
+        desc: &windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC,
+    ) -> Result<(), CaptureError> {
         let need_new = match &self.staging {
             Some(s) => s.width != desc.Width || s.height != desc.Height || s.format != desc.Format,
             None => true,
@@ -307,11 +304,18 @@ impl DxgiCapture {
             MiscFlags: 0,
         };
         let mut staging: Option<ID3D11Texture2D> = None;
-        unsafe { self.device.CreateTexture2D(&sdesc, None, Some(&mut staging)) }.map_err(|e| {
+        unsafe {
+            self.device
+                .CreateTexture2D(&sdesc, None, Some(&mut staging))
+        }
+        .map_err(|e| {
             CaptureError::Hardware(format!(
                 "ID3D11Device::CreateTexture2D(staging {}x{} fmt={:?}) failed hr={} at \
                  crates/capture/src/dxgi.rs::ensure_staging",
-                desc.Width, desc.Height, desc.Format, hr_hex(e.code())
+                desc.Width,
+                desc.Height,
+                desc.Format,
+                hr_hex(e.code())
             ))
         })?;
         self.staging = Some(StagingTexture {
@@ -323,7 +327,11 @@ impl DxgiCapture {
         Ok(())
     }
 
-    fn copy_resource(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, resource: &IDXGIResource) -> Result<CapturedFrame, CaptureError> {
+    fn copy_resource(
+        &mut self,
+        info: &DXGI_OUTDUPL_FRAME_INFO,
+        resource: &IDXGIResource,
+    ) -> Result<CapturedFrame, CaptureError> {
         let texture: ID3D11Texture2D = resource.cast().map_err(|e| {
             CaptureError::Hardware(format!(
                 "IDXGIResource -> ID3D11Texture2D cast failed hr={} at \
@@ -378,7 +386,11 @@ impl DxgiCapture {
         let mut pixels = vec![0u8; total];
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { self.context.Map(&dst, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.map_err(|e| {
+        unsafe {
+            self.context
+                .Map(&dst, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .map_err(|e| {
             CaptureError::Hardware(format!(
                 "ID3D11DeviceContext::Map(staging) failed hr={} at \
                  crates/capture/src/dxgi.rs::copy_resource",
@@ -407,7 +419,8 @@ impl DxgiCapture {
             if src_len > isize::MAX as usize {
                 return Err(CaptureError::Other("mapped size exceeds isize".into()));
             }
-            let src_slice = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, src_len) };
+            let src_slice =
+                unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, src_len) };
             for row in 0..height as usize {
                 let s = row * pitch;
                 let d = row * row_bytes;
@@ -456,7 +469,10 @@ impl FrameCapture for DxgiCapture {
     fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CapturedFrame, CaptureError> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        match unsafe { self.duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) } {
+        match unsafe {
+            self.duplication
+                .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
+        } {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Err(CaptureError::Timeout),
             Err(e) => {
@@ -505,14 +521,12 @@ fn collect_metadata(
     let mut dirty_buf: Vec<RECT> = Vec::with_capacity(256);
     let mut dirty_required: u32 = 0;
     loop {
-        let cap_bytes = dirty_buf.capacity().saturating_mul(core::mem::size_of::<RECT>());
+        let cap_bytes = dirty_buf
+            .capacity()
+            .saturating_mul(core::mem::size_of::<RECT>());
         let cap_bytes = cap_bytes.min(u32::MAX as usize) as u32;
         let res = unsafe {
-            duplication.GetFrameDirtyRects(
-                cap_bytes,
-                dirty_buf.as_mut_ptr(),
-                &mut dirty_required,
-            )
+            duplication.GetFrameDirtyRects(cap_bytes, dirty_buf.as_mut_ptr(), &mut dirty_required)
         };
         match res {
             Ok(()) => {
@@ -565,11 +579,7 @@ fn collect_metadata(
             .saturating_mul(core::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>());
         let cap_bytes = cap_bytes.min(u32::MAX as usize) as u32;
         let res = unsafe {
-            duplication.GetFrameMoveRects(
-                cap_bytes,
-                move_buf.as_mut_ptr(),
-                &mut move_required,
-            )
+            duplication.GetFrameMoveRects(cap_bytes, move_buf.as_mut_ptr(), &mut move_required)
         };
         match res {
             Ok(()) => {
@@ -683,4 +693,3 @@ mod tests {
         assert!(last_timeout, "expected a timeout or frame");
     }
 }
-

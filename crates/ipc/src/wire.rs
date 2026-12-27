@@ -115,8 +115,7 @@ fn parse_header(bytes: &[u8]) -> Result<(u8, u32, &[u8]), IpcError> {
         return Err(wire_err("non-zero reserved flags"));
     }
     let request_id = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let payload_len =
-        u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let payload_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
     if payload_len > MAX_WIRE_PAYLOAD {
         return Err(wire_err("payload exceeds wire cap"));
     }
@@ -445,7 +444,11 @@ mod tests {
     #[test]
     fn bounded_reader_roundtrips_all_scalar_types() {
         let mut w = Writer::new();
-        w.u8(0xAB).bool(true).u16(0x1234).u32(0xDEAD_BEEF).u64(0x0123_4567_89AB_CDEF);
+        w.u8(0xAB)
+            .bool(true)
+            .u16(0x1234)
+            .u32(0xDEAD_BEEF)
+            .u64(0x0123_4567_89AB_CDEF);
         assert!(w.string("agent-0.1.0"));
         let bytes = w.into_vec();
 

@@ -24,12 +24,12 @@
 //! CLI:
 //! * `privileged_helper --check`               print elevation status
 //! * `privileged_helper --serve [--pipe-suffix <name>] [--audit-log <path>]`
-//!                                             run the typed IPC server
+//!   run the typed IPC server
 //! * `privileged_helper --status [--pipe-suffix <name>]`
-//!                                             query a running helper
+//!   query a running helper
 //! * `privileged_helper --service-state [--pipe-suffix <name>]`
-//!                                             read-only SCM query for the
-//!                                             DeskOmega system service
+//!   read-only SCM query for the
+//!   DeskOmega system service
 //! * `privileged_helper --help` / `--version`
 
 #![allow(non_snake_case)]
@@ -105,7 +105,11 @@ extern "system" {
 
 #[link(name = "advapi32")]
 extern "system" {
-    fn OpenProcessToken(process_handle: isize, desired_access: u32, token_handle: *mut isize) -> i32;
+    fn OpenProcessToken(
+        process_handle: isize,
+        desired_access: u32,
+        token_handle: *mut isize,
+    ) -> i32;
     fn GetTokenInformation(
         token_handle: isize,
         token_information_class: u32,
@@ -183,17 +187,25 @@ struct ServiceStateInfo {
 
 /// Read-only SCM query for an allow-listed DeskOmega service selector.
 fn query_service_state(selector: u8) -> Result<ServiceStateInfo, (WireStatus, String)> {
-    let name = service_name_for_selector(selector)
-        .ok_or((WireStatus::BadRequest, "unknown service selector".to_string()))?;
+    let name = service_name_for_selector(selector).ok_or((
+        WireStatus::BadRequest,
+        "unknown service selector".to_string(),
+    ))?;
     let wide = wide_null(name);
     unsafe {
         let scm = OpenSCManagerW(core::ptr::null(), core::ptr::null(), SC_MANAGER_CONNECT);
         if scm == 0 {
             let code = GetLastError();
             return Err(if code == ERROR_ACCESS_DENIED {
-                (WireStatus::Denied, format!("OpenSCManagerW access denied (win32 error {code})"))
+                (
+                    WireStatus::Denied,
+                    format!("OpenSCManagerW access denied (win32 error {code})"),
+                )
             } else {
-                (WireStatus::Internal, format!("OpenSCManagerW failed (win32 error {code})"))
+                (
+                    WireStatus::Internal,
+                    format!("OpenSCManagerW failed (win32 error {code})"),
+                )
             });
         }
         let service = OpenServiceW(scm, wide.as_ptr(), SERVICE_QUERY_STATUS);
@@ -263,7 +275,10 @@ fn query_service_state(selector: u8) -> Result<ServiceStateInfo, (WireStatus, St
 // Typed payloads
 // ---------------------------------------------------------------------------
 
-fn encode_status_payload(elevated: Option<bool>, session_id: u32) -> Result<Vec<u8>, ipc::IpcError> {
+fn encode_status_payload(
+    elevated: Option<bool>,
+    session_id: u32,
+) -> Result<Vec<u8>, ipc::IpcError> {
     let mut w = Writer::new();
     w.u16(HELPER_PROTOCOL_VERSION)
         .u8(match elevated {
@@ -359,7 +374,10 @@ fn handle_connection(
     let peer = match conn.peer_identity() {
         Ok(p) => p,
         Err(e) => {
-            audit.record("ipc.peer_identity_failed", &[("error", e.to_string().as_str())]);
+            audit.record(
+                "ipc.peer_identity_failed",
+                &[("error", e.to_string().as_str())],
+            );
             return;
         }
     };
@@ -431,19 +449,22 @@ fn handle_connection(
     let (status, payload) = match req.op {
         hop::STATUS => {
             if !req.payload.is_empty() {
-                (
-                    WireStatus::BadRequest,
-                    b"status takes no payload".to_vec(),
-                )
+                (WireStatus::BadRequest, b"status takes no payload".to_vec())
             } else {
                 match encode_status_payload(elevated, ipc::current_session_id()) {
                     Ok(p) => (WireStatus::Ok, p),
-                    Err(e) => (WireStatus::Internal, format!("encode failed: {e}").into_bytes()),
+                    Err(e) => (
+                        WireStatus::Internal,
+                        format!("encode failed: {e}").into_bytes(),
+                    ),
                 }
             }
         }
         hop::QUERY_SERVICE => match decode_selector(&req.payload) {
-            Err(e) => (WireStatus::BadRequest, format!("bad selector: {e}").into_bytes()),
+            Err(e) => (
+                WireStatus::BadRequest,
+                format!("bad selector: {e}").into_bytes(),
+            ),
             Ok(selector) => match query_service_state(selector) {
                 Ok(info) => (WireStatus::Ok, encode_service_state_payload(&info)),
                 Err((status, msg)) => (status, msg.into_bytes()),
@@ -493,7 +514,10 @@ fn run_serve(pipe_suffix: &str, audit_log: Option<&PathBuf>) -> i32 {
         Some(path) => match AuditLog::stderr_and_file(path) {
             Ok(a) => a,
             Err(e) => {
-                eprintln!("[privileged_helper] cannot open audit log {}: {e}", path.display());
+                eprintln!(
+                    "[privileged_helper] cannot open audit log {}: {e}",
+                    path.display()
+                );
                 return 1;
             }
         },
@@ -523,7 +547,9 @@ fn run_serve(pipe_suffix: &str, audit_log: Option<&PathBuf>) -> i32 {
     let elevated = is_process_elevated();
     let sid = ipc::current_user_sid_string().unwrap_or_else(|_| "unknown".into());
     let session = ipc::current_session_id();
-    let active_dacl = server.active_dacl_sddl().unwrap_or_else(|_| server.sddl().to_string());
+    let active_dacl = server
+        .active_dacl_sddl()
+        .unwrap_or_else(|_| server.sddl().to_string());
     eprintln!("[privileged_helper] typed IPC server listening on {name}");
     eprintln!("[privileged_helper] requested SDDL: {}", server.sddl());
     eprintln!("[privileged_helper] active DACL:    {active_dacl}");
@@ -566,12 +592,9 @@ fn run_serve(pipe_suffix: &str, audit_log: Option<&PathBuf>) -> i32 {
 // Client
 // ---------------------------------------------------------------------------
 
-fn helper_call(
-    pipe_suffix: &str,
-    op: u8,
-    payload: &[u8],
-) -> Result<WireResponse, String> {
-    let name = ipc::session_pipe_name(pipe_suffix).map_err(|e| format!("invalid pipe suffix: {e}"))?;
+fn helper_call(pipe_suffix: &str, op: u8, payload: &[u8]) -> Result<WireResponse, String> {
+    let name =
+        ipc::session_pipe_name(pipe_suffix).map_err(|e| format!("invalid pipe suffix: {e}"))?;
     let mut conn = PipeConnection::connect(&name, 1500)
         .map_err(|e| format!("helper pipe {name} not reachable: {e}"))?;
     let _server = conn
@@ -581,7 +604,10 @@ fn helper_call(
     let resp = wire::recv_response(&mut conn).map_err(|e| format!("read failed: {e}"))?;
     if resp.status != WireStatus::Ok {
         let detail = String::from_utf8_lossy(&resp.payload);
-        return Err(format!("helper rejected request: {} ({detail})", resp.status.as_str()));
+        return Err(format!(
+            "helper rejected request: {} ({detail})",
+            resp.status.as_str()
+        ));
     }
     Ok(resp)
 }
@@ -673,7 +699,9 @@ enum Mode {
     Version,
 }
 
-fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<(Mode, String, Option<PathBuf>), String> {
+fn parse_args<I: IntoIterator<Item = String>>(
+    args: I,
+) -> Result<(Mode, String, Option<PathBuf>), String> {
     let mut mode = Mode::Notice;
     let mut pipe_suffix = "helper".to_string();
     let mut audit_log = None;
@@ -786,7 +814,10 @@ mod tests {
     #[test]
     fn cli_parses_modes_and_rejects_bad_args() {
         assert_eq!(parse_args(Vec::new()).unwrap().0, Mode::Notice);
-        assert_eq!(parse_args(vec!["--check".to_string()]).unwrap().0, Mode::Check);
+        assert_eq!(
+            parse_args(vec!["--check".to_string()]).unwrap().0,
+            Mode::Check
+        );
         let (mode, suffix, audit) = parse_args(vec![
             "--serve".into(),
             "--pipe-suffix".into(),

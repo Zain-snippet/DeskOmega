@@ -15,8 +15,7 @@
 use crate::error::ProtocolError;
 use crate::framing::{decode_frame, encode_frame, FrameHeader};
 use crate::messages::{
-    AudioHeader, Message, VideoHeader, MAX_AUDIO_PAYLOAD, MAX_MEDIA_DATAGRAM,
-    MAX_VIDEO_FRAME_BYTES,
+    AudioHeader, Message, VideoHeader, MAX_AUDIO_PAYLOAD, MAX_MEDIA_DATAGRAM, MAX_VIDEO_FRAME_BYTES,
 };
 
 /// Maximum raw encoded bytes carried in one QUIC DATAGRAM. Keeps the whole
@@ -273,7 +272,9 @@ mod tests {
         };
         assert!(encode_video_datagram(0, &ok_header, &too_big).is_err());
         assert!(fragment_video_frame(0, 1, 0, true, 0, &[]).is_err());
-        assert!(fragment_video_frame(0, 1, 0, true, 0, &vec![0u8; MAX_VIDEO_FRAME_BYTES + 1]).is_err());
+        assert!(
+            fragment_video_frame(0, 1, 0, true, 0, &vec![0u8; MAX_VIDEO_FRAME_BYTES + 1]).is_err()
+        );
     }
 
     #[test]
@@ -288,7 +289,10 @@ mod tests {
             timestamp_us: 1,
         };
         let dg = encode_video_datagram(3, &header, b"hello").unwrap();
-        assert!(decode_video_datagram(&dg[..dg.len() - 1]).is_ok(), "shorter payload is still a valid fragment");
+        assert!(
+            decode_video_datagram(&dg[..dg.len() - 1]).is_ok(),
+            "shorter payload is still a valid fragment"
+        );
         assert!(decode_video_datagram(&dg[..20]).is_err());
         // Corrupting msg_type inside the protocol frame must fail.
         let mut bad = dg.clone();

@@ -137,9 +137,7 @@ impl SessionGrant {
     pub fn from_message(message: &Message) -> Result<Self, SecurityError> {
         match message {
             Message::SessionGrant(p) => Self::new(p.clone()),
-            _ => Err(SecurityError::InvalidGrant(
-                "expected SessionGrant message",
-            )),
+            _ => Err(SecurityError::InvalidGrant("expected SessionGrant message")),
         }
     }
 }
@@ -147,7 +145,7 @@ impl SessionGrant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::{encode_frame, decode_frame};
+    use protocol::{decode_frame, encode_frame};
 
     const SID: [u8; 16] = [0xAB; 16];
 
@@ -164,12 +162,8 @@ mod tests {
             9,
         );
         assert!(g.is_valid(150));
-        assert!(g
-            .require(150, 9, Capability::ScreenView)
-            .is_ok());
-        assert!(g
-            .require(150, 9, Capability::KeyboardInput)
-            .is_ok());
+        assert!(g.require(150, 9, Capability::ScreenView).is_ok());
+        assert!(g.require(150, 9, Capability::KeyboardInput).is_ok());
     }
 
     #[test]
@@ -216,11 +210,7 @@ mod tests {
     fn admin_and_tunnel_are_independent() {
         let g = grant(Permissions::SCREEN_VIEW, 100, 200, 1);
         assert!(g
-            .authorize(
-                150,
-                1,
-                &[Capability::ScreenView, Capability::TcpTunnel]
-            )
+            .authorize(150, 1, &[Capability::ScreenView, Capability::TcpTunnel])
             .is_err());
         let g2 = grant(
             Permissions::SCREEN_VIEW | Permissions::TCP_TUNNEL,
@@ -229,11 +219,7 @@ mod tests {
             1,
         );
         assert!(g2
-            .authorize(
-                150,
-                1,
-                &[Capability::ScreenView, Capability::TcpTunnel]
-            )
+            .authorize(150, 1, &[Capability::ScreenView, Capability::TcpTunnel])
             .is_ok());
     }
 
@@ -352,7 +338,10 @@ mod tests {
         ];
         for (bit, granted) in all {
             let g = grant(bit, 100, 200, 3);
-            assert!(g.require(150, 3, granted).is_ok(), "{granted} should be allowed");
+            assert!(
+                g.require(150, 3, granted).is_ok(),
+                "{granted} should be allowed"
+            );
             for (_, other) in all {
                 if other == granted {
                     continue;
@@ -369,17 +358,26 @@ mod tests {
                 );
                 assert_eq!(
                     g.require(150, 4, other),
-                    Err(SecurityError::EpochMismatch { expected: 3, actual: 4 })
+                    Err(SecurityError::EpochMismatch {
+                        expected: 3,
+                        actual: 4
+                    })
                 );
             }
             // Expiry boundary applies to the granted capability too.
             assert_eq!(
                 g.require(200, 3, granted),
-                Err(SecurityError::GrantExpired { now_ms: 200, expires_at_ms: 200 })
+                Err(SecurityError::GrantExpired {
+                    now_ms: 200,
+                    expires_at_ms: 200
+                })
             );
             assert_eq!(
                 g.require(99, 3, granted),
-                Err(SecurityError::GrantNotYetValid { now_ms: 99, issued_at_ms: 100 })
+                Err(SecurityError::GrantNotYetValid {
+                    now_ms: 99,
+                    issued_at_ms: 100
+                })
             );
             // A zero-permission grant cannot even be constructed (so a
             // PermissionUpdate revoking to 0 can never be mistaken for a

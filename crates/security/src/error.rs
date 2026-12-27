@@ -76,7 +76,10 @@ impl fmt::Display for SecurityError {
                 issued_at_ms,
             } => write!(f, "grant not valid until {issued_at_ms}ms (now {now_ms}ms)"),
             SecurityError::EpochMismatch { expected, actual } => {
-                write!(f, "session epoch mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "session epoch mismatch: expected {expected}, got {actual}"
+                )
             }
             SecurityError::PermissionDenied(cap) => write!(f, "permission denied: {cap}"),
             SecurityError::InvalidGrant(s) => write!(f, "invalid grant: {s}"),

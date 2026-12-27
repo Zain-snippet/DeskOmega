@@ -17,6 +17,7 @@
 //!       held keys are released immediately, clients receive
 //!       `PermissionUpdate{permissions: 0}`, further input is rejected, and
 //!       screen viewing continues.
+//!
 //!   By default the input sink is a dry-run logger. Pass `--allow-input` to use
 //!   the real Win32 `SendInput` sink (still fully grant-gated); add
 //!   `--dry-run-input` to grant input permission while keeping the dry-run
@@ -36,8 +37,8 @@ use encoder::{Codec, MftEncoder, RawFrame, VideoEncoder};
 use file_transfer::{FileManifest, FileSender, TransferQuota, TransferReceiver, MAX_CHUNK_SIZE};
 use input::{InputDispatcher, InputError, InputSink, Win32InputSink};
 use ipc::service::{
-    self, AgentRegistration, Heartbeat, Registered, ServiceRequest, HeartbeatAck,
-    CAP_CONTROL_PIPE, CAP_LIVE_INPUT, CAP_VIDEO,
+    self, AgentRegistration, Heartbeat, HeartbeatAck, Registered, ServiceRequest, CAP_CONTROL_PIPE,
+    CAP_LIVE_INPUT, CAP_VIDEO,
 };
 use ipc::wire::WireStatus;
 use networking::{CertPin, QuicServer};
@@ -259,7 +260,9 @@ impl InputSink for AgentSink {
             AgentSink::Live(sink) => {
                 let result = sink.mouse_button(button, down);
                 if result.is_ok() {
-                    eprintln!("[agent] live mouse button={button} down={down} (SendInput accepted)");
+                    eprintln!(
+                        "[agent] live mouse button={button} down={down} (SendInput accepted)"
+                    );
                 }
                 result
             }
@@ -325,7 +328,12 @@ async fn feature_request(
     msg: &Message,
     what: &str,
 ) -> Result<Message, String> {
-    match tokio::time::timeout(Duration::from_secs(15), networking::request(conn, epoch, msg)).await {
+    match tokio::time::timeout(
+        Duration::from_secs(15),
+        networking::request(conn, epoch, msg),
+    )
+    .await
+    {
         Ok(Ok((_, reply))) => Ok(reply),
         Ok(Err(e)) => Err(format!("{what} request failed: {e}")),
         Err(_) => Err(format!("{what} timed out after 15s")),
@@ -344,13 +352,18 @@ fn expect_file_result(reply: Message, transfer_id: u32, what: &str) -> Result<St
             ok: false,
             detail,
         } => Err(format!("{what} rejected (transfer_id={tid}): {detail}")),
-        Message::FileResult { transfer_id: tid, .. } => {
-            Err(format!("{what}: reply transfer_id {tid} does not match {transfer_id}"))
-        }
-        Message::Goodbye { reason } => {
-            Err(format!("{what} rejected by viewer (Goodbye reason={reason})"))
-        }
-        other => Err(format!("{what}: unexpected reply type {}", other.type_code())),
+        Message::FileResult {
+            transfer_id: tid, ..
+        } => Err(format!(
+            "{what}: reply transfer_id {tid} does not match {transfer_id}"
+        )),
+        Message::Goodbye { reason } => Err(format!(
+            "{what} rejected by viewer (Goodbye reason={reason})"
+        )),
+        other => Err(format!(
+            "{what}: unexpected reply type {}",
+            other.type_code()
+        )),
     }
 }
 
@@ -483,11 +496,15 @@ fn goodbye_reason(err: &InputError) -> u16 {
         InputError::EpochMismatch { .. } => GOODBYE_EPOCH,
         InputError::StaleSequence { .. } => GOODBYE_STALE_SEQ,
         InputError::UnsupportedMessage(_) => GOODBYE_UNSUPPORTED,
-        InputError::SendFailed(_) | InputError::Sink(_) | InputError::ClipboardError(_) => GOODBYE_UNSUPPORTED,
+        InputError::SendFailed(_) | InputError::Sink(_) | InputError::ClipboardError(_) => {
+            GOODBYE_UNSUPPORTED
+        }
     }
 }
 
-async fn accept_with_timeout(conn: &Connection) -> Result<(quinn::SendStream, u64, Message), String> {
+async fn accept_with_timeout(
+    conn: &Connection,
+) -> Result<(quinn::SendStream, u64, Message), String> {
     tokio::time::timeout(HANDSHAKE_TIMEOUT, networking::accept_message(conn))
         .await
         .map_err(|_| "timed out waiting for client message".to_string())?
@@ -782,7 +799,10 @@ fn run_video_worker(
     let mut encoder = match MftEncoder::new(codec) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("[agent] video worker: no {} encoder available: {e}", codec.as_str());
+            eprintln!(
+                "[agent] video worker: no {} encoder available: {e}",
+                codec.as_str()
+            );
             return;
         }
     };
@@ -876,7 +896,7 @@ fn run_video_worker(
             Ok(fragments) => {
                 prev_id = frame_id;
                 sent_frames += 1;
-                if sent_frames <= 3 || sent_frames % 60 == 0 {
+                if sent_frames <= 3 || sent_frames.is_multiple_of(60) {
                     eprintln!(
                         "[agent] video frame {} codec={} key={} bytes={} fragments={} encoded={}x{} captured={}x{}",
                         frame_id,
@@ -902,9 +922,7 @@ fn run_video_worker(
             }
         }
     }
-    eprintln!(
-        "[agent] video worker stopped: sent_frames={sent_frames} send_errors={send_errors}"
-    );
+    eprintln!("[agent] video worker stopped: sent_frames={sent_frames} send_errors={send_errors}");
 }
 
 fn audit_record_tunnel_bind(audit: &AuditLog, epoch: u64, listen: &str, reason: &str) {
@@ -1008,9 +1026,14 @@ async fn run_printer_worker(
             )
             .await;
             match reply {
-                Ok(Ok((_, Message::PrintJobResult { job_id: rid, ok: true, .. })))
-                    if rid == job_id =>
-                {
+                Ok(Ok((
+                    _,
+                    Message::PrintJobResult {
+                        job_id: rid,
+                        ok: true,
+                        ..
+                    },
+                ))) if rid == job_id => {
                     match virtual_printer::mark_processed(&spool_dir, &path) {
                         Ok(moved) => eprintln!(
                             "[agent] printer job {job_id} '{}' redirected ({} bytes) -> {}",
@@ -1035,7 +1058,12 @@ async fn run_printer_worker(
                     );
                     attempted.insert(key);
                 }
-                Ok(Ok((_, Message::PrintJobResult { ok: false, detail, .. }))) => {
+                Ok(Ok((
+                    _,
+                    Message::PrintJobResult {
+                        ok: false, detail, ..
+                    },
+                ))) => {
                     eprintln!(
                         "[agent] printer job {job_id} '{}' rejected by viewer: {detail}",
                         job.name
@@ -1121,8 +1149,7 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     let (grant, client_device_id, auth_method) = match handshake(&conn, &policy).await {
         Ok(v) => v,
         Err(e) => {
-            eprintln!(
-        "[agent] handshake with {remote} failed: {e}");
+            eprintln!("[agent] handshake with {remote} failed: {e}");
             let reason: String = e.chars().take(200).collect();
             let remote_s = remote.to_string();
             policy.audit.record(
@@ -1164,13 +1191,19 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
             tokio::spawn(async move {
                 for text in chat_msgs {
                     let now = unix_ms();
-                    if let Err(e) = dispatch_chat_text(&chat_grant, now, epoch, 0, &text, &chat_audit) {
+                    if let Err(e) =
+                        dispatch_chat_text(&chat_grant, now, epoch, 0, &text, &chat_audit)
+                    {
                         eprintln!("[agent] outbound chat blocked locally: {e}");
                         break;
                     }
                     match tokio::time::timeout(
                         Duration::from_secs(30),
-                        networking::request(&chat_conn, epoch, &Message::ChatText { text: text.clone() }),
+                        networking::request(
+                            &chat_conn,
+                            epoch,
+                            &Message::ChatText { text: text.clone() },
+                        ),
                     )
                     .await
                     {
@@ -1216,7 +1249,9 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
             let audit2 = policy.audit.clone();
             let monitor = clipboard_monitor.clone();
             let echo = clipboard_echo.clone();
-            eprintln!("[agent] clipboard sync enabled (polls local clipboard, grant allows Clipboard)");
+            eprintln!(
+                "[agent] clipboard sync enabled (polls local clipboard, grant allows Clipboard)"
+            );
             Some(tokio::spawn(async move {
                 // Record the current clipboard as the baseline so connecting
                 // does not immediately overwrite the remote clipboard.
@@ -1347,7 +1382,9 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                         Ok(v) => v,
                         Err(_) => break,
                     };
-                    match send_file_to_viewer(&f_conn, epoch, &f_grant, &f_audit, transfer_id, path).await {
+                    match send_file_to_viewer(&f_conn, epoch, &f_grant, &f_audit, transfer_id, path)
+                        .await
+                    {
                         Ok(summary) => eprintln!("[agent] outbound file {summary}"),
                         Err(e) => {
                             let epoch_s = epoch.to_string();
@@ -1470,9 +1507,7 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                         }
                     }
                     Err(_) => {
-                        eprintln!(
-                            "[agent] tunnel {tunnel_id} request timed out; closing"
-                        );
+                        eprintln!("[agent] tunnel {tunnel_id} request timed out; closing");
                         pump_hub.abort_local(epoch, tunnel_id, "request timeout");
                     }
                 }
@@ -1551,14 +1586,17 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 }
                 Err(e) => {
                     let reason = e.to_string();
-                    audit_record_tunnel_bind(&policy.audit, epoch, &listen_addr.to_string(), &reason);
+                    audit_record_tunnel_bind(
+                        &policy.audit,
+                        epoch,
+                        &listen_addr.to_string(),
+                        &reason,
+                    );
                     eprintln!("[agent] tunnel listener bind {listen_addr} failed: {reason}");
                 }
             }
         } else {
-            eprintln!(
-                "[agent] tunnel listener not started: grant lacks TcpTunnel capability"
-            );
+            eprintln!("[agent] tunnel listener not started: grant lacks TcpTunnel capability");
         }
     }
 
@@ -1593,7 +1631,12 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     let mut file_quota = TransferQuota::default();
     loop {
         enum ControlEvent {
-            Message(Result<(quinn::SendStream, quinn::RecvStream, u64, Message), networking::NetworkingError>),
+            Message(
+                Result<
+                    (quinn::SendStream, quinn::RecvStream, u64, Message),
+                    networking::NetworkingError,
+                >,
+            ),
             Revoked,
             ReleaseKeys,
         }
@@ -2102,38 +2145,30 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 tunnel_id,
                 ref host,
                 port,
-            } => {
-                match tunnel_hub
-                    .open(epoch, &grant, tunnel_id, host, port)
-                    .await
-                {
-                    Ok(()) => {
-                        eprintln!("[agent] tunnel {tunnel_id} opened to {host}:{port}");
-                        reply = Message::Heartbeat { seq: 0 };
-                        close = false;
-                    }
-                    Err(tunnel::TunnelError::Security(ref e)) => {
-                        let reason = e.to_string();
-                        eprintln!("[agent] tunnel {tunnel_id} denied: {reason}");
-                        reply = Message::Goodbye {
-                            reason: goodbye_reason_security(e),
-                        };
-                        close = true;
-                    }
-                    Err(e) => {
-                        eprintln!("[agent] tunnel {tunnel_id} open failed: {e}");
-                        reply = Message::TcpTunnelClose { tunnel_id };
-                        close = false;
-                    }
+            } => match tunnel_hub.open(epoch, &grant, tunnel_id, host, port).await {
+                Ok(()) => {
+                    eprintln!("[agent] tunnel {tunnel_id} opened to {host}:{port}");
+                    reply = Message::Heartbeat { seq: 0 };
+                    close = false;
                 }
-            }
+                Err(tunnel::TunnelError::Security(ref e)) => {
+                    let reason = e.to_string();
+                    eprintln!("[agent] tunnel {tunnel_id} denied: {reason}");
+                    reply = Message::Goodbye {
+                        reason: goodbye_reason_security(e),
+                    };
+                    close = true;
+                }
+                Err(e) => {
+                    eprintln!("[agent] tunnel {tunnel_id} open failed: {e}");
+                    reply = Message::TcpTunnelClose { tunnel_id };
+                    close = false;
+                }
+            },
             Message::TcpTunnelData {
                 tunnel_id,
                 ref data,
-            } => match tunnel_hub
-                .handle_data(epoch, &grant, tunnel_id, data)
-                .await
-            {
+            } => match tunnel_hub.handle_data(epoch, &grant, tunnel_id, data).await {
                 Ok(()) => {
                     reply = Message::Heartbeat { seq: 0 };
                     close = false;
@@ -2235,9 +2270,7 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
             ],
         );
     }
-    eprintln!(
-        "[agent] connection from {remote} closed (client={client_device_id})"
-    );
+    eprintln!("[agent] connection from {remote} closed (client={client_device_id})");
 }
 
 fn print_probe() {
@@ -2333,9 +2366,7 @@ fn print_probe() {
     }
 }
 
-fn spawn_control_pipe(
-    signals: Arc<ControlSignals>,
-) -> Result<std::thread::JoinHandle<()>, String> {
+fn spawn_control_pipe(signals: Arc<ControlSignals>) -> Result<std::thread::JoinHandle<()>, String> {
     let name = ipc::session_pipe_name("control").map_err(|e| e.to_string())?;
     let server = ipc::PipeServer::bind(&name).map_err(|e| e.to_string())?;
     eprintln!("[agent] ACL'd control pipe listening: {name}");
@@ -2427,7 +2458,11 @@ impl std::fmt::Display for ServiceCallError {
         match self {
             ServiceCallError::Unreachable(s) => write!(f, "service unreachable: {s}"),
             ServiceCallError::Rejected(status, detail) => {
-                write!(f, "service rejected request: {} ({detail})", status.as_str())
+                write!(
+                    f,
+                    "service rejected request: {} ({detail})",
+                    status.as_str()
+                )
             }
             ServiceCallError::Protocol(s) => write!(f, "service protocol error: {s}"),
         }
@@ -2455,10 +2490,7 @@ impl ServiceCallContext {
         }
     }
 
-    fn call(
-        &mut self,
-        req: &ServiceRequest,
-    ) -> Result<ipc::wire::WireResponse, ServiceCallError> {
+    fn call(&mut self, req: &ServiceRequest) -> Result<ipc::wire::WireResponse, ServiceCallError> {
         let mut conn = ipc::PipeConnection::connect(&self.pipe_name, SERVICE_CONNECT_TIMEOUT_MS)
             .map_err(|e| ServiceCallError::Unreachable(e.to_string()))?;
         // Verify the server end of the pipe is a legitimate service: either
@@ -2467,7 +2499,8 @@ impl ServiceCallContext {
         let server = conn
             .peer_identity()
             .map_err(|e| ServiceCallError::Protocol(format!("peer identity: {e}")))?;
-        let system_service = server.session_id == 0 && server.user_sid.eq_ignore_ascii_case("S-1-5-18");
+        let system_service =
+            server.session_id == 0 && server.user_sid.eq_ignore_ascii_case("S-1-5-18");
         let foreground_service = server.pid != self.own_pid
             && server.session_id == self.own_session
             && !self.own_user_sid.is_empty()
@@ -2771,8 +2804,7 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
             "--send-chat" => {
                 i += 1;
                 let value = args.get(i).ok_or("--send-chat requires message text")?;
-                make_chat_text(value)
-                    .map_err(|e| format!("invalid --send-chat message: {e}"))?;
+                make_chat_text(value).map_err(|e| format!("invalid --send-chat message: {e}"))?;
                 cfg.send_chat.push(value.clone());
             }
             "--clipboard-sync" => cfg.clipboard_sync = true,
@@ -2781,7 +2813,10 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
                 let value = args.get(i).ok_or("--send-file requires a file path")?;
                 let path = PathBuf::from(value);
                 if !path.is_file() {
-                    return Err(format!("--send-file '{}' is not an existing file", path.display()));
+                    return Err(format!(
+                        "--send-file '{}' is not an existing file",
+                        path.display()
+                    ));
                 }
                 cfg.send_files.push(path);
             }
@@ -2834,7 +2869,9 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
             }
             "--pair" => {
                 i += 1;
-                let value = args.get(i).ok_or("--pair requires a 64-hex viewer public key")?;
+                let value = args
+                    .get(i)
+                    .ok_or("--pair requires a 64-hex viewer public key")?;
                 let key = security::parse_hex_key::<32>(value).ok_or_else(|| {
                     "--pair expects a 64-hex-character Ed25519 public key".to_string()
                 })?;
@@ -2842,7 +2879,9 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
             }
             "--unpair" => {
                 i += 1;
-                let value = args.get(i).ok_or("--unpair requires a 64-hex viewer public key")?;
+                let value = args
+                    .get(i)
+                    .ok_or("--unpair requires a 64-hex viewer public key")?;
                 let key = security::parse_hex_key::<32>(value).ok_or_else(|| {
                     "--unpair expects a 64-hex-character Ed25519 public key".to_string()
                 })?;
@@ -2863,7 +2902,9 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
             }
             "--verify-update" => {
                 i += 1;
-                let value = args.get(i).ok_or("--verify-update requires a manifest file")?;
+                let value = args
+                    .get(i)
+                    .ok_or("--verify-update requires a manifest file")?;
                 cfg.verify_manifest = Some(PathBuf::from(value));
             }
             "--artifact-dir" => {
@@ -2873,7 +2914,9 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
             }
             "--publisher" => {
                 i += 1;
-                let value = args.get(i).ok_or("--publisher requires a 64-hex publisher public key")?;
+                let value = args
+                    .get(i)
+                    .ok_or("--publisher requires a 64-hex publisher public key")?;
                 let key = security::parse_hex_key::<32>(value).ok_or_else(|| {
                     "--publisher expects a 64-hex-character Ed25519 public key".to_string()
                 })?;
@@ -2888,7 +2931,9 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
                         b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
                     })
                 {
-                    return Err(format!("invalid --channel '{value}' (expected [a-z0-9_-]{{1,32}})"));
+                    return Err(format!(
+                        "invalid --channel '{value}' (expected [a-z0-9_-]{{1,32}})"
+                    ));
                 }
                 cfg.verify_channel = value.clone();
             }
@@ -2912,13 +2957,19 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
                     "auto" => None,
                     "h264" | "h.264" => Some(Codec::H264),
                     "hevc" | "h265" | "h.265" => Some(Codec::Hevc),
-                    other => return Err(format!("unsupported --codec '{other}' (use auto|h264|hevc)")),
+                    other => {
+                        return Err(format!(
+                            "unsupported --codec '{other}' (use auto|h264|hevc)"
+                        ))
+                    }
                 };
             }
             "--fps" => {
                 i += 1;
                 let value = args.get(i).ok_or("--fps requires a value")?;
-                let fps: u32 = value.parse().map_err(|e| format!("invalid --fps '{value}': {e}"))?;
+                let fps: u32 = value
+                    .parse()
+                    .map_err(|e| format!("invalid --fps '{value}': {e}"))?;
                 if !(1..=120).contains(&fps) {
                     return Err("--fps must be in 1..=120".into());
                 }
@@ -3011,14 +3062,12 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
     }
     if cfg.clipboard_sync && !cfg.allow_clipboard {
         return Err(
-            "--clipboard-sync requires --allow-clipboard (independent clipboard grant)"
-                .into(),
+            "--clipboard-sync requires --allow-clipboard (independent clipboard grant)".into(),
         );
     }
     if !cfg.send_files.is_empty() && !cfg.allow_file_transfer {
         return Err(
-            "--send-file requires --allow-file-transfer (independent file_transfer grant)"
-                .into(),
+            "--send-file requires --allow-file-transfer (independent file_transfer grant)".into(),
         );
     }
     if !cfg.send_chat.is_empty() && !cfg.allow_chat {
@@ -3052,7 +3101,10 @@ fn open_audit(path: Option<&PathBuf>) -> Result<AuditLog, String> {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent).map_err(|e| {
-                        format!("cannot create audit log directory {}: {e}", parent.display())
+                        format!(
+                            "cannot create audit log directory {}: {e}",
+                            parent.display()
+                        )
                     })?;
                 }
             }
@@ -3124,7 +3176,11 @@ fn run_verify_update(
                 verified.manifest.version().2
             );
             let artifacts = verified.manifest.artifacts().len().to_string();
-            let state_updated = if verified.state_updated { "true" } else { "false" };
+            let state_updated = if verified.state_updated {
+                "true"
+            } else {
+                "false"
+            };
             let accept_requested = if accept { "true" } else { "false" };
             audit.record(
                 "update.verified",
@@ -3195,7 +3251,9 @@ fn print_help() {
     println!("out after repeated failures. --audit-log appends JSON-lines audit events");
     println!("(session/auth/pairing/permission/update) with secret fields redacted.");
     println!("--allow-chat grants the independent Chat capability (never implied by other");
-    println!("capabilities); --send-chat <text> sends a chat message to the viewer after handshake");
+    println!(
+        "capabilities); --send-chat <text> sends a chat message to the viewer after handshake"
+    );
     println!("(repeatable; requires --allow-chat). Incoming viewer chat is displayed on stderr.");
     println!("--clipboard-sync watches the agent clipboard and syncs changes both ways with");
     println!("viewer --clipboard-sync (requires --allow-clipboard; contents never logged).");
@@ -3349,7 +3407,11 @@ async fn main() {
                 }
             };
             let permissions = cfg.permissions();
-            let record = match UnattendedRecord::create(password.as_bytes(), permissions.bits(), unix_ms()) {
+            let record = match UnattendedRecord::create(
+                password.as_bytes(),
+                permissions.bits(),
+                unix_ms(),
+            ) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("agent: {e}");
@@ -3357,7 +3419,10 @@ async fn main() {
                 }
             };
             if let Err(e) = record.save(&path) {
-                eprintln!("agent: failed to save unattended profile {}: {e}", path.display());
+                eprintln!(
+                    "agent: failed to save unattended profile {}: {e}",
+                    path.display()
+                );
                 std::process::exit(1);
             }
             let params = record.params();
@@ -3396,7 +3461,10 @@ async fn main() {
                 Ok(()) => true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => {
-                    eprintln!("agent: cannot remove unattended profile {}: {e}", path.display());
+                    eprintln!(
+                        "agent: cannot remove unattended profile {}: {e}",
+                        path.display()
+                    );
                     std::process::exit(1);
                 }
             };
@@ -3420,7 +3488,10 @@ async fn main() {
                 }
             };
             if !path.exists() {
-                println!("[agent] unattended login: not configured ({})", path.display());
+                println!(
+                    "[agent] unattended login: not configured ({})",
+                    path.display()
+                );
                 return;
             }
             match UnattendedRecord::load(&path) {
@@ -3440,7 +3511,10 @@ async fn main() {
                     return;
                 }
                 Err(e) => {
-                    eprintln!("agent: cannot load unattended profile {}: {e}", path.display());
+                    eprintln!(
+                        "agent: cannot load unattended profile {}: {e}",
+                        path.display()
+                    );
                     std::process::exit(1);
                 }
             }
@@ -3558,7 +3632,11 @@ async fn main() {
         "[agent] device identity: device_id={} public_key={} ({}, {})",
         identity.device_id(),
         security::hex_encode(&identity.public_key()),
-        if identity_created { "created" } else { "loaded" },
+        if identity_created {
+            "created"
+        } else {
+            "loaded"
+        },
         identity_path.display()
     );
 
@@ -3634,7 +3712,11 @@ async fn main() {
     {
         let device_id = identity.device_id().to_string();
         let paired_s = paired_keys.len().to_string();
-        let unattended_s = if unattended.is_some() { "true" } else { "false" };
+        let unattended_s = if unattended.is_some() {
+            "true"
+        } else {
+            "false"
+        };
         let allow_unpaired_s = if cfg.allow_unpaired { "true" } else { "false" };
         let perms_s = format!("0x{:02X}", permissions.bits());
         audit_log.record(
@@ -3839,7 +3921,8 @@ mod tests {
     #[test]
     fn cli_parses_phase8_modes_and_rejects_conflicts() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let cfg = parse_args_from(&args(&["--pair", &"ab".repeat(32), "--pairings", "p.txt"])).unwrap();
+        let cfg =
+            parse_args_from(&args(&["--pair", &"ab".repeat(32), "--pairings", "p.txt"])).unwrap();
         assert_eq!(cfg.mode, AgentMode::Pair([0xabu8; 32]));
         assert_eq!(cfg.pairings_path, Some(PathBuf::from("p.txt")));
         assert!(parse_args_from(&args(&["--pair", "nothex"])).is_err());
@@ -3891,11 +3974,22 @@ mod tests {
         // --send-chat requires --allow-chat, and --allow-chat alone is enough.
         assert!(parse_args_from(&args(&["--send-chat", "hello"])).is_err());
         assert!(parse_args_from(&args(&["--allow-clipboard", "--send-chat", "hello"])).is_err());
-        assert!(parse_args_from(&args(&["--allow-file-transfer", "--send-chat", "hello"])).is_err());
-        let cfg = parse_args_from(&args(&["--allow-chat", "--send-chat", "hello", "--send-chat", "world"]))
-            .unwrap();
+        assert!(
+            parse_args_from(&args(&["--allow-file-transfer", "--send-chat", "hello"])).is_err()
+        );
+        let cfg = parse_args_from(&args(&[
+            "--allow-chat",
+            "--send-chat",
+            "hello",
+            "--send-chat",
+            "world",
+        ]))
+        .unwrap();
         assert!(cfg.allow_chat);
-        assert_eq!(cfg.send_chat, vec!["hello".to_string(), "world".to_string()]);
+        assert_eq!(
+            cfg.send_chat,
+            vec!["hello".to_string(), "world".to_string()]
+        );
         let perms = cfg.permissions();
         assert!(perms.contains(Permissions::CHAT));
         assert!(perms.contains(Permissions::SCREEN_VIEW));
@@ -3925,12 +4019,15 @@ mod tests {
         // --send-file requires --allow-file-transfer and an existing regular file.
         assert!(parse_args_from(&args(&["--send-file", "missing-file.bin"])).is_err());
         assert!(parse_args_from(&args(&["--send-file", "Cargo.toml"])).is_err());
-        let cfg = parse_args_from(&args(&["--allow-file-transfer", "--send-file", "Cargo.toml"]))
-            .unwrap();
+        let cfg = parse_args_from(&args(&[
+            "--allow-file-transfer",
+            "--send-file",
+            "Cargo.toml",
+        ]))
+        .unwrap();
         assert_eq!(cfg.send_files, vec![PathBuf::from("Cargo.toml")]);
         assert!(cfg.permissions().contains(Permissions::FILE_TRANSFER));
         assert!(!cfg.permissions().contains(Permissions::CLIPBOARD));
         assert!(!cfg.permissions().contains(Permissions::CHAT));
     }
-
 }

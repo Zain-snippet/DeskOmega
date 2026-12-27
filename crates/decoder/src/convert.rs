@@ -17,10 +17,10 @@ pub fn nv12_to_bgra(
     }
     let w = width as usize;
     let h = height as usize;
-    if luma_stride < w || chroma_stride < w || chroma_stride % 2 != 0 {
+    if luma_stride < w || chroma_stride < w || !chroma_stride.is_multiple_of(2) {
         return None;
     }
-    let chroma_h = (h + 1) / 2;
+    let chroma_h = h.div_ceil(2);
     let luma_len = luma_stride.checked_mul(h)?;
     let chroma_len = chroma_stride.checked_mul(chroma_h)?;
     let total = luma_len.checked_add(chroma_len)?;
@@ -79,10 +79,10 @@ mod tests {
     fn rejects_short_or_invalid_buffers() {
         assert!(nv12_to_bgra(&[], 2, 2, 2, 2).is_none());
         // 2x2 NV12 needs 4 luma + 2 chroma = 6 bytes.
-        assert!(nv12_to_bgra(&vec![0u8; 5], 2, 2, 2, 2).is_none());
-        assert!(nv12_to_bgra(&vec![0u8; 12], 2, 2, 1, 2).is_none());
-        assert!(nv12_to_bgra(&vec![0u8; 12], 2, 2, 2, 3).is_none());
-        assert!(nv12_to_bgra(&vec![0u8; 12], 0, 2, 2, 2).is_none());
+        assert!(nv12_to_bgra(&[0u8; 5], 2, 2, 2, 2).is_none());
+        assert!(nv12_to_bgra(&[0u8; 12], 2, 2, 1, 2).is_none());
+        assert!(nv12_to_bgra(&[0u8; 12], 2, 2, 2, 3).is_none());
+        assert!(nv12_to_bgra(&[0u8; 12], 0, 2, 2, 2).is_none());
     }
 
     #[test]

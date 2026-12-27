@@ -103,9 +103,15 @@ impl Permissions {
     /// Independent chat capability (never implied by clipboard/view/etc.).
     pub const CHAT: u16 = 1 << 8;
     /// Mask of all defined capability bits.
-    pub const KNOWN_BITS: u16 = Self::CHAT | Self::ADMIN | Self::TCP_TUNNEL
-        | Self::FILE_TRANSFER | Self::CLIPBOARD | Self::AUDIO | Self::MOUSE_INPUT
-        | Self::KEYBOARD_INPUT | Self::SCREEN_VIEW;
+    pub const KNOWN_BITS: u16 = Self::CHAT
+        | Self::ADMIN
+        | Self::TCP_TUNNEL
+        | Self::FILE_TRANSFER
+        | Self::CLIPBOARD
+        | Self::AUDIO
+        | Self::MOUSE_INPUT
+        | Self::KEYBOARD_INPUT
+        | Self::SCREEN_VIEW;
 
     pub const fn from_bits(bits: u16) -> Self {
         Self(bits)
@@ -416,11 +422,7 @@ impl Message {
                 w.i32(*x);
                 w.i32(*y);
             }
-            Message::MouseButton {
-                seq,
-                button,
-                down,
-            } => {
+            Message::MouseButton { seq, button, down } => {
                 w.u64(*seq);
                 w.u8(*button);
                 w.bool(*down);
@@ -525,11 +527,7 @@ impl Message {
                 w.u64(*checksum);
                 w.bytes_capped(data, MAX_PRINT_JOB_BYTES)?;
             }
-            Message::PrintJobResult {
-                job_id,
-                ok,
-                detail,
-            } => {
+            Message::PrintJobResult { job_id, ok, detail } => {
                 w.u32(*job_id);
                 w.bool(*ok);
                 w.bytes_capped(detail.as_bytes(), 1024)?;
@@ -796,7 +794,9 @@ pub fn max_payload_for(code: u16) -> Option<usize> {
         HELLO | HELLO_ACK | AUTH_CHALLENGE | AUTH_RESPONSE | SESSION_GRANT | PERMISSION_UPDATE
         | HEARTBEAT | GOODBYE | PASSWORD_CHALLENGE | PASSWORD_RESPONSE | VIDEO_CONFIG
         | REQUEST_KEYFRAME => Some(MAX_CONTROL_PAYLOAD),
-        KEY_EVENT | MOUSE_MOVE | MOUSE_BUTTON | MOUSE_WHEEL | INPUT_RESET => Some(MAX_INPUT_PAYLOAD),
+        KEY_EVENT | MOUSE_MOVE | MOUSE_BUTTON | MOUSE_WHEEL | INPUT_RESET => {
+            Some(MAX_INPUT_PAYLOAD)
+        }
         VIDEO_DATAGRAM => Some(MAX_VIDEO_PAYLOAD),
         AUDIO_DATAGRAM => Some(MAX_AUDIO_PAYLOAD),
         CLIPBOARD_TEXT => Some(MAX_CLIPBOARD_PAYLOAD),

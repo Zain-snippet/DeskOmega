@@ -12,7 +12,7 @@ pub use media::{
 };
 pub use quic::{
     accept_message, cert_sha256, client_config_pinned, hex_lower, install_crypto_provider,
-    recv_datagram, recv_message, read_frame_from_stream, request, self_signed, send_datagram,
+    read_frame_from_stream, recv_datagram, recv_message, request, self_signed, send_datagram,
     send_message, server_config, write_frame_and_wait, write_frame_to_stream, CertPin, QuicClient,
     QuicServer,
 };

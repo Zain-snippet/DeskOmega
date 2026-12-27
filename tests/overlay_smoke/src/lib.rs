@@ -156,9 +156,9 @@ mod tests {
             Ok(()) => {
                 unregister_hotkeys(hwnd, &hotkeys);
             }
-            Err(e) => eprintln!(
-                "[overlay_smoke] INFO hotkeys already in use, registration skipped: {e}"
-            ),
+            Err(e) => {
+                eprintln!("[overlay_smoke] INFO hotkeys already in use, registration skipped: {e}")
+            }
         }
 
         window::destroy_window(hwnd);

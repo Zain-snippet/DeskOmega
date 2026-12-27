@@ -24,14 +24,40 @@ pub enum FileError {
     InvalidManifest(String),
     TooLarge(u64),
     Overflow,
-    ChunkIndexOutOfRange { index: u32, count: u32 },
-    UnexpectedChunk { expected: u32, got: u32 },
-    ChunkTooLarge { len: usize, max: usize },
-    ChunkLength { index: u32, expected: usize, actual: usize },
-    ChunkCountMismatch { expected: u32, actual: usize },
-    LengthMismatch { expected: u64, actual: u64 },
-    ChecksumMismatch { expected: u64, actual: u64 },
-    QuotaExceeded { requested: u64, used: u64, limit: u64 },
+    ChunkIndexOutOfRange {
+        index: u32,
+        count: u32,
+    },
+    UnexpectedChunk {
+        expected: u32,
+        got: u32,
+    },
+    ChunkTooLarge {
+        len: usize,
+        max: usize,
+    },
+    ChunkLength {
+        index: u32,
+        expected: usize,
+        actual: usize,
+    },
+    ChunkCountMismatch {
+        expected: u32,
+        actual: usize,
+    },
+    LengthMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    ChecksumMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    QuotaExceeded {
+        requested: u64,
+        used: u64,
+        limit: u64,
+    },
     AlreadyExists(String),
     Destination(String),
     Io(String),
@@ -41,11 +67,12 @@ impl fmt::Display for FileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FileError::InvalidName => write!(f, "invalid file name (must be a bare file name)"),
-            FileError::InvalidChunkSize(n) => write!(
-                f,
-                "invalid chunk size {n} (must be 1..={MAX_CHUNK_SIZE})"
-            ),
-            FileError::TooLarge(n) => write!(f, "file of {n} bytes exceeds limit {MAX_TRANSFER_LEN}"),
+            FileError::InvalidChunkSize(n) => {
+                write!(f, "invalid chunk size {n} (must be 1..={MAX_CHUNK_SIZE})")
+            }
+            FileError::TooLarge(n) => {
+                write!(f, "file of {n} bytes exceeds limit {MAX_TRANSFER_LEN}")
+            }
             FileError::InvalidManifest(msg) => write!(f, "invalid file manifest: {msg}"),
             FileError::Overflow => write!(f, "arithmetic overflow in file manifest"),
             FileError::ChunkIndexOutOfRange { index, count } => {
@@ -72,7 +99,10 @@ impl fmt::Display for FileError {
                 write!(f, "expected {expected} bytes, got {actual}")
             }
             FileError::ChecksumMismatch { expected, actual } => {
-                write!(f, "checksum mismatch: expected {expected:016x}, got {actual:016x}")
+                write!(
+                    f,
+                    "checksum mismatch: expected {expected:016x}, got {actual:016x}"
+                )
             }
             FileError::QuotaExceeded {
                 requested,
@@ -231,7 +261,9 @@ impl FileManifest {
                     max: self.chunk_size as usize,
                 });
             }
-            total = total.checked_add(c.len() as u64).ok_or(FileError::Overflow)?;
+            total = total
+                .checked_add(c.len() as u64)
+                .ok_or(FileError::Overflow)?;
         }
         if total != self.total_len {
             return Err(FileError::LengthMismatch {
@@ -426,12 +458,10 @@ fn validate_manifest(manifest: &FileManifest) -> Result<(), FileError> {
     let expected_chunks = if manifest.total_len == 0 {
         0
     } else {
-        manifest
-            .total_len
-            .div_ceil(manifest.chunk_size as u64)
+        manifest.total_len.div_ceil(manifest.chunk_size as u64)
     };
-    let expected_chunks =
-        u32::try_from(expected_chunks).map_err(|_| FileError::InvalidManifest("too many chunks".into()))?;
+    let expected_chunks = u32::try_from(expected_chunks)
+        .map_err(|_| FileError::InvalidManifest("too many chunks".into()))?;
     if manifest.chunk_count != expected_chunks {
         return Err(FileError::InvalidManifest(format!(
             "chunk_count {} does not match total_len/chunk_size ({expected_chunks})",
@@ -446,10 +476,13 @@ fn validate_manifest(manifest: &FileManifest) -> Result<(), FileError> {
 pub fn destination_path(dir: &Path, name: &str) -> Result<PathBuf, FileError> {
     validate_file_name(name)?;
     fs::create_dir_all(dir).map_err(|e| FileError::Io(format!("create_dir_all: {e}")))?;
-    let canonical = fs::canonicalize(dir).map_err(|e| FileError::Io(format!("canonicalize: {e}")))?;
+    let canonical =
+        fs::canonicalize(dir).map_err(|e| FileError::Io(format!("canonicalize: {e}")))?;
     let path = canonical.join(name);
     if path.parent() != Some(canonical.as_path()) {
-        return Err(FileError::Destination("path escapes receive directory".into()));
+        return Err(FileError::Destination(
+            "path escapes receive directory".into(),
+        ));
     }
     Ok(path)
 }
@@ -796,7 +829,15 @@ mod tests {
     #[test]
     fn reserved_and_trailing_names_rejected() {
         for bad in [
-            "CON", "con.txt", "NUL", "PRN.bin", "AUX", "COM1", "lpt9.log", "trailing.", "space ",
+            "CON",
+            "con.txt",
+            "NUL",
+            "PRN.bin",
+            "AUX",
+            "COM1",
+            "lpt9.log",
+            "trailing.",
+            "space ",
         ] {
             assert!(
                 matches!(validate_file_name(bad).unwrap_err(), FileError::InvalidName),
@@ -809,10 +850,8 @@ mod tests {
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let n = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "deskomega-ft-{tag}-{}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("deskomega-ft-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }
@@ -846,7 +885,10 @@ mod tests {
         assert_eq!(fs::read(&done.path).unwrap(), data);
         assert_eq!(quota.used_bytes(), data.len() as u64);
         // Only the final file remains; no temp files left behind.
-        let entries: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         assert_eq!(entries.len(), 1);
         // Duplicate destination is refused without overwriting.
         assert!(matches!(
@@ -871,7 +913,10 @@ mod tests {
         let mut rx = TransferReceiver::begin(&dir, m.clone(), &quota, 1).unwrap();
         assert!(matches!(
             rx.push_chunk(1, b"efgh").unwrap_err(),
-            FileError::UnexpectedChunk { expected: 0, got: 1 }
+            FileError::UnexpectedChunk {
+                expected: 0,
+                got: 1
+            }
         ));
         // Wrong chunk length.
         assert!(matches!(

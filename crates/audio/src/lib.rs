@@ -10,18 +10,18 @@
 use core::fmt;
 
 pub mod codec;
-pub mod playout;
 #[cfg(windows)]
 pub mod player;
+pub mod playout;
 #[cfg(windows)]
 pub mod wasapi;
 
 pub use codec::{
     AudioDecoder, AudioEncoder, AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
 };
-pub use playout::{AudioPlayout, JITTER_HOLD_MS, MAX_CONCEAL_FRAMES};
 #[cfg(windows)]
 pub use player::{AudioPlayer, PLAYBACK_QUEUE_FRAMES};
+pub use playout::{AudioPlayout, JITTER_HOLD_MS, MAX_CONCEAL_FRAMES};
 #[cfg(windows)]
 pub use wasapi::{WasapiCapture, WasapiPlayback};
 
@@ -56,7 +56,10 @@ impl fmt::Display for AudioError {
                 write!(f, "audio seq {seq} is behind next_seq {next_seq}")
             }
             AudioError::InvalidPcmLength { expected, actual } => {
-                write!(f, "PCM frame length mismatch: expected {expected} samples, got {actual}")
+                write!(
+                    f,
+                    "PCM frame length mismatch: expected {expected} samples, got {actual}"
+                )
             }
             AudioError::Codec(msg) => write!(f, "Opus codec error: {msg}"),
             AudioError::Wasapi(msg) => write!(f, "WASAPI error: {msg}"),

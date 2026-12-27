@@ -86,7 +86,12 @@ pub fn dispatch_chat_text(
         )));
     }
     if text.len() > MAX_CHAT_PAYLOAD {
-        audit_chat_message_rejected(audit, grant.session_epoch(), text.len(), "payload too large");
+        audit_chat_message_rejected(
+            audit,
+            grant.session_epoch(),
+            text.len(),
+            "payload too large",
+        );
         return Err(InputError::Security(SecurityError::PermissionDenied(
             Capability::Chat,
         )));
@@ -230,7 +235,12 @@ mod tests {
         let oversized = "x".repeat(MAX_CHAT_PAYLOAD + 1);
         assert!(dispatch_chat_text(&g, 500, 7, 1, &oversized, &log).is_err());
         let content = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(content.matches("\"event\":\"chat.message_rejected\"").count(), 4);
+        assert_eq!(
+            content
+                .matches("\"event\":\"chat.message_rejected\"")
+                .count(),
+            4
+        );
         assert!(!content.contains("\"event\":\"chat.message_sent\""));
         let _ = std::fs::remove_file(&path);
     }
@@ -240,5 +250,4 @@ mod tests {
         assert_eq!(display_preview("a\nb\r\x1b[31m"), "a\\nb\\r\\u{1b}[31m");
         assert_eq!(display_preview("tab\there"), "tab\there");
     }
-
 }

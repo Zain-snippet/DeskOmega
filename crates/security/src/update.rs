@@ -72,7 +72,10 @@ impl core::fmt::Display for UpdateError {
             UpdateError::Malformed(m) => write!(f, "malformed update manifest: {m}"),
             UpdateError::SignatureInvalid => write!(f, "update manifest signature is invalid"),
             UpdateError::PublisherMismatch => {
-                write!(f, "update manifest publisher does not match the pinned publisher key")
+                write!(
+                    f,
+                    "update manifest publisher does not match the pinned publisher key"
+                )
             }
             UpdateError::UntrustedChannel(c) => write!(f, "update channel '{c}' is not trusted"),
             UpdateError::Rollback(m) => write!(f, "update rejected by rollback protection: {m}"),
@@ -167,7 +170,9 @@ fn parse_u64_strict(value: &str) -> Result<u64, UpdateError> {
 
 fn parse_u32_strict(value: &str) -> Result<u32, UpdateError> {
     if value.is_empty() || value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(UpdateError::Malformed(format!("invalid component '{value}'")));
+        return Err(UpdateError::Malformed(format!(
+            "invalid component '{value}'"
+        )));
     }
     if value.len() > 1 && value.starts_with('0') {
         return Err(UpdateError::Malformed(format!(
@@ -236,7 +241,10 @@ fn parse_manifest_internal(bytes: &[u8]) -> Result<ParsedManifest, UpdateError> 
             "manifest must end with a newline".into(),
         ));
     }
-    if let Some(pos) = bytes.iter().position(|b| *b != b'\n' && !(0x20..=0x7e).contains(b)) {
+    if let Some(pos) = bytes
+        .iter()
+        .position(|b| *b != b'\n' && !(0x20..=0x7e).contains(b))
+    {
         return Err(UpdateError::Malformed(format!(
             "manifest contains a non-printable byte at offset {pos}"
         )));
@@ -423,7 +431,11 @@ impl Manifest {
         Ok(self)
     }
 
-    pub fn add_artifact_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<&mut Self, UpdateError> {
+    pub fn add_artifact_bytes(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<&mut Self, UpdateError> {
         self.add_artifact(name, bytes.len() as u64, sha256_bytes(bytes))
     }
 
@@ -576,11 +588,15 @@ pub fn verify_artifact_file(dir: &Path, artifact: &ArtifactRef) -> Result<(), Up
     // Artifact names are validated to contain no separators; joining is safe.
     let path = dir.join(&artifact.name);
     let mut file = File::open(&path).map_err(|e| {
-        UpdateError::Artifact(format!("{}: cannot open {}: {e}", artifact.name, path.display()))
+        UpdateError::Artifact(format!(
+            "{}: cannot open {}: {e}",
+            artifact.name,
+            path.display()
+        ))
     })?;
-    let meta = file.metadata().map_err(|e| {
-        UpdateError::Artifact(format!("{}: cannot stat: {e}", artifact.name))
-    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| UpdateError::Artifact(format!("{}: cannot stat: {e}", artifact.name)))?;
     if !meta.is_file() {
         return Err(UpdateError::Artifact(format!(
             "{}: not a regular file",
@@ -714,7 +730,9 @@ impl UpdateState {
             return Err(UpdateError::Malformed("bad update state length".into()));
         }
         if &bytes[..8] != UPDATE_STATE_MAGIC || bytes[8] != UPDATE_STATE_VERSION {
-            return Err(UpdateError::Malformed("bad update state magic/version".into()));
+            return Err(UpdateError::Malformed(
+                "bad update state magic/version".into(),
+            ));
         }
         let sequence = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
         let version = (
@@ -734,7 +752,9 @@ impl UpdateState {
             .map_err(|_| UpdateError::Malformed("update state channel is not UTF-8".into()))?
             .to_string();
         if !is_valid_channel(&channel) {
-            return Err(UpdateError::Malformed("invalid channel in update state".into()));
+            return Err(UpdateError::Malformed(
+                "invalid channel in update state".into(),
+            ));
         }
         Ok(Self {
             channel,
@@ -868,7 +888,8 @@ mod tests {
 
         // Wrong pinned publisher (even though the manifest is validly signed
         // by `attacker`).
-        let forged = sign_manifest(&attacker, "stable", 8, (0, 3, 0), 1, &[("a.bin", b"x")]).unwrap();
+        let forged =
+            sign_manifest(&attacker, "stable", 8, (0, 3, 0), 1, &[("a.bin", b"x")]).unwrap();
         assert_eq!(
             verify_manifest(&forged, &publisher.public_key(), CH).unwrap_err(),
             UpdateError::PublisherMismatch
@@ -886,7 +907,10 @@ mod tests {
         // Signing with an identity that does not match the publisher field.
         let mut m = Manifest::new(attacker.public_key(), "stable", 1, (0, 1, 0), 0).unwrap();
         m.add_artifact_bytes("a.bin", b"x").unwrap();
-        assert_eq!(m.sign(&publisher).unwrap_err(), UpdateError::PublisherMismatch);
+        assert_eq!(
+            m.sign(&publisher).unwrap_err(),
+            UpdateError::PublisherMismatch
+        );
     }
 
     #[test]
@@ -914,8 +938,12 @@ mod tests {
         ] {
             let tampered = text.replacen(from, to, 1);
             assert_ne!(tampered, text);
-            let err = verify_manifest(tampered.as_bytes(), &publisher.public_key(), CH).unwrap_err();
-            assert!(matches!(err, UpdateError::SignatureInvalid), "{to}: {err:?}");
+            let err =
+                verify_manifest(tampered.as_bytes(), &publisher.public_key(), CH).unwrap_err();
+            assert!(
+                matches!(err, UpdateError::SignatureInvalid),
+                "{to}: {err:?}"
+            );
         }
         // Tamper the publisher line to another valid key: key mismatch.
         let other = DeviceIdentity::generate();
@@ -933,7 +961,11 @@ mod tests {
         // Tamper only the signature bytes.
         let mut flipped = bytes.clone();
         let last_hex = flipped.len() - 2; // before trailing '\n'
-        flipped[last_hex] = if flipped[last_hex] == b'0' { b'1' } else { b'0' };
+        flipped[last_hex] = if flipped[last_hex] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
         assert_eq!(
             verify_manifest(&flipped, &publisher.public_key(), CH).unwrap_err(),
             UpdateError::SignatureInvalid
@@ -956,33 +988,97 @@ mod tests {
     #[test]
     fn malformed_manifests_are_rejected() {
         let publisher = DeviceIdentity::generate();
-        let good = sign_manifest(&publisher, "stable", 1, (0, 1, 0), 0, &[("a.bin", b"x")]).unwrap();
+        let good =
+            sign_manifest(&publisher, "stable", 1, (0, 1, 0), 0, &[("a.bin", b"x")]).unwrap();
         let good_text = String::from_utf8(good.clone()).unwrap();
 
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("empty", Vec::new()),
             ("crlf", good_text.replace('\n', "\r\n").into_bytes()),
-            ("no trailing newline", good_text.trim_end_matches('\n').as_bytes().to_vec()),
-            ("bad header", good_text.replacen("deskomega-manifest-v1", "deskomega-manifest-vX", 1).into_bytes()),
-            ("unknown line", good_text.replacen("signature ", "comment x\nsignature ", 1).into_bytes()),
-            ("duplicate field", good_text.replacen("channel stable\n", "channel stable\nchannel stable\n", 1).into_bytes()),
+            (
+                "no trailing newline",
+                good_text.trim_end_matches('\n').as_bytes().to_vec(),
+            ),
+            (
+                "bad header",
+                good_text
+                    .replacen("deskomega-manifest-v1", "deskomega-manifest-vX", 1)
+                    .into_bytes(),
+            ),
+            (
+                "unknown line",
+                good_text
+                    .replacen("signature ", "comment x\nsignature ", 1)
+                    .into_bytes(),
+            ),
+            (
+                "duplicate field",
+                good_text
+                    .replacen("channel stable\n", "channel stable\nchannel stable\n", 1)
+                    .into_bytes(),
+            ),
             ("missing artifact", {
                 let mut bad = String::from_utf8(good.clone()).unwrap();
-                bad = bad.replace(&format!("artifact a.bin 1 {}\n", hex_encode(&sha256_bytes(b"x"))), "");
+                bad = bad.replace(
+                    &format!("artifact a.bin 1 {}\n", hex_encode(&sha256_bytes(b"x"))),
+                    "",
+                );
                 bad.into_bytes()
             }),
-            ("leading zero sequence", good_text.replacen("sequence 1", "sequence 01", 1).into_bytes()),
-            ("bad version", good_text.replacen("version 0.1.0", "version 0.1", 1).into_bytes()),
-            ("bad channel", good_text.replacen("channel stable", "channel Stable", 1).into_bytes()),
-            ("path traversal artifact", good_text.replacen("artifact a.bin", "artifact ../a.bin", 1).into_bytes()),
-            ("backslash artifact", good_text.replacen("artifact a.bin", "artifact ..\\a.bin", 1).into_bytes()),
-            ("absolute artifact", good_text.replacen("artifact a.bin", "artifact C:a.bin", 1).into_bytes()),
+            (
+                "leading zero sequence",
+                good_text
+                    .replacen("sequence 1", "sequence 01", 1)
+                    .into_bytes(),
+            ),
+            (
+                "bad version",
+                good_text
+                    .replacen("version 0.1.0", "version 0.1", 1)
+                    .into_bytes(),
+            ),
+            (
+                "bad channel",
+                good_text
+                    .replacen("channel stable", "channel Stable", 1)
+                    .into_bytes(),
+            ),
+            (
+                "path traversal artifact",
+                good_text
+                    .replacen("artifact a.bin", "artifact ../a.bin", 1)
+                    .into_bytes(),
+            ),
+            (
+                "backslash artifact",
+                good_text
+                    .replacen("artifact a.bin", "artifact ..\\a.bin", 1)
+                    .into_bytes(),
+            ),
+            (
+                "absolute artifact",
+                good_text
+                    .replacen("artifact a.bin", "artifact C:a.bin", 1)
+                    .into_bytes(),
+            ),
             ("duplicate artifact", {
                 let line = format!("artifact a.bin 1 {}\n", hex_encode(&sha256_bytes(b"x")));
-                good_text.replacen(&line, &format!("{line}{line}"), 1).into_bytes()
+                good_text
+                    .replacen(&line, &format!("{line}{line}"), 1)
+                    .into_bytes()
             }),
-            ("empty line", good_text.replacen("\nsignature ", "\n\nsignature ", 1).into_bytes()),
-            ("non-ascii", good_text.replacen("channel stable", "channel stäble", 1).into_bytes()),
+            (
+                "empty line",
+                good_text
+                    .replacen("\nsignature ", "\n\nsignature ", 1)
+                    .into_bytes(),
+            ),
+            (
+                "non-ascii",
+                good_text
+                    .replacen("channel stable", "channel stäble", 1)
+                    .into_bytes(),
+            ),
         ];
         for (label, bytes) in cases {
             assert!(
@@ -1031,24 +1127,41 @@ mod tests {
         modified[0] ^= 0x20;
         fs::write(dir.path().join("setup.exe"), &modified).unwrap();
         let err = verify_artifacts_in_dir(dir.path(), &manifest).unwrap_err();
-        assert!(matches!(err, UpdateError::Artifact(ref m) if m.contains("sha256 mismatch")), "{err}");
+        assert!(
+            matches!(err, UpdateError::Artifact(ref m) if m.contains("sha256 mismatch")),
+            "{err}"
+        );
 
         // Wrong size.
         fs::write(dir.path().join("setup.exe"), &payload[..4]).unwrap();
         let err = verify_artifacts_in_dir(dir.path(), &manifest).unwrap_err();
-        assert!(matches!(err, UpdateError::Artifact(ref m) if m.contains("size mismatch")), "{err}");
+        assert!(
+            matches!(err, UpdateError::Artifact(ref m) if m.contains("size mismatch")),
+            "{err}"
+        );
 
         // Missing file.
         fs::remove_file(dir.path().join("setup.exe")).unwrap();
         let err = verify_artifacts_in_dir(dir.path(), &manifest).unwrap_err();
-        assert!(matches!(err, UpdateError::Artifact(ref m) if m.contains("cannot open")), "{err}");
+        assert!(
+            matches!(err, UpdateError::Artifact(ref m) if m.contains("cannot open")),
+            "{err}"
+        );
 
         // In-memory verification helper agrees.
         verify_artifact_bytes(&manifest.artifacts()[0], &payload).unwrap();
         assert!(verify_artifact_bytes(&manifest.artifacts()[0], &modified).is_err());
 
         // Empty artifact is allowed (size 0) and verifies.
-        let empty = sign_manifest(&publisher, "stable", 4, (0, 3, 1), 10, &[("empty.dat", b"")]).unwrap();
+        let empty = sign_manifest(
+            &publisher,
+            "stable",
+            4,
+            (0, 3, 1),
+            10,
+            &[("empty.dat", b"")],
+        )
+        .unwrap();
         let m = verify_manifest(&empty, &publisher.public_key(), CH).unwrap();
         fs::write(dir.path().join("empty.dat"), b"").unwrap();
         verify_artifacts_in_dir(dir.path(), &m).unwrap();
@@ -1059,7 +1172,8 @@ mod tests {
         let publisher = DeviceIdentity::generate();
         let pubkey = publisher.public_key();
         let mk = |seq, ver| {
-            let bytes = sign_manifest(&publisher, "stable", seq, ver, 10, &[("a.bin", b"payload")]).unwrap();
+            let bytes = sign_manifest(&publisher, "stable", seq, ver, 10, &[("a.bin", b"payload")])
+                .unwrap();
             verify_manifest(&bytes, &pubkey, CH).unwrap()
         };
         let m2 = mk(2, (0, 2, 0));
@@ -1071,14 +1185,31 @@ mod tests {
         // Same version, higher sequence is fine.
         state.check(&mk(3, (0, 2, 0))).unwrap();
         // Lower sequence is rejected even with a higher version.
-        assert!(matches!(state.check(&mk(1, (9, 9, 9))), Err(UpdateError::Rollback(_))));
+        assert!(matches!(
+            state.check(&mk(1, (9, 9, 9))),
+            Err(UpdateError::Rollback(_))
+        ));
         // Same sequence with different content (different version here) is
         // rejected.
-        assert!(matches!(state.check(&mk(2, (0, 2, 1))), Err(UpdateError::Rollback(_))));
+        assert!(matches!(
+            state.check(&mk(2, (0, 2, 1))),
+            Err(UpdateError::Rollback(_))
+        ));
         // Higher sequence but lower version (downgrade) is rejected.
-        assert!(matches!(state.check(&mk(5, (0, 1, 9))), Err(UpdateError::Rollback(_))));
+        assert!(matches!(
+            state.check(&mk(5, (0, 1, 9))),
+            Err(UpdateError::Rollback(_))
+        ));
         // Different channel is rejected.
-        let beta = sign_manifest(&publisher, "beta", 9, (1, 0, 0), 10, &[("a.bin", b"payload")]).unwrap();
+        let beta = sign_manifest(
+            &publisher,
+            "beta",
+            9,
+            (1, 0, 0),
+            10,
+            &[("a.bin", b"payload")],
+        )
+        .unwrap();
         let beta = verify_manifest(&beta, &pubkey, &["stable", "beta"]).unwrap();
         assert!(matches!(
             state.check(&beta),
@@ -1140,7 +1271,15 @@ mod tests {
         let pubkey = publisher.public_key();
 
         let payload = b"release-2-payload";
-        let m2 = sign_manifest(&publisher, "stable", 2, (0, 2, 0), 10, &[("app.bin", payload)]).unwrap();
+        let m2 = sign_manifest(
+            &publisher,
+            "stable",
+            2,
+            (0, 2, 0),
+            10,
+            &[("app.bin", payload)],
+        )
+        .unwrap();
         fs::write(artifacts.join("app.bin"), payload).unwrap();
 
         // Verify-only does not advance the state.
@@ -1162,13 +1301,29 @@ mod tests {
 
         // Tampered artifact with a newer manifest: fails BEFORE state advance.
         let payload3 = b"release-3-payload";
-        let m3 = sign_manifest(&publisher, "stable", 3, (0, 3, 0), 20, &[("app.bin", payload3)]).unwrap();
+        let m3 = sign_manifest(
+            &publisher,
+            "stable",
+            3,
+            (0, 3, 0),
+            20,
+            &[("app.bin", payload3)],
+        )
+        .unwrap();
         let err = verify_update(&m3, &artifacts, &pubkey, CH, &state_path, true, 4).unwrap_err();
         assert!(matches!(err, UpdateError::Artifact(_)), "{err}");
         assert_eq!(UpdateState::load(&state_path).unwrap().unwrap().sequence, 2);
 
         // Rollback manifest signed by the real publisher is rejected.
-        let m1 = sign_manifest(&publisher, "stable", 1, (0, 1, 0), 5, &[("app.bin", payload)]).unwrap();
+        let m1 = sign_manifest(
+            &publisher,
+            "stable",
+            1,
+            (0, 1, 0),
+            5,
+            &[("app.bin", payload)],
+        )
+        .unwrap();
         let err = verify_update(&m1, &artifacts, &pubkey, CH, &state_path, true, 5).unwrap_err();
         assert!(matches!(err, UpdateError::Rollback(_)), "{err}");
 

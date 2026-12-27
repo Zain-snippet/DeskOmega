@@ -23,31 +23,30 @@ use core::mem::ManuallyDrop;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use windows::core::{GUID, HRESULT, Interface};
+use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Foundation::VARIANT_TRUE;
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
-    ICodecAPI, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType,
-    IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFTEnumEx,
-    MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute,
+    CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate,
+    IMFAttributes, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+    MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFTEnumEx,
+    MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_ARGB32,
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoInterlace_Progressive, MFSTARTUP_FULL,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
-    MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoFormat_ARGB32, MFVideoFormat_AV1,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_RGB32,
-    MFVideoFormat_YUY2,
-    MFVideoInterlace_Progressive, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE,
-    MF_E_NO_MORE_TYPES, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MFMediaType_Video, MF_LOW_LATENCY, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MEError, METransformDrainComplete,
-    METransformHaveOutput, METransformNeedInput, CODECAPI_AVEncCommonLowLatency,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
+    MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -123,10 +122,7 @@ impl Drop for MfPlatform {
 
 /// Returns true if `MFStartup(MF_VERSION, MFSTARTUP_FULL)` succeeds.
 pub fn probe_mft_runtime() -> bool {
-    match MfPlatform::new() {
-        Ok(_) => true,
-        Err(_) => false,
-    }
+    MfPlatform::new().is_ok()
 }
 
 fn codec_subtype(codec: Codec) -> GUID {
@@ -155,15 +151,30 @@ fn guid_name(g: &GUID) -> String {
     } else {
         format!(
             "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
-            g.data1, g.data2, g.data3, g.data4[0], g.data4[1], g.data4[2], g.data4[3],
-            g.data4[4], g.data4[5], g.data4[6], g.data4[7]
+            g.data1,
+            g.data2,
+            g.data3,
+            g.data4[0],
+            g.data4[1],
+            g.data4[2],
+            g.data4[3],
+            g.data4[4],
+            g.data4[5],
+            g.data4[6],
+            g.data4[7]
         )
     }
 }
 
 fn friendly_name(activate: &IMFActivate) -> String {
     let mut buf = [0u16; 256];
-    match unsafe { activate.GetString(&MFT_FRIENDLY_NAME_Attribute as *const GUID, &mut buf[..], None) } {
+    match unsafe {
+        activate.GetString(
+            &MFT_FRIENDLY_NAME_Attribute as *const GUID,
+            &mut buf[..],
+            None,
+        )
+    } {
         Ok(()) => {
             let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             let s = String::from_utf16_lossy(&buf[..len]);
@@ -179,8 +190,14 @@ fn friendly_name(activate: &IMFActivate) -> String {
 
 fn activate_is_hardware(activate: &IMFActivate) -> bool {
     let mut buf = [0u16; 8];
-    unsafe { activate.GetString(&MFT_ENUM_HARDWARE_URL_Attribute as *const GUID, &mut buf[..], None) }
-        .is_ok()
+    unsafe {
+        activate.GetString(
+            &MFT_ENUM_HARDWARE_URL_Attribute as *const GUID,
+            &mut buf[..],
+            None,
+        )
+    }
+    .is_ok()
 }
 
 fn enum_mfts(codec: Codec, hardware: bool) -> Result<Vec<IMFActivate>, EncoderError> {
@@ -328,7 +345,9 @@ fn activate_transform(activate: &IMFActivate) -> Result<Activated, EncoderError>
     let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY as *const GUID, 1) };
     if debug_enabled() {
         let d3d11_aware = unsafe {
-            attrs.GetUINT32(&windows::Win32::Media::MediaFoundation::MF_SA_D3D11_AWARE as *const GUID)
+            attrs.GetUINT32(
+                &windows::Win32::Media::MediaFoundation::MF_SA_D3D11_AWARE as *const GUID,
+            )
         }
         .unwrap_or(0);
         let d3d_aware = unsafe {
@@ -457,8 +476,14 @@ fn make_video_type(
             ))
         })
     };
-    set(unsafe { mt.SetGUID(&MF_MT_MAJOR_TYPE as *const GUID, &MFMediaType_Video) }, "SetGUID(MAJOR_TYPE)")?;
-    set(unsafe { mt.SetGUID(&MF_MT_SUBTYPE as *const GUID, &subtype) }, "SetGUID(SUBTYPE)")?;
+    set(
+        unsafe { mt.SetGUID(&MF_MT_MAJOR_TYPE as *const GUID, &MFMediaType_Video) },
+        "SetGUID(MAJOR_TYPE)",
+    )?;
+    set(
+        unsafe { mt.SetGUID(&MF_MT_SUBTYPE as *const GUID, &subtype) },
+        "SetGUID(SUBTYPE)",
+    )?;
     set(
         unsafe {
             mt.SetUINT64(
@@ -469,15 +494,30 @@ fn make_video_type(
         "SetUINT64(FRAME_SIZE)",
     )?;
     set(
-        unsafe { mt.SetUINT64(&MF_MT_FRAME_RATE as *const GUID, ((fps as u64) << 32) | 1u64) },
+        unsafe {
+            mt.SetUINT64(
+                &MF_MT_FRAME_RATE as *const GUID,
+                ((fps as u64) << 32) | 1u64,
+            )
+        },
         "SetUINT64(FRAME_RATE)",
     )?;
     set(
-        unsafe { mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO as *const GUID, (1u64 << 32) | 1u64) },
+        unsafe {
+            mt.SetUINT64(
+                &MF_MT_PIXEL_ASPECT_RATIO as *const GUID,
+                (1u64 << 32) | 1u64,
+            )
+        },
         "SetUINT64(PIXEL_ASPECT_RATIO)",
     )?;
     set(
-        unsafe { mt.SetUINT32(&MF_MT_INTERLACE_MODE as *const GUID, MFVideoInterlace_Progressive.0 as u32) },
+        unsafe {
+            mt.SetUINT32(
+                &MF_MT_INTERLACE_MODE as *const GUID,
+                MFVideoInterlace_Progressive.0 as u32,
+            )
+        },
         "SetUINT32(INTERLACE_MODE)",
     )?;
     if let Some(br) = bitrate {
@@ -489,13 +529,7 @@ fn make_video_type(
     Ok(mt)
 }
 
-fn apply_type_attrs(
-    mt: &IMFMediaType,
-    width: u32,
-    height: u32,
-    fps: u32,
-    bitrate: Option<u32>,
-) {
+fn apply_type_attrs(mt: &IMFMediaType, width: u32, height: u32, fps: u32, bitrate: Option<u32>) {
     let _ = unsafe {
         mt.SetUINT64(
             &MF_MT_FRAME_SIZE as *const GUID,
@@ -691,7 +725,11 @@ impl MftEncoder {
         self.options.bitrate_bps = bitrate_bps.max(1);
         if self.configured {
             if let Some(api) = &self.codec_api {
-                let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonMeanBitRate, self.options.bitrate_bps);
+                let _ = codec_api_set_u32(
+                    api,
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    self.options.bitrate_bps,
+                );
             }
         }
     }
@@ -721,7 +759,10 @@ impl MftEncoder {
 
     fn configure_media_types(&mut self, width: u32, height: u32) -> Result<(), EncoderError> {
         let transform = self.transform.clone().ok_or_else(|| {
-            EncoderError::Config("MFT transform not activated at crates/encoder/src/mft.rs::configure_media_types".into())
+            EncoderError::Config(
+                "MFT transform not activated at crates/encoder/src/mft.rs::configure_media_types"
+                    .into(),
+            )
         })?;
         let subtype = codec_subtype(self.codec);
         let fps = self.options.fps.max(1);
@@ -936,16 +977,30 @@ impl MftEncoder {
         false
     }
 
-    fn prepare_nv12(frame: &RawFrame, out_width: u32, out_height: u32) -> Result<crate::convert::Nv12Frame, EncoderError> {
+    fn prepare_nv12(
+        frame: &RawFrame,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<crate::convert::Nv12Frame, EncoderError> {
         match frame.pixel_format {
-            PixelFormat::Bgra8 => {
-                bgra_to_nv12(&frame.data, frame.width, frame.height, frame.stride, out_width, out_height)
-                    .map_err(EncoderError::Config)
-            }
-            PixelFormat::Nv12 => {
-                repack_nv12(&frame.data, frame.width, frame.height, frame.stride, out_width, out_height)
-                    .map_err(EncoderError::Config)
-            }
+            PixelFormat::Bgra8 => bgra_to_nv12(
+                &frame.data,
+                frame.width,
+                frame.height,
+                frame.stride,
+                out_width,
+                out_height,
+            )
+            .map_err(EncoderError::Config),
+            PixelFormat::Nv12 => repack_nv12(
+                &frame.data,
+                frame.width,
+                frame.height,
+                frame.stride,
+                out_width,
+                out_height,
+            )
+            .map_err(EncoderError::Config),
         }
     }
 
@@ -961,17 +1016,20 @@ impl MftEncoder {
             .map_err(|e| self.hw_err("IMFMediaBuffer::Lock", e.code()))?;
         if ptr.is_null() {
             let _ = unsafe { buffer.Unlock() };
-            return Err(EncoderError::HardwareUnavailable(format!(
+            return Err(EncoderError::HardwareUnavailable(
                 "IMFMediaBuffer::Lock returned null pointer at crates/encoder/src/mft.rs::build_sample"
-            )));
+                    .to_string(),
+            ));
         }
         unsafe { core::ptr::copy_nonoverlapping(nv12.data.as_ptr(), ptr, nv12.data.len()) };
         unsafe { buffer.Unlock() }.map_err(|e| self.hw_err("IMFMediaBuffer::Unlock", e.code()))?;
         unsafe { buffer.SetCurrentLength(nv12.data.len() as u32) }
             .map_err(|e| self.hw_err("IMFMediaBuffer::SetCurrentLength", e.code()))?;
 
-        let sample = unsafe { MFCreateSample() }.map_err(|e| self.hw_err("MFCreateSample", e.code()))?;
-        unsafe { sample.AddBuffer(&buffer) }.map_err(|e| self.hw_err("IMFSample::AddBuffer", e.code()))?;
+        let sample =
+            unsafe { MFCreateSample() }.map_err(|e| self.hw_err("MFCreateSample", e.code()))?;
+        unsafe { sample.AddBuffer(&buffer) }
+            .map_err(|e| self.hw_err("IMFSample::AddBuffer", e.code()))?;
         unsafe { sample.SetSampleTime((timestamp_us as i64).saturating_mul(10)) }
             .map_err(|e| self.hw_err("IMFSample::SetSampleTime", e.code()))?;
         let dur = 10_000_000i64 / (self.options.fps.max(1) as i64);
@@ -983,7 +1041,8 @@ impl MftEncoder {
     fn make_output_sample(&self) -> Result<IMFSample, EncoderError> {
         let buffer = unsafe { MFCreateMemoryBuffer(self.output_buffer_size) }
             .map_err(|e| self.hw_err("MFCreateMemoryBuffer(output)", e.code()))?;
-        let sample = unsafe { MFCreateSample() }.map_err(|e| self.hw_err("MFCreateSample(output)", e.code()))?;
+        let sample = unsafe { MFCreateSample() }
+            .map_err(|e| self.hw_err("MFCreateSample(output)", e.code()))?;
         unsafe { sample.AddBuffer(&buffer) }
             .map_err(|e| self.hw_err("IMFSample::AddBuffer(output)", e.code()))?;
         Ok(sample)
@@ -1047,7 +1106,9 @@ impl MftEncoder {
 
     fn process_output(&mut self) -> Result<OutputOutcome, EncoderError> {
         let transform = self.transform.clone().ok_or_else(|| {
-            EncoderError::Config("MFT transform not activated at crates/encoder/src/mft.rs::process_output".into())
+            EncoderError::Config(
+                "MFT transform not activated at crates/encoder/src/mft.rs::process_output".into(),
+            )
         })?;
         let provides = self.output_provides_samples;
         let mut buf = MFT_OUTPUT_DATA_BUFFER {
@@ -1061,9 +1122,8 @@ impl MftEncoder {
             buf.pSample = ManuallyDrop::new(Some(sample));
         }
         let mut status = 0u32;
-        let res = unsafe {
-            transform.ProcessOutput(0, core::slice::from_mut(&mut buf), &mut status)
-        };
+        let res =
+            unsafe { transform.ProcessOutput(0, core::slice::from_mut(&mut buf), &mut status) };
         if debug_enabled() {
             eprintln!(
                 "[mft-debug] ProcessOutput res={:?} status={} dwStatus=0x{:X} has_sample={}",
@@ -1088,7 +1148,9 @@ impl MftEncoder {
                 let frame = self.extract_frame(&sample, 0)?;
                 Ok(OutputOutcome::Frame(frame))
             }
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(OutputOutcome::NeedMoreInput),
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                Ok(OutputOutcome::NeedMoreInput)
+            }
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(OutputOutcome::StreamChange),
             Err(e) => Err(self.hw_err("IMFTransform::ProcessOutput", e.code())),
         }
@@ -1096,7 +1158,10 @@ impl MftEncoder {
 
     fn handle_stream_change(&mut self) -> Result<(), EncoderError> {
         let transform = self.transform.clone().ok_or_else(|| {
-            EncoderError::Config("MFT transform not activated at crates/encoder/src/mft.rs::handle_stream_change".into())
+            EncoderError::Config(
+                "MFT transform not activated at crates/encoder/src/mft.rs::handle_stream_change"
+                    .into(),
+            )
         })?;
         let subtype = codec_subtype(self.codec);
         for idx in 0..32u32 {
@@ -1104,11 +1169,13 @@ impl MftEncoder {
                 Ok(mt) => {
                     let sub = unsafe { mt.GetGUID(&MF_MT_SUBTYPE as *const GUID) };
                     if debug_enabled() {
-                        let fs = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE as *const GUID) }.unwrap_or(0);
-                        let fr = unsafe { mt.GetUINT64(&MF_MT_FRAME_RATE as *const GUID) }.unwrap_or(0);
+                        let fs =
+                            unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE as *const GUID) }.unwrap_or(0);
+                        let fr =
+                            unsafe { mt.GetUINT64(&MF_MT_FRAME_RATE as *const GUID) }.unwrap_or(0);
                         eprintln!(
                             "[mft-debug] stream-change available out[{idx}] subtype={} size={}x{} fps={}/{}",
-                            sub.as_ref().map(|g| guid_name(g)).unwrap_or_else(|_| "?".into()),
+                            sub.as_ref().map(guid_name).unwrap_or_else(|_| "?".into()),
                             (fs >> 32) as u32, fs as u32, (fr >> 32) as u32, fr as u32
                         );
                     }
@@ -1126,7 +1193,12 @@ impl MftEncoder {
                     }
                 }
                 Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
-                Err(e) => return Err(self.hw_err("IMFTransform::GetOutputAvailableType(stream change)", e.code())),
+                Err(e) => {
+                    return Err(self.hw_err(
+                        "IMFTransform::GetOutputAvailableType(stream change)",
+                        e.code(),
+                    ))
+                }
             }
         }
         Err(EncoderError::Config(format!(
@@ -1157,7 +1229,9 @@ impl MftEncoder {
         timestamp_us: u64,
     ) -> Result<EncodedFrame, EncoderError> {
         let transform = self.transform.clone().ok_or_else(|| {
-            EncoderError::Config("MFT transform not activated at crates/encoder/src/mft.rs::encode_sync".into())
+            EncoderError::Config(
+                "MFT transform not activated at crates/encoder/src/mft.rs::encode_sync".into(),
+            )
         })?;
         if want_key {
             let _ = self.request_keyframe_now();
@@ -1454,7 +1528,12 @@ mod tests {
                 gradient_bgra(w, h, i * 40),
             );
             let out = enc.encode(&frame, false).unwrap_or_else(|e| {
-                panic!("encode frame {i} failed on MFT '{}' (hw={} async={}): {e}", enc.mft_name(), enc.is_hardware(), enc.is_async());
+                panic!(
+                    "encode frame {i} failed on MFT '{}' (hw={} async={}): {e}",
+                    enc.mft_name(),
+                    enc.is_hardware(),
+                    enc.is_async()
+                );
             });
             assert!(!out.data.is_empty(), "frame {i} produced empty bitstream");
             assert_eq!(out.codec, Codec::H264);
@@ -1477,12 +1556,7 @@ mod tests {
             );
         }
         // Force a keyframe via the trait method.
-        let frame = RawFrame::bgra8(
-            w,
-            h,
-            2_000_000,
-            gradient_bgra(w, h, 200),
-        );
+        let frame = RawFrame::bgra8(w, h, 2_000_000, gradient_bgra(w, h, 200));
         assert!(
             enc.force_keyframe_supported(),
             "MFT '{}' should support CODECAPI_AVEncVideoForceKeyFrame",
@@ -1535,7 +1609,10 @@ mod tests {
             );
             let force = i == 4;
             let out = enc.encode(&frame, force).unwrap_or_else(|e| {
-                panic!("software encode frame {i} failed on '{}': {e}", enc.mft_name());
+                panic!(
+                    "software encode frame {i} failed on '{}': {e}",
+                    enc.mft_name()
+                );
             });
             assert!(!out.data.is_empty());
             if i == 0 {
@@ -1573,7 +1650,8 @@ mod tests {
                     let h = 480u32;
                     let mut encoded = 0usize;
                     for i in 0..3u8 {
-                        let frame = RawFrame::bgra8(w, h, i as u64 * 33_333, gradient_bgra(w, h, i * 7));
+                        let frame =
+                            RawFrame::bgra8(w, h, i as u64 * 33_333, gradient_bgra(w, h, i * 7));
                         let out = enc.encode(&frame, false).unwrap_or_else(|e| {
                             panic!(
                                 "hardware MFT '{}' ({}) failed on frame {i}: {e}",
@@ -1589,11 +1667,17 @@ mod tests {
                     }
                     eprintln!(
                         "HW probe {}: '{}' async={} last_frame_bytes={encoded}",
-                        codec.as_str(), enc.mft_name(), enc.is_async()
+                        codec.as_str(),
+                        enc.mft_name(),
+                        enc.is_async()
                     );
                 }
-                Err(EncoderError::Unsupported(msg)) | Err(EncoderError::HardwareUnavailable(msg)) => {
-                    eprintln!("HW probe {}: unavailable on this host: {msg}", codec.as_str());
+                Err(EncoderError::Unsupported(msg))
+                | Err(EncoderError::HardwareUnavailable(msg)) => {
+                    eprintln!(
+                        "HW probe {}: unavailable on this host: {msg}",
+                        codec.as_str()
+                    );
                 }
                 Err(other) => panic!("unexpected error: {other}"),
             }
@@ -1612,7 +1696,10 @@ mod tests {
         };
         eprintln!(
             "select_best(): codec={} mft='{}' hardware={} async={}",
-            enc.codec().as_str(), enc.mft_name(), enc.is_hardware(), enc.is_async()
+            enc.codec().as_str(),
+            enc.mft_name(),
+            enc.is_hardware(),
+            enc.is_async()
         );
         let frame = RawFrame::bgra8(320, 240, 500_000, gradient_bgra(320, 240, 13));
         let out = enc.encode(&frame, false).unwrap();
@@ -1653,6 +1740,9 @@ mod tests {
         };
         let bad = RawFrame::bgra8(320, 240, 0, vec![0u8; 16]);
         let err = enc.encode(&bad, false).unwrap_err();
-        assert!(matches!(err, EncoderError::Config(_)), "unexpected error: {err}");
+        assert!(
+            matches!(err, EncoderError::Config(_)),
+            "unexpected error: {err}"
+        );
     }
 }

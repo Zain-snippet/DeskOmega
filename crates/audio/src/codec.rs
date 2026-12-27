@@ -22,12 +22,8 @@ pub struct AudioEncoder {
 
 impl AudioEncoder {
     pub fn new() -> Result<Self, AudioError> {
-        let inner = OpusEncoder::new(
-            SampleRate::Hz48000,
-            Channels::Mono,
-            Application::Voip,
-        )
-        .map_err(|e| AudioError::Codec(format!("encoder init: {e:?}")))?;
+        let inner = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
+            .map_err(|e| AudioError::Codec(format!("encoder init: {e:?}")))?;
         Ok(Self {
             inner,
             out: vec![0u8; MAX_OPUS_PACKET],

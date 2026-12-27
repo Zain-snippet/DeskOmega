@@ -1,12 +1,14 @@
 #![no_main]
 
-use ipc::wire::{
-    decode_request, decode_response, encode_request, encode_response, Reader,
-};
+use ipc::wire::{decode_request, decode_response, encode_request, encode_response, Reader};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let input = if data.len() > 8192 { &data[..8192] } else { data };
+    let input = if data.len() > 8192 {
+        &data[..8192]
+    } else {
+        data
+    };
     if let Ok(req) = decode_request(input) {
         let encoded = encode_request(req.op, req.request_id, &req.payload)
             .expect("decoded request re-encodes");

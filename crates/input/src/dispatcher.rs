@@ -190,11 +190,9 @@ impl<S: InputSink> InputDispatcher<S> {
             Message::MouseMove { seq, x, y } => {
                 self.dispatch_mouse_move(grant, now_ms, epoch, *seq, *x, *y)
             }
-            Message::MouseButton {
-                seq,
-                button,
-                down,
-            } => self.dispatch_mouse_button(grant, now_ms, epoch, *seq, *button, *down),
+            Message::MouseButton { seq, button, down } => {
+                self.dispatch_mouse_button(grant, now_ms, epoch, *seq, *button, *down)
+            }
             Message::MouseWheel {
                 seq,
                 delta_x: _,
@@ -214,19 +212,17 @@ impl<S: InputSink> InputDispatcher<S> {
         seq: u64,
     ) -> Result<(), InputError> {
         if !grant.is_valid(now_ms) {
-            return Err(InputError::Security(
-                if now_ms < grant.issued_at_ms() {
-                    SecurityError::GrantNotYetValid {
-                        now_ms,
-                        issued_at_ms: grant.issued_at_ms(),
-                    }
-                } else {
-                    SecurityError::GrantExpired {
-                        now_ms,
-                        expires_at_ms: grant.expires_at_ms(),
-                    }
-                },
-            ));
+            return Err(InputError::Security(if now_ms < grant.issued_at_ms() {
+                SecurityError::GrantNotYetValid {
+                    now_ms,
+                    issued_at_ms: grant.issued_at_ms(),
+                }
+            } else {
+                SecurityError::GrantExpired {
+                    now_ms,
+                    expires_at_ms: grant.expires_at_ms(),
+                }
+            }));
         }
         if grant.session_epoch() != epoch {
             return Err(InputError::Security(SecurityError::EpochMismatch {
@@ -270,9 +266,7 @@ mod tests {
     }
 
     fn full() -> SessionGrant {
-        grant(
-            Permissions::SCREEN_VIEW | Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT,
-        )
+        grant(Permissions::SCREEN_VIEW | Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT)
     }
 
     #[test]
@@ -284,8 +278,14 @@ mod tests {
         assert_eq!(
             d.sink().events,
             vec![
-                RecordedEvent::Key { scan_code: 30, down: true },
-                RecordedEvent::Key { scan_code: 30, down: false },
+                RecordedEvent::Key {
+                    scan_code: 30,
+                    down: true
+                },
+                RecordedEvent::Key {
+                    scan_code: 30,
+                    down: false
+                },
             ]
         );
         assert!(d.held_keys().is_empty());
@@ -363,8 +363,20 @@ mod tests {
         assert!(d.held_keys().is_empty());
         // Last two events must be key-ups for the held keys.
         let events = &d.sink().events;
-        assert_eq!(events[events.len() - 2], RecordedEvent::Key { scan_code: 30, down: false });
-        assert_eq!(events[events.len() - 1], RecordedEvent::Key { scan_code: 31, down: false });
+        assert_eq!(
+            events[events.len() - 2],
+            RecordedEvent::Key {
+                scan_code: 30,
+                down: false
+            }
+        );
+        assert_eq!(
+            events[events.len() - 1],
+            RecordedEvent::Key {
+                scan_code: 31,
+                down: false
+            }
+        );
     }
 
     #[test]
@@ -385,16 +397,22 @@ mod tests {
         let without = grant(
             Permissions::SCREEN_VIEW | Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT,
         );
-        assert!(d.dispatch_clipboard_text(&without, 150, 7, "hello").is_err());
+        assert!(d
+            .dispatch_clipboard_text(&without, 150, 7, "hello")
+            .is_err());
         assert!(d.sink().events.is_empty());
 
         let with = grant(Permissions::SCREEN_VIEW | Permissions::CLIPBOARD);
         d.dispatch_clipboard_text(&with, 150, 7, "hello").unwrap();
-        assert_eq!(d.sink().events, vec![RecordedEvent::ClipboardText { len: 5 }]);
+        assert_eq!(
+            d.sink().events,
+            vec![RecordedEvent::ClipboardText { len: 5 }]
+        );
 
         let oversized = "x".repeat(clipboard::MAX_CLIPBOARD_TEXT + 1);
         assert!(matches!(
-            d.dispatch_clipboard_text(&with, 150, 7, &oversized).unwrap_err(),
+            d.dispatch_clipboard_text(&with, 150, 7, &oversized)
+                .unwrap_err(),
             InputError::ClipboardError(_)
         ));
         assert_eq!(d.sink().events.len(), 1);

@@ -61,10 +61,7 @@ impl OverlayError {
     }
 
     pub fn invalid(context: &'static str) -> Self {
-        Self {
-            code: 0,
-            context,
-        }
+        Self { code: 0, context }
     }
 }
 
@@ -200,12 +197,7 @@ pub fn current_opacity(hwnd: Hwnd) -> Result<u8, OverlayError> {
     let mut alpha: u8 = 0;
     let mut flags: u32 = 0;
     let ok = unsafe {
-        GetLayeredWindowAttributes(
-            hwnd as *mut c_void,
-            &mut cr_key,
-            &mut alpha,
-            &mut flags,
-        )
+        GetLayeredWindowAttributes(hwnd as *mut c_void, &mut cr_key, &mut alpha, &mut flags)
     };
     if ok == 0 {
         return Err(OverlayError::last("GetLayeredWindowAttributes"));
@@ -388,14 +380,7 @@ pub fn default_hotkeys() -> [HotkeyDef; 5] {
 pub fn register_hotkeys(hwnd: Hwnd, hotkeys: &[HotkeyDef]) -> Result<(), OverlayError> {
     ensure_window(hwnd)?;
     for hk in hotkeys {
-        let ok = unsafe {
-            RegisterHotKey(
-                hwnd as *mut c_void,
-                hk.id,
-                hk.modifiers,
-                hk.vk,
-            )
-        };
+        let ok = unsafe { RegisterHotKey(hwnd as *mut c_void, hk.id, hk.modifiers, hk.vk) };
         if ok == 0 {
             // Roll back any that were registered.
             for prev in hotkeys {

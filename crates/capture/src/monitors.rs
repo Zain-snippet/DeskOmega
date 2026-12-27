@@ -21,9 +21,7 @@ extern "system" {
     fn EnumDisplayMonitors(
         hdc: *mut c_void,
         lprc_clip: *const Rect,
-        lpfn_enum: Option<
-            unsafe extern "system" fn(isize, *mut c_void, *mut Rect, isize) -> i32,
-        >,
+        lpfn_enum: Option<unsafe extern "system" fn(isize, *mut c_void, *mut Rect, isize) -> i32>,
         dw_data: isize,
     ) -> i32;
     fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfoExW) -> i32;

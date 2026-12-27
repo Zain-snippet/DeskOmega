@@ -110,7 +110,10 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], ProtocolError> {
-        let end = self.pos.checked_add(n).ok_or(ProtocolError::InvalidLength)?;
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(ProtocolError::InvalidLength)?;
         if end > self.data.len() {
             return Err(ProtocolError::UnexpectedEof);
         }

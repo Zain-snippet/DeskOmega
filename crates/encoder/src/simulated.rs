@@ -47,7 +47,7 @@ impl VideoEncoder for SimulatedEncoder {
         let is_keyframe = force_keyframe
             || self.keyframe_requested
             || self.frame_id == 1
-            || self.frame_id % self.keyframe_interval == 0;
+            || self.frame_id.is_multiple_of(self.keyframe_interval);
         self.keyframe_requested = false;
         // Tiny deterministic synthetic payload (not a real codec bitstream).
         let mut data = Vec::with_capacity(16);

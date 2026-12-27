@@ -7,7 +7,7 @@
 //! (`pid` + session id + user SID); an agent cannot heartbeat or unregister a
 //! registration that belongs to another process/session.
 
-use crate::wire::{Reader, Writer, WireStatus};
+use crate::wire::{Reader, WireStatus, Writer};
 use crate::{IpcError, PeerIdentity};
 use std::collections::BTreeMap;
 
@@ -478,9 +478,7 @@ impl ServiceRequest {
             op::REGISTER_AGENT => Ok(ServiceRequest::RegisterAgent(
                 AgentRegistration::from_payload(payload)?,
             )),
-            op::AGENT_HEARTBEAT => Ok(ServiceRequest::Heartbeat(Heartbeat::from_payload(
-                payload,
-            )?)),
+            op::AGENT_HEARTBEAT => Ok(ServiceRequest::Heartbeat(Heartbeat::from_payload(payload)?)),
             op::UNREGISTER_AGENT => Ok(ServiceRequest::Unregister(Unregister::from_payload(
                 payload,
             )?)),
@@ -764,7 +762,9 @@ impl ServiceState {
                     ));
                 }
                 let entry = self.agents.get_mut(&hb.registration_id).ok_or_else(|| {
-                    ServiceError::NotFound("registration not found (expired or unregistered)".into())
+                    ServiceError::NotFound(
+                        "registration not found (expired or unregistered)".into(),
+                    )
                 })?;
                 Self::check_owner(entry, peer)?;
                 entry.last_seen_ms = now_ms;
@@ -783,7 +783,10 @@ impl ServiceState {
                     .get(&un.registration_id)
                     .ok_or_else(|| ServiceError::NotFound("registration not found".into()))?;
                 Self::check_owner(entry, peer)?;
-                let removed = self.agents.remove(&un.registration_id).expect("checked above");
+                let removed = self
+                    .agents
+                    .remove(&un.registration_id)
+                    .expect("checked above");
                 audit.push(ServiceAudit::Unregistered {
                     registration_id: un.registration_id,
                     session_id: removed.session_id,
@@ -848,7 +851,11 @@ mod tests {
         let p = peer(4242, 1);
 
         let outcome = state
-            .handle(&p, ServiceRequest::RegisterAgent(registration(1, 4242)), 1_000)
+            .handle(
+                &p,
+                ServiceRequest::RegisterAgent(registration(1, 4242)),
+                1_000,
+            )
             .unwrap();
         let id = match outcome.reply {
             ServiceReply::Registered(r) => r.registration_id,
@@ -861,11 +868,19 @@ mod tests {
 
         // Spoofing another pid/session in RegisterAgent is rejected.
         assert!(matches!(
-            state.handle(&p, ServiceRequest::RegisterAgent(registration(1, 9999)), 1_000),
+            state.handle(
+                &p,
+                ServiceRequest::RegisterAgent(registration(1, 9999)),
+                1_000
+            ),
             Err(ServiceError::Unauthorized(_))
         ));
         assert!(matches!(
-            state.handle(&p, ServiceRequest::RegisterAgent(registration(2, 4242)), 1_000),
+            state.handle(
+                &p,
+                ServiceRequest::RegisterAgent(registration(2, 4242)),
+                1_000
+            ),
             Err(ServiceError::Unauthorized(_))
         ));
 
@@ -892,7 +907,9 @@ mod tests {
             Err(ServiceError::Unauthorized(_)) | Err(ServiceError::NotFound(_))
         ));
         // Real owner refreshes.
-        let ack = state.handle(&p, ServiceRequest::Heartbeat(hb.clone()), 2_000).unwrap();
+        let ack = state
+            .handle(&p, ServiceRequest::Heartbeat(hb.clone()), 2_000)
+            .unwrap();
         assert!(matches!(ack.reply, ServiceReply::HeartbeatAck(_)));
 
         // Heartbeat after TTL is NotFound because the entry was pruned.
@@ -904,7 +921,11 @@ mod tests {
 
         // Re-register then unregister.
         let outcome = state
-            .handle(&p, ServiceRequest::RegisterAgent(registration(1, 4242)), late)
+            .handle(
+                &p,
+                ServiceRequest::RegisterAgent(registration(1, 4242)),
+                late,
+            )
             .unwrap();
         let id2 = match outcome.reply {
             ServiceReply::Registered(r) => r.registration_id,
@@ -920,7 +941,9 @@ mod tests {
             state.handle(&other, ServiceRequest::Unregister(unreg.clone()), late),
             Err(ServiceError::Unauthorized(_)) | Err(ServiceError::NotFound(_))
         ));
-        let done = state.handle(&p, ServiceRequest::Unregister(unreg), late).unwrap();
+        let done = state
+            .handle(&p, ServiceRequest::Unregister(unreg), late)
+            .unwrap();
         assert_eq!(done.reply, ServiceReply::Ack);
         assert_eq!(state.registered_count(), 0);
     }
@@ -990,7 +1013,10 @@ mod tests {
             session_id: 1,
             uptime_ms: 77,
         };
-        assert_eq!(Pong::from_payload(&pong.to_payload().unwrap()).unwrap(), pong);
+        assert_eq!(
+            Pong::from_payload(&pong.to_payload().unwrap()).unwrap(),
+            pong
+        );
 
         let info = ServiceInfo {
             service_version: "0.1.0".into(),
