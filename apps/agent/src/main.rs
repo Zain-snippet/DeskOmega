@@ -29,6 +29,7 @@
 //!   and a `ReleaseKeys` pulse; input is dropped as soon as revocation lands.
 
 use capture::{enumerate_monitors, probe_dxgi, CaptureError, DxgiCapture, FrameCapture};
+use chat::dispatch_chat_text;
 use encoder::{Codec, MftEncoder, RawFrame, VideoEncoder};
 use input::{InputDispatcher, InputError, InputSink, Win32InputSink};
 use ipc::service::{
@@ -974,6 +975,21 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                     reason: GOODBYE_PERMISSION,
                 };
                 close = true;
+            }
+            Message::ChatText { ref text } => {
+                match dispatch_chat_text(&grant, now, frame_epoch, 0, text) {
+                    Ok(()) => {
+                        reply = Message::Heartbeat { seq: 0 };
+                        close = false;
+                    }
+                    Err(e) => {
+                        eprintln!("[agent] chat rejected (type {}): {e}", msg.type_code());
+                        reply = Message::Goodbye {
+                            reason: goodbye_reason(&e),
+                        };
+                        close = true;
+                    }
+                }
             }
             other => match dispatcher.handle_protocol_input(&grant, now, frame_epoch, &other) {
                 Ok(()) => {

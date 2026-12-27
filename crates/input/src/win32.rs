@@ -228,9 +228,10 @@ impl InputSink for Win32InputSink {
             return Err(InputError::Sink("Failed to empty clipboard".into()));
         }
 
-        // Convert text to UTF-8 bytes and allocate global memory
-        let text_bytes = text.as_bytes();
-        let total_len = text_bytes.len() + 1; // +1 for null terminator
+        // Convert UTF-8 text to UTF-16 for CF_UNICODETEXT
+        // CF_UNICODETEXT expects null-terminated UTF-16
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let total_len = (wide.len() + 1) * 2; // characters * 2 bytes + null terminator (2 bytes)
         let hGlobal = unsafe { raw::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_len) };
         if hGlobal.is_null() {
             unsafe { raw::CloseClipboard() };
@@ -244,15 +245,13 @@ impl InputSink for Win32InputSink {
             return Err(InputError::Sink("Failed to lock global memory".into()));
         }
 
-        // Copy the text (including null terminator) into the locked memory
-        let dest = locked as *mut u8;
-        let mut i = 0;
+        // Copy the UTF-16 text (including null terminator) into the locked memory
+        let dest = locked as *mut u16;
         unsafe {
-            while i < text_bytes.len() {
-                *dest.add(i) = text_bytes[i];
-                i += 1;
+            for i in 0..wide.len() {
+                *dest.add(i) = wide[i];
             }
-            *dest.add(i) = 0;
+            *dest.add(wide.len()) = 0; // Null terminator
         }
 
         // Unlock the memory

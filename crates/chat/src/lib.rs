@@ -1,12 +1,11 @@
 //! Chat message handling with grant enforcement and audit logging.
-//!
 //! Chat messages are a distinct channel with their own grant requirements
 //! and audit entries. Each message is bounded by MAX_CHAT_PAYLOAD and must
 //! pass grant verification before being processed.
 
 use input::error::InputError;
 
-use security::{Capability, SecurityError};
+use security::{Capability, SecurityError, SessionGrant};
 
 /// Maximum payload size for a chat text message.
 pub const MAX_CHAT_PAYLOAD: usize = 8 * 1024;
@@ -45,21 +44,24 @@ pub fn audit_chat_message_sent(session_epoch: u64, seq: u64, text_len: usize) ->
 /// The client must have the `Capability::Chat` permission in their grant.
 /// If authorization fails, the sink is never invoked and an error is returned.
 pub fn dispatch_chat_text(
+    grant: &SessionGrant,
     now_ms: u64,
     epoch: u64,
     seq: u64,
     text: &str,
 ) -> Result<(), InputError> {
     // Enforce grant requirement for Chat capability
-    // In full implementation, the dispatcher would be passed here
-    // For now validate payload size and return
-    // Check payload size
+    grant
+        .require(now_ms, epoch, Capability::Chat)
+        .map_err(InputError::Security)?;
+
+    // Validate payload size
     if text.len() > MAX_CHAT_PAYLOAD {
         return Err(InputError::Security(SecurityError::PermissionDenied(Capability::Chat)));
     }
 
     // Record audit event for message sent
-    let _ = audit_chat_message_sent(0, seq, text.len());
+    let _ = audit_chat_message_sent(grant.session_epoch(), seq, text.len());
 
     // TODO: Forward the message to the appropriate recipient/sink
     // For now, just acknowledge and record the audit event
