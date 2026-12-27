@@ -6,7 +6,7 @@
 
 use core::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -251,6 +251,101 @@ impl FileManifest {
             });
         }
         Ok(out)
+    }
+}
+
+/// Streaming sender for a local file: hashes and chunks without buffering the
+/// whole file in memory.
+///
+/// The manifest is computed by a bounded streaming FNV-1a pass; chunks are
+/// read on demand from the open file. Sending code still performs its own
+/// per-message size checks (`MAX_CHUNK_SIZE`/`MAX_FILE_CHUNK_PAYLOAD`).
+pub struct FileSender {
+    manifest: FileManifest,
+    file: File,
+}
+
+impl FileSender {
+    /// Open `path` and build its [`FileManifest`] with a streaming checksum.
+    pub fn open(path: &Path, chunk_size: u32) -> Result<Self, FileError> {
+        if chunk_size == 0 || chunk_size as usize > MAX_CHUNK_SIZE {
+            return Err(FileError::InvalidChunkSize(chunk_size));
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(FileError::InvalidName)?;
+        validate_file_name(name)?;
+        let meta = fs::metadata(path).map_err(|e| FileError::Io(format!("metadata: {e}")))?;
+        if !meta.is_file() {
+            return Err(FileError::Io("not a regular file".into()));
+        }
+        let total_len = meta.len();
+        if total_len > MAX_TRANSFER_LEN {
+            return Err(FileError::TooLarge(total_len));
+        }
+        let chunk_count_u64 = if total_len == 0 {
+            0
+        } else {
+            total_len.div_ceil(chunk_size as u64)
+        };
+        let chunk_count = u32::try_from(chunk_count_u64).map_err(|_| FileError::Overflow)?;
+        let mut file = File::open(path).map_err(|e| FileError::Io(format!("open: {e}")))?;
+        let mut hasher = Fnv1a64::new();
+        let mut buf = vec![0u8; (chunk_size as usize).min(MAX_CHUNK_SIZE)];
+        let mut hashed = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| FileError::Io(format!("read: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            hashed = hashed.checked_add(n as u64).ok_or(FileError::Overflow)?;
+            if hashed > MAX_TRANSFER_LEN {
+                return Err(FileError::TooLarge(hashed));
+            }
+            hasher.update(&buf[..n]);
+        }
+        if hashed != total_len {
+            return Err(FileError::Io("file size changed while reading".into()));
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| FileError::Io(format!("seek: {e}")))?;
+        let manifest = FileManifest {
+            name: name.to_owned(),
+            total_len,
+            chunk_size,
+            chunk_count,
+            checksum: hasher.finish(),
+        };
+        Ok(Self { manifest, file })
+    }
+
+    pub fn manifest(&self) -> &FileManifest {
+        &self.manifest
+    }
+
+    /// Read chunk `index`, returning exactly the length implied by the
+    /// manifest (including a short final chunk).
+    pub fn read_chunk(&mut self, index: u32) -> Result<Vec<u8>, FileError> {
+        if index >= self.manifest.chunk_count {
+            return Err(FileError::ChunkIndexOutOfRange {
+                index,
+                count: self.manifest.chunk_count,
+            });
+        }
+        let start = index as u64 * self.manifest.chunk_size as u64;
+        let remaining = self.manifest.total_len - start;
+        let len = remaining.min(self.manifest.chunk_size as u64) as usize;
+        self.file
+            .seek(SeekFrom::Start(start))
+            .map_err(|e| FileError::Io(format!("seek chunk: {e}")))?;
+        let mut buf = vec![0u8; len];
+        self.file
+            .read_exact(&mut buf)
+            .map_err(|e| FileError::Io(format!("read chunk: {e}")))?;
+        Ok(buf)
     }
 }
 
@@ -829,6 +924,53 @@ mod tests {
         let done = rx.finish(&mut quota).unwrap();
         assert_eq!(fs::read(&done.path).unwrap(), Vec::<u8>::new());
         assert_eq!(done.total_len, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sender_streams_chunks_into_receiver_roundtrip() {
+        let dir = temp_dir("sender");
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("payload.bin");
+        let data: Vec<u8> = (0..(32 * 1024 + 777u32)).map(|i| (i % 251) as u8).collect();
+        fs::write(&src_path, &data).unwrap();
+        let mut sender = FileSender::open(&src_path, 16 * 1024).unwrap();
+        let m = sender.manifest().clone();
+        assert_eq!(m.name, "payload.bin");
+        assert_eq!(m.total_len, data.len() as u64);
+        assert_eq!(m.chunk_count, 3);
+        assert_eq!(m.checksum, fnv1a64(&data));
+        let receive_dir = dir.join("recv");
+        let mut quota = TransferQuota::default();
+        let mut rx = TransferReceiver::begin(&receive_dir, m.clone(), &quota, 1).unwrap();
+        for index in 0..m.chunk_count {
+            let chunk = sender.read_chunk(index).unwrap();
+            rx.push_chunk(index, &chunk).unwrap();
+        }
+        assert!(matches!(
+            sender.read_chunk(m.chunk_count).unwrap_err(),
+            FileError::ChunkIndexOutOfRange { .. }
+        ));
+        let done = rx.finish(&mut quota).unwrap();
+        assert_eq!(fs::read(&done.path).unwrap(), data);
+        assert_eq!(quota.used_bytes(), data.len() as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sender_handles_empty_file_and_rejects_bad_names() {
+        let dir = temp_dir("sender-empty");
+        fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        let sender = FileSender::open(&empty, 4096).unwrap();
+        assert_eq!(sender.manifest().chunk_count, 0);
+        assert_eq!(sender.manifest().checksum, fnv1a64(&[]));
+        assert!(FileSender::open(&dir, 4096).is_err());
+        let missing = dir.join("missing.bin");
+        assert!(FileSender::open(&missing, 4096).is_err());
+        assert!(FileSender::open(&empty, 0).is_err());
+        assert!(FileSender::open(&empty, MAX_CHUNK_SIZE as u32 + 1).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

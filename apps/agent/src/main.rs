@@ -28,6 +28,8 @@
 //!   Sessions poll a shared revocation generation via `tokio::sync::Notify`
 //!   and a `ReleaseKeys` pulse; input is dropped as soon as revocation lands.
 
+mod audio_plane;
+
 use capture::{enumerate_monitors, probe_dxgi, CaptureError, DxgiCapture, FrameCapture};
 use chat::dispatch_chat_text;
 use encoder::{Codec, MftEncoder, RawFrame, VideoEncoder};
@@ -133,7 +135,6 @@ impl ControlSignals {
     }
 }
 
-const GOODBYE_NO_GRANT: u16 = 1;
 const GOODBYE_BAD_GRANT: u16 = 2;
 const GOODBYE_PERMISSION: u16 = 3;
 const GOODBYE_GRANT_INVALID: u16 = 4;
@@ -839,6 +840,19 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
         eprintln!("[agent] video disabled by --no-video");
     }
 
+    // Audio plane (Opus over QUIC DATAGRAMs) starts only when the issued grant
+    // carries the explicit Audio capability; workers re-check the grant on
+    // every packet/tick so expiry stops capture and playback immediately.
+    let audio_session = audio_plane::AgentAudioSession::start(
+        conn.clone(),
+        epoch,
+        grant.clone(),
+        policy.audit.clone(),
+    );
+    if audio_session.is_some() {
+        eprintln!("[agent] audio plane enabled for session (Capability::Audio granted)");
+    }
+
     let mut input_revoked = false;
     let mut seen_revocation = issued_generation;
     let mut seen_release = policy.signals.release_generation();
@@ -1330,7 +1344,10 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
         }
     }
 
-    // Stop the video worker promptly, then release any held keys.
+    // Stop the audio and video workers promptly, then release any held keys.
+    if let Some(audio) = audio_session {
+        audio.stop();
+    }
     stop_video.store(true, Ordering::Relaxed);
     if let Some(handle) = video_handle {
         let _ = tokio::task::spawn_blocking(move || {
@@ -2177,7 +2194,7 @@ fn print_help() {
     println!("        [--codec auto|h264|hevc] [--fps <1-120>] [--bitrate <bps>]");
     println!("        [--no-video] [--cert-out <pinned-cert.der>] [--grant-ttl-sec <s>]");
     println!("        [--allow-audio] [--allow-clipboard] [--allow-file-transfer] [--allow-tunnel]");
-    println!("        [--identity <file>] [--pairings <file>] [--audit-log <file>]");
+    println!("        [--receive-dir <dir>] [--identity <file>] [--pairings <file>] [--audit-log <file>]");
     println!("        [--unattended [<profile-file>]] [--allow-unpaired]");
     println!("  agent --probe      Print hardware/runtime probes and exit");
     println!("  agent --pair <64-hex viewer public key> [--pairings <file>]");
@@ -2205,6 +2222,8 @@ fn print_help() {
     println!("permissions intersected with the current agent policy and rate-limited/locked");
     println!("out after repeated failures. --audit-log appends JSON-lines audit events");
     println!("(session/auth/pairing/permission/update) with secret fields redacted.");
+    println!("--receive-dir sets the confined destination for incoming file transfers (default");
+    println!("%LOCALAPPDATA%\\DeskOmega\\Received); per-session quota is 512 MiB.");
     println!("Control pipe commands: ping, status, release (release held keys), revoke (drop");
     println!("input for all active sessions immediately; video keeps streaming).");
     println!("By default the agent registers with the system_service pipe");

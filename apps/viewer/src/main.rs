@@ -37,16 +37,18 @@ use overlay_win32::{
 use protocol::{decode_video_datagram, Message, Permissions, PROTOCOL_VERSION};
 use security::unattended::{self, Argon2Params, UNATTENDED_PROTOCOL_VERSION};
 use security::{
-    create_client_proof, parse_hex_key, store, verify_server_proof, SessionGrant,
+    create_client_proof, parse_hex_key, store, verify_server_proof, Capability, SessionGrant,
 };
 use zeroize::Zeroizing;
 use std::collections::BTreeSet;
 use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+mod features;
 
 const CLASS_NAME: &str = "DeskOmegaViewerOverlayWindow";
 const PRESET_LOW: u8 = 160;
@@ -674,6 +676,16 @@ struct ClientConfig {
     /// zeroizing memory and never logged.
     password_stdin: bool,
     password: Option<Zeroizing<String>>,
+    /// Phase 9 one-shot requests sent after the grant is received.
+    clipboard: Option<String>,
+    clipboard_local: bool,
+    files: Vec<PathBuf>,
+    chat: Vec<String>,
+    /// `--audio-mic`: capture the viewer microphone and stream Opus to the
+    /// agent when the grant carries `Audio`.
+    audio_mic: bool,
+    /// `--no-audio`: do not decode/play incoming audio datagrams.
+    no_audio: bool,
 }
 
 fn push_decoded_frame(frame: decoder::DecodedFrame) {
@@ -759,6 +771,111 @@ fn goodbye_hint(reason: u16) -> &'static str {
         10 => "unattended authentication locked out",
         _ => "unknown reason",
     }
+}
+
+struct MicGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for MicGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_viewer_mic_worker(
+    conn: quinn::Connection,
+    epoch: u64,
+    grant: SessionGrant,
+    stop: Arc<AtomicBool>,
+) {
+    let mut capture = match audio::WasapiCapture::new_microphone() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[viewer] audio mic unavailable: {e}");
+            return;
+        }
+    };
+    let mut encoder = match audio::AudioEncoder::new() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[viewer] audio mic encoder unavailable: {e}");
+            return;
+        }
+    };
+    let frame_samples = audio::AUDIO_FRAME_SAMPLES;
+    let max_pending = frame_samples * 10;
+    let mut pending: Vec<i16> = Vec::with_capacity(frame_samples * 2);
+    let mut seq = 0u32;
+    let mut sent = 0u64;
+    let mut errors = 0u64;
+    let started = Instant::now();
+    eprintln!("[viewer] audio mic capture started (Opus 48kHz mono 20ms)");
+    while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
+        if grant.require(unix_ms(), epoch, Capability::Audio).is_err() {
+            eprintln!("[viewer] audio mic stopped: grant no longer permits Audio");
+            break;
+        }
+        match capture.read_available() {
+            Ok(samples) => pending.extend_from_slice(&samples),
+            Err(e) => {
+                errors += 1;
+                if errors <= 3 {
+                    eprintln!("[viewer] audio mic capture error: {e}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        }
+        if pending.len() > max_pending {
+            let excess = pending.len() - frame_samples * 2;
+            pending.drain(..excess);
+        }
+        while pending.len() >= frame_samples
+            && !stop.load(Ordering::Relaxed)
+            && conn.close_reason().is_none()
+        {
+            let frame: Vec<i16> = pending.drain(..frame_samples).collect();
+            let opus = match encoder.encode(&frame) {
+                Ok(o) => o,
+                Err(e) => {
+                    errors += 1;
+                    if errors <= 3 {
+                        eprintln!("[viewer] audio mic encode error: {e}");
+                    }
+                    continue;
+                }
+            };
+            if opus.is_empty() || opus.len() > protocol::MAX_AUDIO_PAYLOAD {
+                errors += 1;
+                continue;
+            }
+            let ts = started.elapsed().as_micros() as u64;
+            match networking::send_audio_packet(&conn, epoch, seq, ts, &opus) {
+                Ok(()) => {
+                    seq = seq.wrapping_add(1);
+                    sent += 1;
+                }
+                Err(e) => {
+                    errors += 1;
+                    if conn.close_reason().is_some() {
+                        break;
+                    }
+                    if errors <= 5 {
+                        eprintln!("[viewer] audio mic send error: {e}");
+                    }
+                }
+            }
+        }
+        if pending.len() < frame_samples {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    eprintln!("[viewer] audio mic stopped: packets={sent} errors={errors}");
 }
 
 async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
@@ -1038,7 +1155,83 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
         }
     });
 
-    // 5) Media loop: QUIC DATAGRAMs (video fragments) + reliable control streams.
+    // Phase 9 feature requests (clipboard / file transfer / chat). These use
+    // dedicated reliable request/response channels and are refused by the
+    // agent unless the grant carries the matching capability.
+    let feature_requests = features::FeatureRequests {
+        clipboard: cfg.clipboard.clone(),
+        clipboard_local: cfg.clipboard_local,
+        files: cfg.files.clone(),
+        chat: cfg.chat.clone(),
+    };
+    if !feature_requests.is_empty() {
+        features::run_requested(&conn, epoch, &feature_requests).await?;
+    }
+
+    // Audio plane: incoming Opus datagrams are decoded in the same datagram
+    // dispatch as video and gated by the grant on every packet. Optional mic
+    // capture streams Opus to the agent on an independent worker.
+    let audio_granted = grant.require(unix_ms(), epoch, Capability::Audio).is_ok();
+    let mut audio_playout = if audio_granted && !cfg.no_audio {
+        match audio::AudioPlayout::new(8) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("[viewer] audio playout unavailable: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut audio_player = if audio_playout.is_some() {
+        match audio::AudioPlayer::start() {
+            Ok(p) => {
+                eprintln!(
+                    "[viewer] audio playback started: device_rate={}Hz channels={}",
+                    p.device_rate(),
+                    p.device_channels()
+                );
+                Some(p)
+            }
+            Err(e) => {
+                eprintln!("[viewer] audio playback unavailable: {e}");
+                audio_playout = None;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut audio_packets = 0u64;
+    let mut audio_frames = 0u64;
+    let mut audio_rejected = 0u64;
+    let mut audio_revoked = false;
+    let (audio_mic_stop, _audio_mic_guard) = if cfg.audio_mic && audio_granted {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mic_conn = conn.clone();
+        let mic_grant = grant.clone();
+        let mic_stop = stop.clone();
+        match std::thread::Builder::new()
+            .name("viewer-audio-mic".into())
+            .spawn(move || run_viewer_mic_worker(mic_conn, epoch, mic_grant, mic_stop))
+        {
+            Ok(handle) => (
+                stop.clone(),
+                Some(MicGuard {
+                    stop,
+                    handle: Some(handle),
+                }),
+            ),
+            Err(e) => {
+                eprintln!("[viewer] audio mic worker failed to start: {e}");
+                (stop, None)
+            }
+        }
+    } else {
+        (Arc::new(AtomicBool::new(false)), None)
+    };
+
+    // 5) Media loop: QUIC DATAGRAMs (video fragments + audio packets) + reliable control streams.
     let mut decoder: Option<MfVideoDecoder> = None;
     let mut reassembler = VideoReassembler::new();
     let mut last_keyframe_req = Instant::now() - Duration::from_secs(10);
@@ -1060,12 +1253,42 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                 "[viewer] session closing (completed={} failed={} active={}); sent QUIC CONNECTION_CLOSE",
                 session_completed, session_failed, session_active
             );
+            if audio_packets > 0 || audio_rejected > 0 {
+                eprintln!(
+                    "[viewer] audio summary: packets={audio_packets} decoded_frames={audio_frames} rejected={audio_rejected} revoked={audio_revoked}"
+                );
+            }
             // Give the QUIC endpoint driver time to transmit the
             // CONNECTION_CLOSE frame before the runtime is dropped.
             tokio::time::sleep(Duration::from_millis(100)).await;
             return Ok(());
         }
         tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(20)), if audio_playout.is_some() => {
+                if grant.require(unix_ms(), epoch, Capability::Audio).is_err() {
+                    audio_revoked = true;
+                    audio_playout = None;
+                    if let Some(p) = audio_player.take() {
+                        eprintln!(
+                            "[viewer] audio playback stopped: grant no longer permits Audio (frames_written={})",
+                            p.frames_written()
+                        );
+                        p.stop();
+                    }
+                    audio_mic_stop.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                if let Some(playout) = audio_playout.as_mut() {
+                    if let Ok(frames) = playout.tick(unix_ms()) {
+                        audio_frames += frames.len() as u64;
+                        if let Some(player) = audio_player.as_mut() {
+                            for frame in frames {
+                                let _ = player.try_push(frame);
+                            }
+                        }
+                    }
+                }
+            }
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
                 continue;
             }
@@ -1074,6 +1297,50 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                     Ok(b) => b,
                     Err(e) => return Err(format!("datagram channel closed: {e}")),
                 };
+                if audio_playout.is_some() {
+                    if let Ok(audio_dg) = networking::recv_audio_datagram(&bytes) {
+                        if audio_dg.session_epoch != epoch {
+                            audio_rejected += 1;
+                            continue;
+                        }
+                        if grant.require(unix_ms(), epoch, Capability::Audio).is_err() {
+                            audio_rejected += 1;
+                            audio_revoked = true;
+                            audio_playout = None;
+                            if let Some(p) = audio_player.take() {
+                                p.stop();
+                            }
+                            audio_mic_stop.store(true, Ordering::SeqCst);
+                            continue;
+                        }
+                        if audio_dg.payload.is_empty()
+                            || audio_dg.payload.len() > protocol::MAX_AUDIO_PAYLOAD
+                        {
+                            audio_rejected += 1;
+                            continue;
+                        }
+                        if let Some(playout) = audio_playout.as_mut() {
+                            let packet = audio::AudioPacket {
+                                seq: audio_dg.header.seq,
+                                timestamp_us: audio_dg.header.timestamp_us,
+                                opus: audio_dg.payload,
+                            };
+                            match playout.push_packet(packet, unix_ms()) {
+                                Ok(frames) => {
+                                    audio_packets += 1;
+                                    audio_frames += frames.len() as u64;
+                                    if let Some(player) = audio_player.as_mut() {
+                                        for frame in frames {
+                                            let _ = player.try_push(frame);
+                                        }
+                                    }
+                                }
+                                Err(_) => audio_rejected += 1,
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let vid = match decode_video_datagram(&bytes) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1549,6 +1816,8 @@ fn print_help() {
     println!("         [--server-key <ed25519-pubkey-hex>] [--frames <N>] [--bmp <path>]");
     println!("         [--timeout-ms <ms>] [--control] [--input-demo]");
     println!("         [--identity <file>] [--password-stdin]");
+    println!("         [--send-clipboard <text>] [--send-clipboard-local] [--send-file <path>]...");
+    println!("         [--chat <text>]... [--audio-mic] [--no-audio]");
     println!("                    Connect to an agent, authenticate, decode and render live video");
     println!("                    --control lets the overlay send keyboard/mouse input when the");
     println!("                    agent-issued grant allows it (overlay window must have focus);");
@@ -1556,6 +1825,11 @@ fn print_help() {
     println!("                    --password-stdin reads one unattended password line from stdin");
     println!("                    (zeroized; used only if the agent sends PasswordChallenge);");
     println!("                    --identity overrides the DPAPI-protected identity file");
+    println!("                    --send-clipboard/--send-file/--chat send Phase 9 requests");
+    println!("                    over reliable channels (agent grant required);");
+    println!("                    --send-clipboard-local reads the local clipboard first;");
+    println!("                    audio playback is automatic when the grant allows Audio");
+    println!("                    (--no-audio disables it); --audio-mic streams microphone Opus");
     println!("  viewer --show-identity [--identity <file>]");
     println!("                    Print this viewer's persistent device_id + Ed25519 public key");
     println!("                    (pair it on the agent with: agent --pair <public_key>)");
@@ -1675,6 +1949,12 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
     let mut input_demo = false;
     let mut identity_path: Option<PathBuf> = None;
     let mut password_stdin = false;
+    let mut clipboard: Option<String> = None;
+    let mut clipboard_local = false;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut chat: Vec<String> = Vec::new();
+    let mut audio_mic = false;
+    let mut no_audio = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1742,6 +2022,24 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
                 identity_path = Some(PathBuf::from(value));
             }
             "--password-stdin" => password_stdin = true,
+            "--send-clipboard" => {
+                i += 1;
+                let value = args.get(i).ok_or("--send-clipboard requires text")?;
+                clipboard = Some(value.clone());
+            }
+            "--send-clipboard-local" => clipboard_local = true,
+            "--send-file" => {
+                i += 1;
+                let value = args.get(i).ok_or("--send-file requires a file path")?;
+                files.push(PathBuf::from(value));
+            }
+            "--chat" => {
+                i += 1;
+                let value = args.get(i).ok_or("--chat requires message text")?;
+                chat.push(value.clone());
+            }
+            "--audio-mic" => audio_mic = true,
+            "--no-audio" => no_audio = true,
             other => return Err(format!("unknown argument '{other}' for --connect mode")),
         }
         i += 1;
@@ -1775,6 +2073,12 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
         identity_path,
         password_stdin,
         password: None,
+        clipboard,
+        clipboard_local,
+        files,
+        chat,
+        audio_mic,
+        no_audio,
     }))
 }
 
