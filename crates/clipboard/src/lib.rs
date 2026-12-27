@@ -1,23 +1,50 @@
-//! Clipboard plane logic.
+//! Clipboard plane logic and bounded Win32 text integration.
 //!
-//! Win32 text clipboard access requires an interactive window station; the
-//! change detector only calls the side-effect-free `GetClipboardSequenceNumber`.
-//! Payloads are bounded to `MAX_CLIPBOARD_TEXT` UTF-8 bytes before encode or
-//! decode (checked allocations).
+//! Payloads are validated as UTF-8 and capped at [`MAX_CLIPBOARD_TEXT`] bytes
+//! before encode, decode, or any Win32 clipboard operation. Win32 clipboard
+//! text is exchanged as null-terminated UTF-16 (`CF_UNICODETEXT`) and copied
+//! into/out of `HGLOBAL` memory with explicit size checks.
 
+use core::ffi::c_void;
 use core::fmt;
 
 pub const MAX_CLIPBOARD_TEXT: usize = 64 * 1024;
 
-#[link(name = "user32")]
-extern "system" {
-    fn GetClipboardSequenceNumber() -> u32;
+const CF_UNICODETEXT: u32 = 0x0001;
+const GMEM_MOVEABLE: u32 = 0x0002;
+const GMEM_ZEROINIT: u32 = 0x0004;
+const ERROR_SUCCESS: u32 = 0;
+
+#[allow(non_snake_case)]
+mod raw {
+    use core::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetLastError() -> u32;
+        pub fn SetLastError(dwErrCode: u32);
+        pub fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut c_void;
+        pub fn GlobalLock(pv: *mut c_void) -> *mut c_void;
+        pub fn GlobalUnlock(pv: *mut c_void) -> i32;
+        pub fn GlobalFree(pv: *mut c_void) -> *mut c_void;
+        pub fn GlobalSize(hMem: *mut c_void) -> usize;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn OpenClipboard(hWndNewOwner: *mut c_void) -> i32;
+        pub fn EmptyClipboard() -> i32;
+        pub fn SetClipboardData(uFormat: u32, hMem: *mut c_void) -> *mut c_void;
+        pub fn GetClipboardData(uFormat: u32) -> *mut c_void;
+        pub fn CloseClipboard() -> i32;
+        pub fn GetClipboardSequenceNumber() -> u32;
+    }
 }
 
 /// Side-effect-free clipboard change counter. Returns 0 when no window
 /// station is available.
 pub fn clipboard_sequence_number() -> u32 {
-    unsafe { GetClipboardSequenceNumber() }
+    unsafe { raw::GetClipboardSequenceNumber() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +53,9 @@ pub enum ClipboardError {
     Truncated,
     InvalidUtf8,
     TrailingBytes,
+    InvalidUtf16,
+    Empty,
+    Win32(&'static str),
 }
 
 impl fmt::Display for ClipboardError {
@@ -37,11 +67,125 @@ impl fmt::Display for ClipboardError {
             ClipboardError::Truncated => write!(f, "truncated clipboard payload"),
             ClipboardError::InvalidUtf8 => write!(f, "clipboard payload is not valid UTF-8"),
             ClipboardError::TrailingBytes => write!(f, "trailing bytes after clipboard payload"),
+            ClipboardError::InvalidUtf16 => write!(f, "clipboard data is not valid UTF-16"),
+            ClipboardError::Empty => write!(f, "clipboard contains no unicode text"),
+            ClipboardError::Win32(op) => write!(f, "Win32 clipboard operation failed: {op}"),
         }
     }
 }
 
 impl std::error::Error for ClipboardError {}
+
+/// Validate bounded clipboard text before encode or Win32 write.
+pub fn validate_text(text: &str) -> Result<(), ClipboardError> {
+    if text.len() > MAX_CLIPBOARD_TEXT {
+        return Err(ClipboardError::TooLarge {
+            len: text.len(),
+            max: MAX_CLIPBOARD_TEXT,
+        });
+    }
+    Ok(())
+}
+
+/// Closes the clipboard on all exit paths once `OpenClipboard` succeeded.
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            raw::CloseClipboard();
+        }
+    }
+}
+
+fn open_clipboard() -> Result<ClipboardGuard, ClipboardError> {
+    let opened = unsafe { raw::OpenClipboard(core::ptr::null_mut()) };
+    if opened == 0 {
+        return Err(ClipboardError::Win32("OpenClipboard"));
+    }
+    Ok(ClipboardGuard)
+}
+
+/// Read bounded Unicode text from the Win32 clipboard.
+///
+/// The returned string is re-validated against [`MAX_CLIPBOARD_TEXT`] in UTF-8
+/// bytes after UTF-16 decoding. The caller owns the returned `String`.
+pub fn read_clipboard_text() -> Result<String, ClipboardError> {
+    let _guard = open_clipboard()?;
+    let handle = unsafe { raw::GetClipboardData(CF_UNICODETEXT) };
+    if handle.is_null() {
+        return Err(ClipboardError::Win32("GetClipboardData"));
+    }
+    let byte_len = unsafe { raw::GlobalSize(handle) };
+    if byte_len == 0 {
+        return Err(ClipboardError::Win32("GlobalSize"));
+    }
+    // Bound the read to MAX_CLIPBOARD_TEXT UTF-16 code units plus terminator
+    // before creating any slice, so a hostile giant clipboard block cannot
+    // cause an unbounded allocation.
+    let max_words = MAX_CLIPBOARD_TEXT + 1;
+    let words = (byte_len / 2).min(max_words);
+    let locked = unsafe { raw::GlobalLock(handle) };
+    if locked.is_null() {
+        return Err(ClipboardError::Win32("GlobalLock"));
+    }
+    let slice = unsafe { core::slice::from_raw_parts(locked as *const u16, words) };
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let text = String::from_utf16(&slice[..end]).map_err(|_| ClipboardError::InvalidUtf16);
+    let _ = unsafe { raw::GlobalUnlock(handle) };
+    let text = text?;
+    validate_text(&text)?;
+    Ok(text)
+}
+
+/// Write bounded UTF-8 text to the Win32 clipboard as `CF_UNICODETEXT`.
+pub fn write_clipboard_text(text: &str) -> Result<(), ClipboardError> {
+    validate_text(text)?;
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let total_units = wide.len().checked_add(1).ok_or(ClipboardError::TooLarge {
+        len: usize::MAX,
+        max: MAX_CLIPBOARD_TEXT,
+    })?;
+    let total_bytes = total_units.checked_mul(2).ok_or(ClipboardError::TooLarge {
+        len: usize::MAX,
+        max: MAX_CLIPBOARD_TEXT,
+    })?;
+
+    let _guard = open_clipboard()?;
+    if unsafe { raw::EmptyClipboard() } == 0 {
+        return Err(ClipboardError::Win32("EmptyClipboard"));
+    }
+    let h_global = unsafe { raw::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) };
+    if h_global.is_null() {
+        return Err(ClipboardError::Win32("GlobalAlloc"));
+    }
+    let locked = unsafe { raw::GlobalLock(h_global) };
+    if locked.is_null() {
+        unsafe { raw::GlobalFree(h_global) };
+        return Err(ClipboardError::Win32("GlobalLock"));
+    }
+    let dest = locked as *mut u16;
+    unsafe {
+        for (i, unit) in wide.iter().enumerate() {
+            *dest.add(i) = *unit;
+        }
+        *dest.add(wide.len()) = 0;
+    }
+    unsafe { raw::SetLastError(ERROR_SUCCESS) };
+    let unlocked = unsafe { raw::GlobalUnlock(h_global) };
+    if unlocked == 0 && unsafe { raw::GetLastError() } != ERROR_SUCCESS {
+        unsafe { raw::GlobalFree(h_global) };
+        return Err(ClipboardError::Win32("GlobalUnlock"));
+    }
+
+    let set = unsafe { raw::SetClipboardData(CF_UNICODETEXT, h_global) };
+    if set.is_null() {
+        unsafe { raw::GlobalFree(h_global) };
+        return Err(ClipboardError::Win32("SetClipboardData"));
+    }
+    // On success the clipboard owns h_global; it must not be freed here.
+    Ok(())
+}
 
 /// Bounded UTF-8 clipboard text with explicit length-prefixed encoding.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -52,12 +196,22 @@ pub struct ClipboardPayload {
 impl ClipboardPayload {
     pub fn new(text: impl Into<String>) -> Result<Self, ClipboardError> {
         let text = text.into();
-        if text.len() > MAX_CLIPBOARD_TEXT {
+        validate_text(&text)?;
+        Ok(Self { text })
+    }
+
+    /// Decode a raw UTF-8 clipboard body (from a trusted length frame) with
+    /// explicit max-size and UTF-8 validation.
+    pub fn from_utf8(bytes: &[u8]) -> Result<Self, ClipboardError> {
+        if bytes.len() > MAX_CLIPBOARD_TEXT {
             return Err(ClipboardError::TooLarge {
-                len: text.len(),
+                len: bytes.len(),
                 max: MAX_CLIPBOARD_TEXT,
             });
         }
+        let text = core::str::from_utf8(bytes)
+            .map_err(|_| ClipboardError::InvalidUtf8)?
+            .to_owned();
         Ok(Self { text })
     }
 
@@ -147,17 +301,29 @@ mod tests {
 
     #[test]
     fn payload_roundtrip_including_unicode() {
-        let p = ClipboardPayload::new("hello clipboard — Ω ✓").unwrap();
+        let p = ClipboardPayload::new("hello clipboard — 日本語 ✓").unwrap();
         let bytes = p.encode();
         assert_eq!(ClipboardPayload::decode(&bytes).unwrap(), p);
-        assert_eq!(p.len(), "hello clipboard — Ω ✓".len());
+        assert_eq!(p.len(), "hello clipboard — 日本語 ✓".len());
+        assert_eq!(
+            ClipboardPayload::from_utf8(p.text().as_bytes()).unwrap(),
+            p
+        );
     }
 
     #[test]
     fn oversize_payload_rejected() {
         let big = "a".repeat(MAX_CLIPBOARD_TEXT + 1);
         assert!(matches!(
-            ClipboardPayload::new(big).unwrap_err(),
+            ClipboardPayload::new(big.clone()).unwrap_err(),
+            ClipboardError::TooLarge { .. }
+        ));
+        assert!(matches!(
+            validate_text(&big).unwrap_err(),
+            ClipboardError::TooLarge { .. }
+        ));
+        assert!(matches!(
+            ClipboardPayload::from_utf8(big.as_bytes()).unwrap_err(),
             ClipboardError::TooLarge { .. }
         ));
         // Hostile length prefix must be rejected without allocating.
@@ -191,6 +357,10 @@ mod tests {
             ClipboardPayload::decode(&[2, 0, 0, 0, 0xFF, 0xFE]).unwrap_err(),
             ClipboardError::InvalidUtf8
         ));
+        assert!(matches!(
+            ClipboardPayload::from_utf8(&[0xC3, 0x28]).unwrap_err(),
+            ClipboardError::InvalidUtf8
+        ));
     }
 
     #[test]
@@ -208,5 +378,19 @@ mod tests {
         let mut m = ClipboardMonitor::new();
         let _ = m.poll();
         assert_eq!(clipboard_sequence_number(), clipboard_sequence_number());
+    }
+
+    #[test]
+    fn win32_read_write_fails_gracefully_without_desktop() {
+        // On a real interactive desktop this may succeed; in a service/CI
+        // session it returns a Win32 error. It must never panic or allocate
+        // out of bounds.
+        let result = write_clipboard_text("deskomega clipboard self-test ✓");
+        if result.is_ok() {
+            let read = read_clipboard_text().unwrap();
+            assert_eq!(read, "deskomega clipboard self-test ✓");
+        } else {
+            assert!(matches!(result.unwrap_err(), ClipboardError::Win32(_)));
+        }
     }
 }

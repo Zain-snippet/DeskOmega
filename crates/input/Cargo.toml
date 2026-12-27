@@ -8,3 +8,4 @@ description = "DeskOmega authoritative SendInput dispatcher gated by SessionGran
 [dependencies]
 protocol = { path = "../protocol" }
 security = { path = "../security" }
+clipboard = { path = "../clipboard" }
