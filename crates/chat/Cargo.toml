@@ -1,0 +1,12 @@
+[package]
+name = "chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskOmega chat message handling with grant enforcement and audit logging"
+
+[dependencies]
+protocol = { path = "../protocol" }
+security = { path = "../security" }
+telemetry = { path = "../telemetry" }
+input = { path = "../input" }
