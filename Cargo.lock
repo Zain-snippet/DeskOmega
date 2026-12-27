@@ -9,6 +9,7 @@ dependencies = [
  "audio",
  "capture",
  "chat",
+ "clipboard",
  "decoder",
  "encoder",
  "file_transfer",
@@ -1366,10 +1367,12 @@ name = "viewer"
 version = "0.1.0"
 dependencies = [
  "audio",
+ "chat",
  "clipboard",
  "decoder",
  "encoder",
  "file_transfer",
+ "input",
  "networking",
  "overlay_win32",
  "protocol",

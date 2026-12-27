@@ -151,7 +151,7 @@ mod tests {
 
     const SID: [u8; 16] = [0xAB; 16];
 
-    fn grant(perms: u8, issued: u64, expires: u64, epoch: u64) -> SessionGrant {
+    fn grant(perms: u16, issued: u64, expires: u64, epoch: u64) -> SessionGrant {
         SessionGrant::issue(SID, epoch, Permissions::from_bits(perms), issued, expires).unwrap()
     }
 
@@ -238,6 +238,77 @@ mod tests {
     }
 
     #[test]
+    fn chat_is_independent_from_every_other_capability() {
+        use crate::Capability;
+        let all = [
+            (Permissions::SCREEN_VIEW, Capability::ScreenView),
+            (Permissions::KEYBOARD_INPUT, Capability::KeyboardInput),
+            (Permissions::MOUSE_INPUT, Capability::MouseInput),
+            (Permissions::AUDIO, Capability::Audio),
+            (Permissions::CLIPBOARD, Capability::Clipboard),
+            (Permissions::FILE_TRANSFER, Capability::FileTransfer),
+            (Permissions::TCP_TUNNEL, Capability::TcpTunnel),
+            (Permissions::ADMIN, Capability::Admin),
+            (Permissions::CHAT, Capability::Chat),
+        ];
+        // Every defined bit is distinct and appears once.
+        let mut bits = 0u16;
+        for (bit, cap) in all {
+            assert_eq!(bit & bits, 0, "duplicate permission bit for {cap}");
+            bits |= bit;
+        }
+        assert_eq!(bits, Permissions::KNOWN_BITS);
+        assert_eq!(Permissions::all().bits(), Permissions::KNOWN_BITS);
+
+        // Holding any subset that excludes CHAT never authorizes chat, and
+        // holding CHAT alone never authorizes any other capability.
+        for (bit, cap) in all {
+            if cap == Capability::Chat {
+                continue;
+            }
+            let g = grant(Permissions::SCREEN_VIEW | bit, 100, 200, 1);
+            assert_eq!(
+                g.require(150, 1, Capability::Chat),
+                Err(SecurityError::PermissionDenied(Capability::Chat)),
+                "{cap} must not imply chat"
+            );
+        }
+        let chat_only = grant(Permissions::CHAT, 100, 200, 1);
+        assert!(chat_only.require(150, 1, Capability::Chat).is_ok());
+        for (_, cap) in all {
+            if cap == Capability::Chat {
+                continue;
+            }
+            assert_eq!(
+                chat_only.require(150, 1, cap),
+                Err(SecurityError::PermissionDenied(cap)),
+                "chat must not imply {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_grant_roundtrips_u16_permission_field() {
+        let g = grant(
+            Permissions::SCREEN_VIEW | Permissions::CHAT | Permissions::FILE_TRANSFER,
+            1000,
+            5000,
+            7,
+        );
+        assert_eq!(
+            g.permissions().bits(),
+            Permissions::SCREEN_VIEW | Permissions::CHAT | Permissions::FILE_TRANSFER
+        );
+        assert!(g.permissions().contains(Permissions::CHAT));
+        assert!(g.has_permission(Capability::Chat));
+        let bytes = encode_frame(7, &g.to_message()).unwrap();
+        let frame = decode_frame(&bytes).unwrap();
+        let decoded = SessionGrant::from_message(&frame.message).unwrap();
+        assert_eq!(decoded, g);
+        assert!(decoded.permissions().contains(Permissions::CHAT));
+    }
+
+    #[test]
     fn invalid_grant_construction_rejected() {
         assert!(SessionGrant::new(SessionGrantPayload {
             session_id: SID,
@@ -263,6 +334,61 @@ mod tests {
             expires_at_ms: 200,
         })
         .is_err());
+    }
+
+    #[test]
+    fn every_feature_capability_denies_all_others_and_enforces_ttl_and_revocation() {
+        use crate::Capability;
+        let all = [
+            (Permissions::SCREEN_VIEW, Capability::ScreenView),
+            (Permissions::KEYBOARD_INPUT, Capability::KeyboardInput),
+            (Permissions::MOUSE_INPUT, Capability::MouseInput),
+            (Permissions::AUDIO, Capability::Audio),
+            (Permissions::CLIPBOARD, Capability::Clipboard),
+            (Permissions::FILE_TRANSFER, Capability::FileTransfer),
+            (Permissions::TCP_TUNNEL, Capability::TcpTunnel),
+            (Permissions::ADMIN, Capability::Admin),
+            (Permissions::CHAT, Capability::Chat),
+        ];
+        for (bit, granted) in all {
+            let g = grant(bit, 100, 200, 3);
+            assert!(g.require(150, 3, granted).is_ok(), "{granted} should be allowed");
+            for (_, other) in all {
+                if other == granted {
+                    continue;
+                }
+                assert_eq!(
+                    g.require(150, 3, other),
+                    Err(SecurityError::PermissionDenied(other)),
+                    "{granted}-only grant must deny {other}"
+                );
+                // Denial must hold at every time/epoch, never just at the probe point.
+                assert_eq!(
+                    g.require(199, 3, other),
+                    Err(SecurityError::PermissionDenied(other))
+                );
+                assert_eq!(
+                    g.require(150, 4, other),
+                    Err(SecurityError::EpochMismatch { expected: 3, actual: 4 })
+                );
+            }
+            // Expiry boundary applies to the granted capability too.
+            assert_eq!(
+                g.require(200, 3, granted),
+                Err(SecurityError::GrantExpired { now_ms: 200, expires_at_ms: 200 })
+            );
+            assert_eq!(
+                g.require(99, 3, granted),
+                Err(SecurityError::GrantNotYetValid { now_ms: 99, issued_at_ms: 100 })
+            );
+            // A zero-permission grant cannot even be constructed (so a
+            // PermissionUpdate revoking to 0 can never be mistaken for a
+            // usable grant), and an empty permission set never grants any bit.
+            assert!(SessionGrant::issue(SID, 3, Permissions::from_bits(0), 100, 200).is_err());
+            let revoked = Permissions::from_bits(0);
+            assert!(revoked.is_empty());
+            assert!(!revoked.contains(bit));
+        }
     }
 
     #[test]

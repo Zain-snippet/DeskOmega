@@ -265,7 +265,7 @@ mod tests {
     use crate::testing::{RecordedEvent, RecordingSink};
     use protocol::Permissions;
 
-    fn grant(perms: u8) -> SessionGrant {
+    fn grant(perms: u16) -> SessionGrant {
         SessionGrant::issue([0x11; 16], 7, Permissions::from_bits(perms), 100, 200).unwrap()
     }
 

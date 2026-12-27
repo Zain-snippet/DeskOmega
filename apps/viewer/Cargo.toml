@@ -16,6 +16,8 @@ encoder = { path = "../../crates/encoder" }
 audio = { path = "../../crates/audio" }
 clipboard = { path = "../../crates/clipboard" }
 file_transfer = { path = "../../crates/file_transfer" }
+chat = { path = "../../crates/chat" }
+input = { path = "../../crates/input" }
 tunnel = { path = "../../crates/tunnel" }
 virtual_printer = { path = "../../crates/virtual_printer" }
 quinn = "0.11"

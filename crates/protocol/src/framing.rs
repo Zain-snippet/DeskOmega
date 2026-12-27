@@ -16,7 +16,7 @@ use crate::codec::{Reader, Writer};
 use crate::error::ProtocolError;
 use crate::messages::{max_payload_for, Message};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const HEADER_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,8 +255,8 @@ mod unit_tests {
     #[test]
     fn rejects_wrong_version() {
         let mut bytes = encode_frame(1, &Message::Heartbeat { seq: 1 }).unwrap();
-        bytes[0] = 2; // bump version byte (LE low byte)
-        assert_eq!(decode_frame(&bytes), Err(ProtocolError::UnsupportedVersion(2)));
+        bytes[0] = 3; // bump version byte (LE low byte)
+        assert_eq!(decode_frame(&bytes), Err(ProtocolError::UnsupportedVersion(3)));
     }
 
     #[test]

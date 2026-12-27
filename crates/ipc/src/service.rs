@@ -49,7 +49,7 @@ pub struct AgentRegistration {
     pub agent_version: String,
     pub protocol_version: u16,
     pub capabilities: u32,
-    pub grant_policy: u8,
+    pub grant_policy: u16,
     pub listen_port: u16,
 }
 
@@ -86,7 +86,7 @@ impl AgentRegistration {
             .u32(self.pid)
             .u16(self.protocol_version)
             .u32(self.capabilities)
-            .u8(self.grant_policy)
+            .u16(self.grant_policy)
             .u16(self.listen_port);
         if !w.string(&self.agent_version) {
             return Err(bad("agent_version too long"));
@@ -100,7 +100,7 @@ impl AgentRegistration {
         let pid = r.u32()?;
         let protocol_version = r.u16()?;
         let capabilities = r.u32()?;
-        let grant_policy = r.u8()?;
+        let grant_policy = r.u16()?;
         let listen_port = r.u16()?;
         let agent_version = r.string()?;
         r.finish()?;
@@ -309,7 +309,7 @@ pub struct AgentSummary {
     pub agent_version: String,
     pub protocol_version: u16,
     pub capabilities: u32,
-    pub grant_policy: u8,
+    pub grant_policy: u16,
     pub listen_port: u16,
     pub expires_in_ms: u32,
 }
@@ -322,7 +322,7 @@ impl AgentSummary {
             .u32(self.pid)
             .u16(self.protocol_version)
             .u32(self.capabilities)
-            .u8(self.grant_policy)
+            .u16(self.grant_policy)
             .u16(self.listen_port)
             .u32(self.expires_in_ms);
         if !w.string(&self.agent_version) {
@@ -338,7 +338,7 @@ impl AgentSummary {
         let pid = r.u32()?;
         let protocol_version = r.u16()?;
         let capabilities = r.u32()?;
-        let grant_policy = r.u8()?;
+        let grant_policy = r.u16()?;
         let listen_port = r.u16()?;
         let expires_in_ms = r.u32()?;
         let agent_version = r.string()?;
@@ -399,7 +399,7 @@ impl AgentList {
             let pid = er.u32()?;
             let protocol_version = er.u16()?;
             let capabilities = er.u32()?;
-            let grant_policy = er.u8()?;
+            let grant_policy = er.u16()?;
             let listen_port = er.u16()?;
             let expires_in_ms = er.u32()?;
             let agent_version = er.string()?;
@@ -560,7 +560,7 @@ pub enum ServiceAudit {
         session_id: u32,
         pid: u32,
         agent_version: String,
-        grant_policy: u8,
+        grant_policy: u16,
         listen_port: u16,
     },
     Unregistered {
@@ -632,7 +632,7 @@ struct AgentEntry {
     agent_version: String,
     protocol_version: u16,
     capabilities: u32,
-    grant_policy: u8,
+    grant_policy: u16,
     listen_port: u16,
     last_seen_ms: u64,
     ttl_ms: u64,

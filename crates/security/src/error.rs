@@ -19,7 +19,7 @@ pub enum Capability {
 
 impl Capability {
     /// Bit in the wire `Permissions` bitfield.
-    pub const fn bit(self) -> u8 {
+    pub const fn bit(self) -> u16 {
         use protocol::Permissions as P;
         match self {
             Capability::ScreenView => P::SCREEN_VIEW,
@@ -28,7 +28,7 @@ impl Capability {
             Capability::Audio => P::AUDIO,
             Capability::ClipboardInput => P::CLIPBOARD,
             Capability::Clipboard => P::CLIPBOARD,
-            Capability::Chat => P::CLIPBOARD,
+            Capability::Chat => P::CHAT,
             Capability::FileTransfer => P::FILE_TRANSFER,
             Capability::TcpTunnel => P::TCP_TUNNEL,
             Capability::Admin => P::ADMIN,

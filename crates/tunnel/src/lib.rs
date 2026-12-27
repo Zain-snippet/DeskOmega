@@ -728,7 +728,7 @@ mod tests {
         Arc::new(AuditLog::stderr())
     }
 
-    fn grant(perms: u8, epoch: u64, ttl_ms: u64) -> SessionGrant {
+    fn grant(perms: u16, epoch: u64, ttl_ms: u64) -> SessionGrant {
         let now = unix_ms();
         SessionGrant::issue(
             [0x42; 16],

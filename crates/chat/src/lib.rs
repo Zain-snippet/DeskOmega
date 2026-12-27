@@ -96,6 +96,28 @@ pub fn dispatch_chat_text(
     Ok(())
 }
 
+/// Render chat text safely for a single console line.
+///
+/// Control characters are escaped so a remote peer cannot inject terminal
+/// escape sequences or forge log lines. The result is intended for local
+/// display only and must never be written to the audit log.
+pub fn display_preview(text: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push('\t'),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Convenience constructor validating chat text bounds.
 pub fn make_chat_text(text: &str) -> Result<ChatText, InputError> {
     if text.is_empty() || text.len() > MAX_CHAT_PAYLOAD {
@@ -127,7 +149,7 @@ mod tests {
         (log, path)
     }
 
-    fn grant_with(perms: u8) -> SessionGrant {
+    fn grant_with(perms: u16) -> SessionGrant {
         SessionGrant::issue([0x11; 16], 7, Permissions::from_bits(perms), 100, 10_000).unwrap()
     }
 
@@ -164,7 +186,7 @@ mod tests {
     #[test]
     fn dispatch_enforces_chat_grant_and_audits_without_content() {
         let (log, path) = temp_audit();
-        let g = grant_with(Permissions::SCREEN_VIEW | Permissions::CLIPBOARD);
+        let g = grant_with(Permissions::SCREEN_VIEW | Permissions::CHAT);
         dispatch_chat_text(&g, 500, 7, 1, "top secret hunter2", &log).unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("\"event\":\"chat.message_sent\""));
@@ -176,25 +198,32 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_denies_missing_chat_permission() {
-        let (log, path) = temp_audit();
-        let g = grant_with(Permissions::SCREEN_VIEW);
-        let err = dispatch_chat_text(&g, 500, 7, 1, "nope", &log).unwrap_err();
-        assert!(matches!(
-            err,
-            InputError::Security(SecurityError::PermissionDenied(Capability::Chat))
-        ));
-        let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.contains("\"event\":\"chat.message_rejected\""));
-        assert!(content.contains("\"granted\":\"false\""));
-        assert!(!content.contains("\"event\":\"chat.message_sent\""));
-        let _ = std::fs::remove_file(&path);
+    fn dispatch_denies_missing_chat_permission_including_clipboard_only() {
+        for perms in [
+            Permissions::SCREEN_VIEW,
+            Permissions::CLIPBOARD,
+            Permissions::SCREEN_VIEW | Permissions::CLIPBOARD | Permissions::FILE_TRANSFER,
+        ] {
+            let (log, path) = temp_audit();
+            let g = grant_with(perms);
+            let err = dispatch_chat_text(&g, 500, 7, 1, "nope", &log).unwrap_err();
+            assert!(matches!(
+                err,
+                InputError::Security(SecurityError::PermissionDenied(Capability::Chat))
+            ));
+            let content = std::fs::read_to_string(&path).unwrap();
+            assert!(content.contains("\"event\":\"chat.message_rejected\""));
+            assert!(content.contains("\"granted\":\"false\""));
+            assert!(!content.contains("\"event\":\"chat.message_sent\""));
+            assert!(!content.contains("nope"));
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     #[test]
     fn dispatch_rejects_expired_or_wrong_epoch_and_oversize() {
         let (log, path) = temp_audit();
-        let g = grant_with(Permissions::SCREEN_VIEW | Permissions::CLIPBOARD);
+        let g = grant_with(Permissions::SCREEN_VIEW | Permissions::CHAT);
         assert!(dispatch_chat_text(&g, 50, 7, 1, "early", &log).is_err());
         assert!(dispatch_chat_text(&g, 500, 8, 1, "epoch", &log).is_err());
         assert!(dispatch_chat_text(&g, 99_999, 7, 1, "late", &log).is_err());
@@ -205,4 +234,11 @@ mod tests {
         assert!(!content.contains("\"event\":\"chat.message_sent\""));
         let _ = std::fs::remove_file(&path);
     }
+    #[test]
+    fn display_preview_escapes_control_characters() {
+        assert_eq!(display_preview("hello world"), "hello world");
+        assert_eq!(display_preview("a\nb\r\x1b[31m"), "a\\nb\\r\\u{1b}[31m");
+        assert_eq!(display_preview("tab\there"), "tab\there");
+    }
+
 }

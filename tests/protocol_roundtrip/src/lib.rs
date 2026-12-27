@@ -162,10 +162,10 @@ mod tests {
     #[test]
     fn version_mismatch_rejected() {
         let mut bytes = encode_frame(1, &Message::Heartbeat { seq: 1 }).unwrap();
-        bytes[0..2].copy_from_slice(&2u16.to_le_bytes());
+        bytes[0..2].copy_from_slice(&3u16.to_le_bytes());
         assert_eq!(
             decode_frame(&bytes),
-            Err(ProtocolError::UnsupportedVersion(2))
+            Err(ProtocolError::UnsupportedVersion(3))
         );
         // Zero version is also rejected.
         bytes[0..2].copy_from_slice(&0u16.to_le_bytes());

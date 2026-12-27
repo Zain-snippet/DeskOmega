@@ -23,6 +23,7 @@
 use core::ffi::c_void;
 use decoder::MfVideoDecoder;
 use encoder::Codec;
+use file_transfer::{FileManifest, TransferQuota, TransferReceiver};
 use networking::{
     read_frame_from_stream, request, CertPin, QuicClient, VideoReassembler,
 };
@@ -44,7 +45,7 @@ use std::collections::BTreeSet;
 use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -135,12 +136,12 @@ fn render_active() -> bool {
 // ---------------------------------------------------------------------------
 
 /// Bit values match `protocol::Permissions::KEYBOARD_INPUT` / `MOUSE_INPUT`.
-const INPUT_CAP_KEYBOARD: u8 = 1 << 1;
-const INPUT_CAP_MOUSE: u8 = 1 << 2;
+const INPUT_CAP_KEYBOARD: u16 = 1 << 1;
+const INPUT_CAP_MOUSE: u16 = 1 << 2;
 
 /// Capabilities the viewer is currently allowed to send, derived from the
 /// agent-issued grant and updated by `PermissionUpdate` (0 = input disabled).
-static INPUT_ALLOWED: AtomicU8 = AtomicU8::new(0);
+static INPUT_ALLOWED: AtomicU16 = AtomicU16::new(0);
 /// Monotonic sequence shared by every input message in this viewer session.
 static INPUT_SEQ: AtomicU64 = AtomicU64::new(1);
 static INPUT_TX: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Message>>>> =
@@ -165,11 +166,11 @@ fn input_tx_slot() -> MutexGuard<'static, Option<tokio::sync::mpsc::UnboundedSen
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn input_allowed() -> u8 {
+fn input_allowed() -> u16 {
     INPUT_ALLOWED.load(Ordering::SeqCst)
 }
 
-fn input_set_allowed(bits: u8) {
+fn input_set_allowed(bits: u16) {
     INPUT_ALLOWED.store(bits, Ordering::SeqCst);
 }
 
@@ -356,6 +357,22 @@ fn unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn write_local_clipboard(text: &str) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..8 {
+        match clipboard::write_clipboard_text(text) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = e.to_string();
+                if attempt < 7 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    Err(last)
 }
 
 unsafe extern "system" fn overlay_wndproc(
@@ -681,6 +698,8 @@ struct ClientConfig {
     clipboard_local: bool,
     files: Vec<PathBuf>,
     chat: Vec<String>,
+    /// `--chat-stdin`: read chat lines from stdin and send them interactively.
+    chat_stdin: bool,
     /// `--audio-mic`: capture the viewer microphone and stream Opus to the
     /// agent when the grant carries `Audio`.
     audio_mic: bool,
@@ -693,6 +712,10 @@ struct ClientConfig {
     tunnel_remote: bool,
     /// Destination directory for redirected virtual printer jobs.
     printer_dir: Option<PathBuf>,
+    /// Continuous bidirectional clipboard synchronization (`--clipboard-sync`).
+    clipboard_sync: bool,
+    /// Destination directory for agent-initiated incoming files.
+    receive_dir: Option<PathBuf>,
 }
 
 fn push_decoded_frame(frame: decoder::DecodedFrame) {
@@ -1197,11 +1220,156 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
         features::run_requested(&conn, epoch, &feature_requests).await?;
     }
 
+    // Interactive viewer-side chat (`--chat-stdin`). A blocking stdin reader
+    // feeds an async sender that serializes ChatText requests to the agent;
+    // the agent's idle control loop accepts them while streaming video.
+    let _chat_stdin_task = if cfg.chat_stdin {
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        std::thread::Builder::new()
+            .name("viewer-chat-stdin".into())
+            .spawn(move || {
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    match line {
+                        Ok(text) => {
+                            if line_tx.send(text).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[viewer] chat stdin read failed: {e}");
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot spawn chat stdin reader: {e}"))?;
+        let chat_conn = conn.clone();
+        eprintln!(
+            "[viewer] chat stdin ready: type a message and press Enter (chat capability={})",
+            perms.contains(Permissions::CHAT)
+        );
+        Some(tokio::spawn(async move {
+            while let Some(line) = line_rx.recv().await {
+                if line.is_empty() {
+                    continue;
+                }
+                if let Err(e) = features::send_chat(&chat_conn, epoch, &line).await {
+                    eprintln!("[viewer] chat send failed: {e}");
+                    break;
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     // Phase 11: isolated, grant-gated forward/reverse TCP tunnels. Transport
     // outbound requests are serialized over request/response so tunnel bytes
     // stay ordered; the hub re-checks Capability::TcpTunnel for every open,
     // data and close frame.
     let audit = Arc::new(telemetry::audit::AuditLog::stderr());
+    let clipboard_monitor = Arc::new(Mutex::new(clipboard::ClipboardMonitor::new()));
+    let clipboard_echo = Arc::new(Mutex::new(clipboard::ClipboardEchoGuard::new()));
+    let _clipboard_sync_task = if cfg.clipboard_sync {
+        if grant.has_permission(Capability::ClipboardInput) {
+            let sync_conn = conn.clone();
+            let sync_grant = grant.clone();
+            let sync_audit = audit.clone();
+            let monitor = clipboard_monitor.clone();
+            let echo = clipboard_echo.clone();
+            eprintln!("[viewer] clipboard sync enabled (polls local clipboard, grant allows Clipboard)");
+            Some(tokio::spawn(async move {
+                if let Ok(mut m) = monitor.lock() {
+                    let _ = m.poll();
+                }
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if !sync_grant.is_valid(unix_ms()) {
+                        eprintln!("[viewer] clipboard sync stopped: grant expired");
+                        break;
+                    }
+                    let seq = clipboard::clipboard_sequence_number();
+                    let changed = monitor
+                        .lock()
+                        .map(|mut m| m.observe(seq).is_some())
+                        .unwrap_or(false);
+                    if !changed {
+                        continue;
+                    }
+                    let text = match clipboard::read_clipboard_text() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("[viewer] clipboard sync read skipped: {e}");
+                            continue;
+                        }
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut guard) = echo.lock() {
+                        if guard.is_suppressed(&text, Duration::from_secs(5)) {
+                            continue;
+                        }
+                        // Record before the await so a same-host mirror of this
+                        // write cannot race back into the poller.
+                        guard.record(&text);
+                    }
+                    let msg = Message::ClipboardText { text: text.clone() };
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        request(&sync_conn, epoch, &msg),
+                    )
+                    .await
+                    {
+                        Ok(Ok((_, Message::Heartbeat { .. }))) => {
+                            let epoch_s = epoch.to_string();
+                            let len_s = text.len().to_string();
+                            sync_audit.record(
+                                "clipboard.sent",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("text_len", len_s.as_str()),
+                                    ("granted", "true"),
+                                ],
+                            );
+                            eprintln!(
+                                "[viewer] clipboard synced to agent (text_len={} bytes; contents not logged)",
+                                text.len()
+                            );
+                        }
+                        Ok(Ok((_, Message::Goodbye { reason }))) => {
+                            eprintln!(
+                                "[viewer] clipboard sync rejected by agent (Goodbye reason={reason}); stopping"
+                            );
+                            break;
+                        }
+                        Ok(Ok((_, other))) => {
+                            eprintln!(
+                                "[viewer] clipboard sync: unexpected reply type {}",
+                                other.type_code()
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            eprintln!("[viewer] clipboard sync failed: {e}; stopping");
+                            break;
+                        }
+                        Err(_) => {
+                            eprintln!("[viewer] clipboard sync timed out; stopping");
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            eprintln!(
+                "[viewer] clipboard sync not started: grant lacks Clipboard capability (agent must pass --allow-clipboard)"
+            );
+            None
+        }
+    } else {
+        None
+    };
     let (tunnel_tx, mut tunnel_rx) =
         tokio::sync::mpsc::unbounded_channel::<tunnel::TunnelOutbound>();
     let tunnel_hub = Arc::new(tunnel::TunnelHub::new(
@@ -1415,6 +1583,23 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     } else {
         (Arc::new(AtomicBool::new(false)), None)
     };
+
+    // Incoming agent-initiated file transfers (`agent --send-file`).
+    let viewer_receive_dir = cfg.receive_dir.clone().unwrap_or_else(|| {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("DeskOmega").join("ViewerReceived")
+    });
+    if grant.has_permission(Capability::FileTransfer) {
+        eprintln!(
+            "[viewer] file transfer receive dir: {}",
+            viewer_receive_dir.display()
+        );
+    }
+    let mut file_receiver: Option<TransferReceiver> = None;
+    let mut file_transfer_id: Option<u32> = None;
+    let mut file_quota = TransferQuota::default();
 
     // 5) Media loop: QUIC DATAGRAMs (video fragments + audio packets) + reliable control streams.
     let mut decoder: Option<MfVideoDecoder> = None;
@@ -1919,6 +2104,423 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                         )
                         .await;
                     }
+                    Message::ClipboardText { ref text } => {
+                        if frame_epoch != epoch {
+                            let _ = networking::write_frame_to_stream(
+                                &mut send,
+                                epoch,
+                                &Message::Goodbye { reason: 5 },
+                            )
+                            .await;
+                            return Err("agent sent ClipboardText with stale session epoch".into());
+                        }
+                        let epoch_s = epoch.to_string();
+                        let len_s = text.len().to_string();
+                        match grant.require(unix_ms(), epoch, Capability::ClipboardInput) {
+                            Err(e) => {
+                                audit.record(
+                                    "clipboard.rejected",
+                                    &[
+                                        ("session_epoch", epoch_s.as_str()),
+                                        ("text_len", len_s.as_str()),
+                                        ("granted", "false"),
+                                        ("reason", e.to_string().as_str()),
+                                    ],
+                                );
+                                let reason = goodbye_reason_viewer_security(&e);
+                                let _ = networking::write_frame_to_stream(
+                                    &mut send,
+                                    epoch,
+                                    &Message::Goodbye { reason },
+                                )
+                                .await;
+                                return Err(format!("clipboard denied by grant: {e}"));
+                            }
+                            Ok(()) => {
+                                let applied;
+                                let mut failure: Option<String> = None;
+                                if let Err(e) = clipboard::validate_text(text) {
+                                    failure = Some(e.to_string());
+                                    applied = false;
+                                } else if let Err(e) = write_local_clipboard(text) {
+                                    failure = Some(e);
+                                    applied = false;
+                                } else {
+                                    if cfg.clipboard_sync {
+                                        if let Ok(mut m) = clipboard_monitor.lock() {
+                                            let _ = m.observe(clipboard::clipboard_sequence_number());
+                                        }
+                                        if let Ok(mut guard) = clipboard_echo.lock() {
+                                            guard.record(text);
+                                        }
+                                    }
+                                    applied = true;
+                                }
+                                match failure {
+                                    Some(reason) => {
+                                        audit.record(
+                                            "clipboard.rejected",
+                                            &[
+                                                ("session_epoch", epoch_s.as_str()),
+                                                ("text_len", len_s.as_str()),
+                                                ("granted", "true"),
+                                                ("reason", reason.as_str()),
+                                            ],
+                                        );
+                                        eprintln!("[viewer] clipboard local apply failed: {reason}");
+                                        let _ = networking::write_frame_to_stream(
+                                            &mut send,
+                                            epoch,
+                                            &Message::Goodbye { reason: 7 },
+                                        )
+                                        .await;
+                                        return Err(format!("clipboard apply failed: {reason}"));
+                                    }
+                                    None => {
+                                        audit.record(
+                                            "clipboard.received",
+                                            &[
+                                                ("session_epoch", epoch_s.as_str()),
+                                                ("text_len", len_s.as_str()),
+                                                ("granted", "true"),
+                                                ("applied", if applied { "true" } else { "false" }),
+                                            ],
+                                        );
+                                        eprintln!(
+                                            "[viewer] clipboard received from agent (text_len={} bytes; applied={})",
+                                            text.len(),
+                                            applied
+                                        );
+                                        let _ = networking::write_frame_to_stream(
+                                            &mut send,
+                                            epoch,
+                                            &Message::Heartbeat { seq: 0 },
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Message::FileOffer {
+                        transfer_id,
+                        ref name,
+                        total_len,
+                        chunk_size,
+                        chunk_count,
+                        checksum,
+                    } => {
+                        let epoch_s = epoch.to_string();
+                        let tid_s = transfer_id.to_string();
+                        let total_s = total_len.to_string();
+                        let reply = match grant.require(unix_ms(), frame_epoch, Capability::FileTransfer) {
+                            Err(e) => {
+                                audit.record(
+                                    "file.offer_rejected",
+                                    &[
+                                        ("session_epoch", epoch_s.as_str()),
+                                        ("transfer_id", tid_s.as_str()),
+                                        ("granted", "false"),
+                                        ("reason", e.to_string().as_str()),
+                                    ],
+                                );
+                                let reason = goodbye_reason_viewer_security(&e);
+                                let _ = networking::write_frame_to_stream(
+                                    &mut send,
+                                    epoch,
+                                    &Message::Goodbye { reason },
+                                )
+                                .await;
+                                return Err(format!("file offer denied by grant: {e}"));
+                            }
+                            Ok(()) => {
+                                if file_receiver.is_some() {
+                                    let reason = "another transfer is already active";
+                                    audit.record(
+                                        "file.offer_rejected",
+                                        &[
+                                            ("session_epoch", epoch_s.as_str()),
+                                            ("transfer_id", tid_s.as_str()),
+                                            ("granted", "true"),
+                                            ("reason", reason),
+                                        ],
+                                    );
+                                    Message::FileResult {
+                                        transfer_id,
+                                        ok: false,
+                                        detail: reason.into(),
+                                    }
+                                } else {
+                                    let manifest = FileManifest {
+                                        name: name.clone(),
+                                        total_len,
+                                        chunk_size,
+                                        chunk_count,
+                                        checksum,
+                                    };
+                                    match TransferReceiver::begin(
+                                        &viewer_receive_dir,
+                                        manifest,
+                                        &file_quota,
+                                        transfer_id,
+                                    ) {
+                                        Ok(rx) => {
+                                            file_receiver = Some(rx);
+                                            file_transfer_id = Some(transfer_id);
+                                            audit.record(
+                                                "file.offer_accepted",
+                                                &[
+                                                    ("session_epoch", epoch_s.as_str()),
+                                                    ("transfer_id", tid_s.as_str()),
+                                                    ("name", name.as_str()),
+                                                    ("total_len", total_s.as_str()),
+                                                    ("granted", "true"),
+                                                ],
+                                            );
+                                            Message::FileResult {
+                                                transfer_id,
+                                                ok: true,
+                                                detail: "offer accepted".into(),
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let reason = e.to_string();
+                                            audit.record(
+                                                "file.offer_rejected",
+                                                &[
+                                                    ("session_epoch", epoch_s.as_str()),
+                                                    ("transfer_id", tid_s.as_str()),
+                                                    ("name", name.as_str()),
+                                                    ("granted", "true"),
+                                                    ("reason", reason.as_str()),
+                                                ],
+                                            );
+                                            Message::FileResult {
+                                                transfer_id,
+                                                ok: false,
+                                                detail: reason,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let _ = networking::write_frame_to_stream(&mut send, epoch, &reply).await;
+                    }
+                    Message::FileChunk {
+                        transfer_id,
+                        index,
+                        ref data,
+                    } => {
+                        let epoch_s = epoch.to_string();
+                        let tid_s = transfer_id.to_string();
+                        let index_s = index.to_string();
+                        let reply = match grant.require(unix_ms(), frame_epoch, Capability::FileTransfer) {
+                            Err(e) => {
+                                audit.record(
+                                    "file.chunk_rejected",
+                                    &[
+                                        ("session_epoch", epoch_s.as_str()),
+                                        ("transfer_id", tid_s.as_str()),
+                                        ("index", index_s.as_str()),
+                                        ("granted", "false"),
+                                        ("reason", e.to_string().as_str()),
+                                    ],
+                                );
+                                let reason = goodbye_reason_viewer_security(&e);
+                                let _ = networking::write_frame_to_stream(
+                                    &mut send,
+                                    epoch,
+                                    &Message::Goodbye { reason },
+                                )
+                                .await;
+                                return Err(format!("file chunk denied by grant: {e}"));
+                            }
+                            Ok(()) => {
+                                let rejected = if file_transfer_id != Some(transfer_id) {
+                                    Some("no matching active transfer".to_string())
+                                } else {
+                                    match file_receiver.as_mut() {
+                                        Some(rx) => rx.push_chunk(index, data).err().map(|e| e.to_string()),
+                                        None => Some("no matching active transfer".to_string()),
+                                    }
+                                };
+                                match rejected {
+                                    None => Message::FileResult {
+                                        transfer_id,
+                                        ok: true,
+                                        detail: String::new(),
+                                    },
+                                    Some(reason) => {
+                                        if file_transfer_id == Some(transfer_id) {
+                                            if let Some(rx) = file_receiver.take() {
+                                                rx.abort();
+                                            }
+                                            file_transfer_id = None;
+                                        }
+                                        audit.record(
+                                            "file.chunk_rejected",
+                                            &[
+                                                ("session_epoch", epoch_s.as_str()),
+                                                ("transfer_id", tid_s.as_str()),
+                                                ("index", index_s.as_str()),
+                                                ("granted", "true"),
+                                                ("reason", reason.as_str()),
+                                            ],
+                                        );
+                                        Message::FileResult {
+                                            transfer_id,
+                                            ok: false,
+                                            detail: reason,
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let _ = networking::write_frame_to_stream(&mut send, epoch, &reply).await;
+                    }
+                    Message::FileComplete { transfer_id } => {
+                        let epoch_s = epoch.to_string();
+                        let tid_s = transfer_id.to_string();
+                        let reply = match grant.require(unix_ms(), frame_epoch, Capability::FileTransfer) {
+                            Err(e) => {
+                                audit.record(
+                                    "file.complete_rejected",
+                                    &[
+                                        ("session_epoch", epoch_s.as_str()),
+                                        ("transfer_id", tid_s.as_str()),
+                                        ("granted", "false"),
+                                        ("reason", e.to_string().as_str()),
+                                    ],
+                                );
+                                let reason = goodbye_reason_viewer_security(&e);
+                                let _ = networking::write_frame_to_stream(
+                                    &mut send,
+                                    epoch,
+                                    &Message::Goodbye { reason },
+                                )
+                                .await;
+                                return Err(format!("file complete denied by grant: {e}"));
+                            }
+                            Ok(()) => {
+                                if file_transfer_id != Some(transfer_id) || file_receiver.is_none() {
+                                    let reason = "no matching active transfer";
+                                    audit.record(
+                                        "file.complete_rejected",
+                                        &[
+                                            ("session_epoch", epoch_s.as_str()),
+                                            ("transfer_id", tid_s.as_str()),
+                                            ("granted", "true"),
+                                            ("reason", reason),
+                                        ],
+                                    );
+                                    Message::FileResult {
+                                        transfer_id,
+                                        ok: false,
+                                        detail: reason.into(),
+                                    }
+                                } else {
+                                    let rx = file_receiver.take().expect("receiver checked");
+                                    file_transfer_id = None;
+                                    match rx.finish(&mut file_quota) {
+                                        Ok(done) => {
+                                            let total_s = done.total_len.to_string();
+                                            let checksum_s = format!("{:016x}", done.checksum);
+                                            audit.record(
+                                                "file.completed",
+                                                &[
+                                                    ("session_epoch", epoch_s.as_str()),
+                                                    ("transfer_id", tid_s.as_str()),
+                                                    ("name", done.name.as_str()),
+                                                    ("total_len", total_s.as_str()),
+                                                    ("checksum", checksum_s.as_str()),
+                                                    ("granted", "true"),
+                                                ],
+                                            );
+                                            eprintln!(
+                                                "[viewer] received file '{}' ({} bytes, checksum={:016x}) -> {}",
+                                                done.name,
+                                                done.total_len,
+                                                done.checksum,
+                                                done.path.display()
+                                            );
+                                            Message::FileResult {
+                                                transfer_id,
+                                                ok: true,
+                                                detail: format!("stored as {}", done.name),
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let reason = e.to_string();
+                                            audit.record(
+                                                "file.complete_failed",
+                                                &[
+                                                    ("session_epoch", epoch_s.as_str()),
+                                                    ("transfer_id", tid_s.as_str()),
+                                                    ("granted", "true"),
+                                                    ("reason", reason.as_str()),
+                                                ],
+                                            );
+                                            Message::FileResult {
+                                                transfer_id,
+                                                ok: false,
+                                                detail: reason,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let _ = networking::write_frame_to_stream(&mut send, epoch, &reply).await;
+                    }
+                    Message::ChatText { ref text } => {
+                        if frame_epoch != epoch {
+                            let _ = networking::write_frame_to_stream(
+                                &mut send,
+                                epoch,
+                                &Message::Goodbye { reason: 5 },
+                            )
+                            .await;
+                            return Err("agent sent ChatText with stale session epoch".into());
+                        }
+                        match chat::dispatch_chat_text(
+                            &grant,
+                            unix_ms(),
+                            epoch,
+                            0,
+                            text,
+                            &audit,
+                        ) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "[viewer] chat from agent: {}",
+                                    chat::display_preview(text)
+                                );
+                                let _ = networking::write_frame_to_stream(
+                                    &mut send,
+                                    epoch,
+                                    &Message::Heartbeat { seq: 0 },
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                let reason = match &e {
+                                    input::error::InputError::Security(se) => {
+                                        goodbye_reason_viewer_security(se)
+                                    }
+                                    _ => 3,
+                                };
+                                let _ = networking::write_frame_to_stream(
+                                    &mut send,
+                                    epoch,
+                                    &Message::Goodbye { reason },
+                                )
+                                .await;
+                                eprintln!("[viewer] inbound chat rejected: {e}");
+                                return Err(format!("inbound chat rejected: {e}"));
+                            }
+                        }
+                    }
                     Message::PrintJobResult { .. } => {}
                     Message::Goodbye { reason } => {
                         return Err(format!("agent closed session (Goodbye reason={reason})"));
@@ -2266,9 +2868,9 @@ fn print_help() {
     println!("         [--timeout-ms <ms>] [--control] [--input-demo]");
     println!("         [--identity <file>] [--password-stdin]");
     println!("         [--send-clipboard <text>] [--send-clipboard-local] [--send-file <path>]...");
-    println!("         [--chat <text>]... [--audio-mic] [--no-audio]");
+    println!("         [--chat <text>]... [--chat-stdin] [--audio-mic] [--no-audio]");
     println!("         [--tunnel-listen <ip:port> --tunnel-target <host:port>] [--tunnel-remote]");
-    println!("         [--printer-dir <dir>]");
+    println!("         [--printer-dir <dir>] [--clipboard-sync] [--receive-dir <dir>]");
     println!("                    Connect to an agent, authenticate, decode and render live video");
     println!("                    --control lets the overlay send keyboard/mouse input when the");
     println!("                    agent-issued grant allows it (overlay window must have focus);");
@@ -2276,6 +2878,8 @@ fn print_help() {
     println!("                    --password-stdin reads one unattended password line from stdin");
     println!("                    (zeroized; used only if the agent sends PasswordChallenge);");
     println!("                    --identity overrides the DPAPI-protected identity file");
+    println!("                    --chat-stdin reads chat lines from stdin after connect and sends");
+    println!("                    them to the agent; incoming agent chat is displayed and acked;");
     println!("                    --send-clipboard/--send-file/--chat send Phase 9 requests");
     println!("                    over reliable channels (agent grant required);");
     println!("                    --send-clipboard-local reads the local clipboard first;");
@@ -2285,6 +2889,8 @@ fn print_help() {
     println!("                    (requires explicit TcpTunnel grant; agent must be started with --allow-tunnel);");
     println!("                    --tunnel-remote permits non-loopback tunnel destination hosts;");
     println!("                    --printer-dir spools verified PrintJob redirections (FileTransfer grant)");
+    println!("                    --clipboard-sync mirrors clipboard changes both ways (Clipboard grant)");
+    println!("                    --receive-dir accepts agent --send-file transfers (FileTransfer grant)");
     println!("  viewer --show-identity [--identity <file>]");
     println!("                    Print this viewer's persistent device_id + Ed25519 public key");
     println!("                    (pair it on the agent with: agent --pair <public_key>)");
@@ -2408,12 +3014,15 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
     let mut clipboard_local = false;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut chat: Vec<String> = Vec::new();
+    let mut chat_stdin = false;
     let mut audio_mic = false;
     let mut no_audio = false;
     let mut tunnel_listen: Option<SocketAddr> = None;
     let mut tunnel_target: Option<(String, u16)> = None;
     let mut tunnel_remote = false;
     let mut printer_dir: Option<PathBuf> = None;
+    let mut clipboard_sync = false;
+    let mut receive_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -2497,6 +3106,7 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
                 let value = args.get(i).ok_or("--chat requires message text")?;
                 chat.push(value.clone());
             }
+            "--chat-stdin" => chat_stdin = true,
             "--audio-mic" => audio_mic = true,
             "--no-audio" => no_audio = true,
             "--tunnel-listen" => {
@@ -2521,6 +3131,12 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
                 i += 1;
                 let value = args.get(i).ok_or("--printer-dir requires a directory")?;
                 printer_dir = Some(PathBuf::from(value));
+            }
+            "--clipboard-sync" => clipboard_sync = true,
+            "--receive-dir" => {
+                i += 1;
+                let value = args.get(i).ok_or("--receive-dir requires a directory")?;
+                receive_dir = Some(PathBuf::from(value));
             }
             other => return Err(format!("unknown argument '{other}' for --connect mode")),
         }
@@ -2565,12 +3181,15 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
         clipboard_local,
         files,
         chat,
+        chat_stdin,
         audio_mic,
         no_audio,
         tunnel_listen,
         tunnel_target,
         tunnel_remote,
         printer_dir,
+        clipboard_sync,
+        receive_dir,
     }))
 }
 
@@ -2619,4 +3238,79 @@ fn main() {
         None => run_overlay(),
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_parses_chat_stdin_clipboard_sync_and_receive_dir() {
+        let base = ["--connect", "127.0.0.1:4595", "--cert", "missing.der"];
+        // Without --connect the legacy modes return Ok(None).
+        assert!(parse_connect_args(&args(&["--help"])).unwrap().is_none());
+        // Missing cert file is rejected.
+        assert!(parse_connect_args(&args(&base)).is_err());
+
+        let cfg = parse_connect_args(&args(&[
+            "--connect",
+            "127.0.0.1:4595",
+            "--fingerprint",
+            &"ab".repeat(32),
+            "--chat",
+            "hello",
+            "--chat-stdin",
+            "--clipboard-sync",
+            "--receive-dir",
+            "recv",
+            "--printer-dir",
+            "spool",
+            "--send-file",
+            "Cargo.toml",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.chat, vec!["hello".to_string()]);
+        assert!(cfg.chat_stdin);
+        assert!(cfg.clipboard_sync);
+        assert_eq!(cfg.receive_dir, Some(PathBuf::from("recv")));
+        assert_eq!(cfg.printer_dir, Some(PathBuf::from("spool")));
+        assert_eq!(cfg.files, vec![PathBuf::from("Cargo.toml")]);
+
+        // Defaults are off.
+        let cfg = parse_connect_args(&args(&[
+            "--connect",
+            "127.0.0.1:4595",
+            "--fingerprint",
+            &"ab".repeat(32),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(!cfg.chat_stdin);
+        assert!(!cfg.clipboard_sync);
+        assert_eq!(cfg.receive_dir, None);
+        assert!(cfg.chat.is_empty());
+
+        // Flags requiring values reject a missing value.
+        for flag in ["--chat-stdin", "--send-clipboard", "--send-file", "--printer-dir", "--receive-dir"] {
+            let mut a = args(&[
+                "--connect",
+                "127.0.0.1:4595",
+                "--fingerprint",
+                &"ab".repeat(32),
+            ]);
+            if flag == "--chat-stdin" {
+                // --chat-stdin is a switch (no value) and must parse.
+                a.push(flag.into());
+                assert!(parse_connect_args(&a).is_ok(), "--chat-stdin should parse");
+            } else {
+                a.push(flag.into());
+                assert!(parse_connect_args(&a).is_err(), "{flag} without value must fail");
+            }
+        }
+    }
 }

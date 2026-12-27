@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const UNATTENDED_MAGIC: &[u8; 8] = b"DOUNAT1\0";
-pub const UNATTENDED_PROTOCOL_VERSION: u8 = 1;
+pub const UNATTENDED_PROTOCOL_VERSION: u8 = 2;
 pub const SALT_LEN: usize = 16;
 pub const VERIFIER_LEN: usize = 32;
 pub const PROOF_LEN: usize = 32;
@@ -218,7 +218,7 @@ pub struct UnattendedRecord {
     params: Argon2Params,
     salt: [u8; SALT_LEN],
     verifier: Zeroizing<[u8; VERIFIER_LEN]>,
-    profile_permissions: u8,
+    profile_permissions: u16,
     created_at_ms: u64,
 }
 
@@ -240,7 +240,7 @@ impl UnattendedRecord {
     /// Argon2id parameters and a fresh random salt.
     pub fn create(
         password: &[u8],
-        profile_permissions: u8,
+        profile_permissions: u16,
         created_at_ms: u64,
     ) -> Result<Self, UnattendedError> {
         Self::create_with_params(
@@ -254,7 +254,7 @@ impl UnattendedRecord {
     /// Same as [`create`] with explicit KDF parameters (validated).
     pub fn create_with_params(
         password: &[u8],
-        profile_permissions: u8,
+        profile_permissions: u16,
         created_at_ms: u64,
         params: Argon2Params,
     ) -> Result<Self, UnattendedError> {
@@ -285,7 +285,7 @@ impl UnattendedRecord {
         &self.salt
     }
 
-    pub fn profile_permissions(&self) -> u8 {
+    pub fn profile_permissions(&self) -> u16 {
         self.profile_permissions
     }
 
@@ -313,9 +313,9 @@ impl UnattendedRecord {
     }
 
     /// Binary encoding (without DPAPI): magic + version + params + salt +
-    /// verifier + profile permissions + created timestamp. 78 bytes.
+    /// verifier + profile permissions (u16 LE) + created timestamp. 79 bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(78);
+        let mut out = Vec::with_capacity(79);
         out.extend_from_slice(UNATTENDED_MAGIC);
         out.push(UNATTENDED_PROTOCOL_VERSION);
         out.extend_from_slice(&self.params.m_cost_kib.to_le_bytes());
@@ -323,13 +323,13 @@ impl UnattendedRecord {
         out.extend_from_slice(&self.params.p_cost.to_le_bytes());
         out.extend_from_slice(&self.salt);
         out.extend_from_slice(&*self.verifier);
-        out.push(self.profile_permissions);
+        out.extend_from_slice(&self.profile_permissions.to_le_bytes());
         out.extend_from_slice(&self.created_at_ms.to_le_bytes());
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, UnattendedError> {
-        const LEN: usize = 8 + 1 + 4 + 4 + 4 + SALT_LEN + VERIFIER_LEN + 1 + 8;
+        const LEN: usize = 8 + 1 + 4 + 4 + 4 + SALT_LEN + VERIFIER_LEN + 2 + 8;
         if bytes.len() != LEN {
             return Err(UnattendedError::Format(format!(
                 "unattended profile has {} bytes (expected {LEN})",
@@ -358,13 +358,13 @@ impl UnattendedRecord {
         salt.copy_from_slice(&bytes[21..37]);
         let mut verifier = Zeroizing::new([0u8; VERIFIER_LEN]);
         verifier.copy_from_slice(&bytes[37..69]);
-        let profile_permissions = bytes[69];
+        let profile_permissions = u16::from_le_bytes([bytes[69], bytes[70]]);
         if profile_permissions & protocol::Permissions::SCREEN_VIEW == 0 {
             return Err(UnattendedError::Format(
                 "unattended profile lacks screen_view permission".into(),
             ));
         }
-        let created_at_ms = u64::from_le_bytes(bytes[70..78].try_into().unwrap());
+        let created_at_ms = u64::from_le_bytes(bytes[71..79].try_into().unwrap());
         Ok(Self {
             params,
             salt,

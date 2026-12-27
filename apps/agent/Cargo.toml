@@ -13,6 +13,7 @@ capture = { path = "../../crates/capture" }
 encoder = { path = "../../crates/encoder" }
 decoder = { path = "../../crates/decoder" }
 input = { path = "../../crates/input" }
+clipboard = { path = "../../crates/clipboard" }
 chat = { path = "../../crates/chat" }
 file_transfer = { path = "../../crates/file_transfer" }
 overlay_win32 = { path = "../../crates/overlay_win32" }

@@ -31,9 +31,9 @@
 mod audio_plane;
 
 use capture::{enumerate_monitors, probe_dxgi, CaptureError, DxgiCapture, FrameCapture};
-use chat::dispatch_chat_text;
+use chat::{dispatch_chat_text, display_preview, make_chat_text};
 use encoder::{Codec, MftEncoder, RawFrame, VideoEncoder};
-use file_transfer::{FileManifest, TransferQuota, TransferReceiver};
+use file_transfer::{FileManifest, FileSender, TransferQuota, TransferReceiver, MAX_CHUNK_SIZE};
 use input::{InputDispatcher, InputError, InputSink, Win32InputSink};
 use ipc::service::{
     self, AgentRegistration, Heartbeat, Registered, ServiceRequest, HeartbeatAck,
@@ -312,6 +312,133 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Write clipboard text, retrying briefly when another process holds the
+/// clipboard open (Win32 clipboard contention is normal and transient).
+fn write_local_clipboard(text: &str) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..8 {
+        match clipboard::write_clipboard_text(text) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = e.to_string();
+                if attempt < 7 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+async fn feature_request(
+    conn: &Connection,
+    epoch: u64,
+    msg: &Message,
+    what: &str,
+) -> Result<Message, String> {
+    match tokio::time::timeout(Duration::from_secs(15), networking::request(conn, epoch, msg)).await {
+        Ok(Ok((_, reply))) => Ok(reply),
+        Ok(Err(e)) => Err(format!("{what} request failed: {e}")),
+        Err(_) => Err(format!("{what} timed out after 15s")),
+    }
+}
+
+fn expect_file_result(reply: Message, transfer_id: u32, what: &str) -> Result<String, String> {
+    match reply {
+        Message::FileResult {
+            transfer_id: tid,
+            ok: true,
+            detail,
+        } if tid == transfer_id => Ok(detail),
+        Message::FileResult {
+            transfer_id: tid,
+            ok: false,
+            detail,
+        } => Err(format!("{what} rejected (transfer_id={tid}): {detail}")),
+        Message::FileResult { transfer_id: tid, .. } => {
+            Err(format!("{what}: reply transfer_id {tid} does not match {transfer_id}"))
+        }
+        Message::Goodbye { reason } => {
+            Err(format!("{what} rejected by viewer (Goodbye reason={reason})"))
+        }
+        other => Err(format!("{what}: unexpected reply type {}", other.type_code())),
+    }
+}
+
+/// Agent-initiated file transfer to the viewer (FileOffer/Chunk/Complete).
+async fn send_file_to_viewer(
+    conn: &Connection,
+    epoch: u64,
+    grant: &SessionGrant,
+    audit: &AuditLog,
+    transfer_id: u32,
+    path: &std::path::Path,
+) -> Result<String, String> {
+    if let Err(e) = grant.require(unix_ms(), epoch, security::Capability::FileTransfer) {
+        return Err(format!("grant no longer permits file transfer: {e}"));
+    }
+    let mut sender = FileSender::open(path, MAX_CHUNK_SIZE as u32)
+        .map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
+    let manifest = sender.manifest().clone();
+    let epoch_s = epoch.to_string();
+    let tid_s = transfer_id.to_string();
+    let len_s = manifest.total_len.to_string();
+    let reply = feature_request(
+        conn,
+        epoch,
+        &Message::FileOffer {
+            transfer_id,
+            name: manifest.name.clone(),
+            total_len: manifest.total_len,
+            chunk_size: manifest.chunk_size,
+            chunk_count: manifest.chunk_count,
+            checksum: manifest.checksum,
+        },
+        "outbound file offer",
+    )
+    .await?;
+    expect_file_result(reply, transfer_id, "outbound file offer")?;
+    for index in 0..manifest.chunk_count {
+        let data = sender
+            .read_chunk(index)
+            .map_err(|e| format!("read chunk {index}: {e}"))?;
+        let reply = feature_request(
+            conn,
+            epoch,
+            &Message::FileChunk {
+                transfer_id,
+                index,
+                data,
+            },
+            &format!("outbound file chunk {index}"),
+        )
+        .await?;
+        expect_file_result(reply, transfer_id, &format!("outbound file chunk {index}"))?;
+    }
+    let reply = feature_request(
+        conn,
+        epoch,
+        &Message::FileComplete { transfer_id },
+        "outbound file complete",
+    )
+    .await?;
+    let detail = expect_file_result(reply, transfer_id, "outbound file complete")?;
+    audit.record(
+        "file.sent",
+        &[
+            ("session_epoch", epoch_s.as_str()),
+            ("transfer_id", tid_s.as_str()),
+            ("name", manifest.name.as_str()),
+            ("total_len", len_s.as_str()),
+            ("granted", "true"),
+        ],
+    );
+    Ok(format!(
+        "sent '{}' ({} bytes, {} chunks): {detail}",
+        manifest.name, manifest.total_len, manifest.chunk_count
+    ))
+}
+
 /// Per-endpoint policy shared by all accepted connections.
 struct Policy {
     identity: DeviceIdentity,
@@ -342,6 +469,12 @@ struct Policy {
     tunnel_remote: bool,
     /// Optional virtual printer spool directory redirected to the viewer.
     printer_spool: Option<PathBuf>,
+    /// Agent-initiated chat messages sent to the viewer after handshake.
+    send_chat: Vec<String>,
+    /// Continuous bidirectional clipboard synchronization (`--clipboard-sync`).
+    clipboard_sync: bool,
+    /// Agent-initiated files sent to the viewer (`--send-file <path>`).
+    send_files: Vec<PathBuf>,
 }
 
 fn goodbye_reason_security(err: &SecurityError) -> u16 {
@@ -1033,6 +1166,201 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
             ],
         );
     }
+    if !policy.send_chat.is_empty() {
+        if grant.has_permission(security::Capability::Chat) {
+            let chat_conn = conn.clone();
+            let chat_grant = grant.clone();
+            let chat_audit = policy.audit.clone();
+            let chat_msgs = policy.send_chat.clone();
+            tokio::spawn(async move {
+                for text in chat_msgs {
+                    let now = unix_ms();
+                    if let Err(e) = dispatch_chat_text(&chat_grant, now, epoch, 0, &text, &chat_audit) {
+                        eprintln!("[agent] outbound chat blocked locally: {e}");
+                        break;
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_secs(30),
+                        networking::request(&chat_conn, epoch, &Message::ChatText { text: text.clone() }),
+                    )
+                    .await
+                    {
+                        Ok(Ok((_, Message::Heartbeat { .. }))) => {
+                            eprintln!(
+                                "[agent] chat sent to viewer (text_len={} bytes; contents not audited)",
+                                text.len()
+                            );
+                        }
+                        Ok(Ok((_, Message::Goodbye { reason }))) => {
+                            eprintln!(
+                                "[agent] outbound chat rejected by viewer (Goodbye reason={reason})"
+                            );
+                            break;
+                        }
+                        Ok(Ok((_, other))) => {
+                            eprintln!(
+                                "[agent] outbound chat: unexpected reply type {}",
+                                other.type_code()
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            eprintln!("[agent] outbound chat send failed: {e}");
+                            break;
+                        }
+                        Err(_) => {
+                            eprintln!("[agent] outbound chat timed out waiting for viewer");
+                            break;
+                        }
+                    }
+                }
+            });
+        } else {
+            eprintln!("[agent] --send-chat skipped: grant lacks Chat capability");
+        }
+    }
+    let clipboard_monitor = Arc::new(Mutex::new(clipboard::ClipboardMonitor::new()));
+    let clipboard_echo = Arc::new(Mutex::new(clipboard::ClipboardEchoGuard::new()));
+    let _clipboard_sync_task = if policy.clipboard_sync {
+        if grant.has_permission(security::Capability::ClipboardInput) {
+            let conn2 = conn.clone();
+            let grant2 = grant.clone();
+            let audit2 = policy.audit.clone();
+            let monitor = clipboard_monitor.clone();
+            let echo = clipboard_echo.clone();
+            eprintln!("[agent] clipboard sync enabled (polls local clipboard, grant allows Clipboard)");
+            Some(tokio::spawn(async move {
+                // Record the current clipboard as the baseline so connecting
+                // does not immediately overwrite the remote clipboard.
+                if let Ok(mut m) = monitor.lock() {
+                    let _ = m.poll();
+                }
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if !grant2.is_valid(unix_ms()) {
+                        eprintln!("[agent] clipboard sync stopped: grant expired");
+                        break;
+                    }
+                    let seq = clipboard::clipboard_sequence_number();
+                    let changed = monitor
+                        .lock()
+                        .map(|mut m| m.observe(seq).is_some())
+                        .unwrap_or(false);
+                    if !changed {
+                        continue;
+                    }
+                    let text = match clipboard::read_clipboard_text() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("[agent] clipboard sync read skipped: {e}");
+                            continue;
+                        }
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut guard) = echo.lock() {
+                        if guard.is_suppressed(&text, Duration::from_secs(5)) {
+                            continue;
+                        }
+                        // Record before the await so a same-host mirror of this
+                        // write cannot race back into the poller.
+                        guard.record(&text);
+                    }
+                    match feature_request(
+                        &conn2,
+                        epoch,
+                        &Message::ClipboardText { text: text.clone() },
+                        "clipboard sync",
+                    )
+                    .await
+                    {
+                        Ok(Message::Heartbeat { .. }) => {
+                            let epoch_s = epoch.to_string();
+                            let len_s = text.len().to_string();
+                            audit2.record(
+                                "clipboard.sent",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("text_len", len_s.as_str()),
+                                    ("granted", "true"),
+                                ],
+                            );
+                            eprintln!(
+                                "[agent] clipboard synced to viewer (text_len={} bytes; contents not logged)",
+                                text.len()
+                            );
+                        }
+                        Ok(Message::Goodbye { reason }) => {
+                            eprintln!(
+                                "[agent] clipboard sync rejected by viewer (Goodbye reason={reason}); stopping"
+                            );
+                            break;
+                        }
+                        Ok(other) => {
+                            eprintln!(
+                                "[agent] clipboard sync: unexpected reply type {}",
+                                other.type_code()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("[agent] clipboard sync failed: {e}; stopping");
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            eprintln!(
+                "[agent] clipboard sync not started: grant lacks Clipboard capability (pass --allow-clipboard)"
+            );
+            None
+        }
+    } else {
+        None
+    };
+
+    let _outbound_file_task = if !policy.send_files.is_empty() {
+        if grant.has_permission(security::Capability::FileTransfer) {
+            let f_conn = conn.clone();
+            let f_grant = grant.clone();
+            let f_audit = policy.audit.clone();
+            let files = policy.send_files.clone();
+            Some(tokio::spawn(async move {
+                for (index, path) in files.iter().enumerate() {
+                    let transfer_id = match u32::try_from(index + 1) {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    };
+                    match send_file_to_viewer(&f_conn, epoch, &f_grant, &f_audit, transfer_id, path).await {
+                        Ok(summary) => eprintln!("[agent] outbound file {summary}"),
+                        Err(e) => {
+                            let epoch_s = epoch.to_string();
+                            let tid_s = transfer_id.to_string();
+                            f_audit.record(
+                                "file.send_failed",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("transfer_id", tid_s.as_str()),
+                                    ("granted", "true"),
+                                    ("reason", e.as_str()),
+                                ],
+                            );
+                            eprintln!("[agent] outbound file '{}' failed: {e}", path.display());
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            eprintln!(
+                "[agent] --send-file skipped: grant lacks FileTransfer capability (pass --allow-file-transfer)"
+            );
+            None
+        }
+    } else {
+        None
+    };
+
     let mut video_handle = None;
     if !policy.no_video && grant.has_permission(security::Capability::ScreenView) {
         let conn2 = conn.clone();
@@ -1393,16 +1721,56 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 let epoch_s = grant.session_epoch().to_string();
                 match dispatcher.dispatch_clipboard_text(&grant, now, frame_epoch, text) {
                     Ok(()) => {
-                        policy.audit.record(
-                            "clipboard.received",
-                            &[
-                                ("session_epoch", epoch_s.as_str()),
-                                ("text_len", text_len.as_str()),
-                                ("granted", "true"),
-                            ],
-                        );
-                        reply = Message::Heartbeat { seq: 0 };
-                        close = false;
+                        // The live sink already wrote the clipboard inside
+                        // dispatch_clipboard_text; the dry-run sink did not.
+                        let mut applied = true;
+                        let mut apply_error = String::new();
+                        if !policy.allow_live_input {
+                            if let Err(e) = write_local_clipboard(text) {
+                                applied = false;
+                                apply_error = e;
+                            }
+                        }
+                        if applied && policy.clipboard_sync {
+                            if let Ok(mut m) = clipboard_monitor.lock() {
+                                let _ = m.observe(clipboard::clipboard_sequence_number());
+                            }
+                            if let Ok(mut guard) = clipboard_echo.lock() {
+                                guard.record(text);
+                            }
+                        }
+                        if applied {
+                            policy.audit.record(
+                                "clipboard.received",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("text_len", text_len.as_str()),
+                                    ("granted", "true"),
+                                    ("applied", "true"),
+                                ],
+                            );
+                            eprintln!(
+                                "[agent] clipboard received from viewer (text_len={} bytes; applied=true)",
+                                text.len()
+                            );
+                            reply = Message::Heartbeat { seq: 0 };
+                            close = false;
+                        } else {
+                            policy.audit.record(
+                                "clipboard.rejected",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("text_len", text_len.as_str()),
+                                    ("granted", "true"),
+                                    ("reason", apply_error.as_str()),
+                                ],
+                            );
+                            eprintln!("[agent] clipboard local apply failed: {apply_error}");
+                            reply = Message::Goodbye {
+                                reason: GOODBYE_UNSUPPORTED,
+                            };
+                            close = true;
+                        }
                     }
                     Err(e) => {
                         let reason = e.to_string();
@@ -1692,6 +2060,10 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
             Message::ChatText { ref text } => {
                 match dispatch_chat_text(&grant, now, frame_epoch, 0, text, &policy.audit) {
                     Ok(()) => {
+                        eprintln!(
+                            "[agent] chat from {client_device_id}: {}",
+                            display_preview(text)
+                        );
                         reply = Message::Heartbeat { seq: 0 };
                         close = false;
                     }
@@ -2005,7 +2377,7 @@ struct ServiceRegistrationInfo {
     pid: u32,
     listen_port: u16,
     capabilities: u32,
-    grant_policy: u8,
+    grant_policy: u16,
 }
 
 fn agent_capabilities(video: bool, live_input: bool, control_pipe: bool) -> u32 {
@@ -2245,6 +2617,13 @@ struct Config {
     allow_clipboard: bool,
     allow_file_transfer: bool,
     allow_tunnel: bool,
+    allow_chat: bool,
+    /// Agent-initiated chat messages (`--send-chat <text>`, repeatable).
+    send_chat: Vec<String>,
+    /// Watch the local clipboard and sync changes bidirectionally.
+    clipboard_sync: bool,
+    /// Agent-initiated files sent to the viewer (`--send-file <path>`).
+    send_files: Vec<PathBuf>,
     /// Optional forward/reverse TCP tunnel listener (`--tunnel-listen`) and
     /// peer-side destination (`--tunnel-target <host:port>`).
     tunnel_listen: Option<SocketAddr>,
@@ -2296,6 +2675,9 @@ impl Config {
         if self.allow_tunnel {
             p |= Permissions::TCP_TUNNEL;
         }
+        if self.allow_chat {
+            p |= Permissions::CHAT;
+        }
         Permissions::from_bits(p)
     }
 }
@@ -2329,6 +2711,10 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
         allow_clipboard: false,
         allow_file_transfer: false,
         allow_tunnel: false,
+        allow_chat: false,
+        send_chat: Vec::new(),
+        clipboard_sync: false,
+        send_files: Vec::new(),
         tunnel_listen: None,
         tunnel_target: None,
         tunnel_remote: false,
@@ -2359,6 +2745,24 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
             "--allow-clipboard" => cfg.allow_clipboard = true,
             "--allow-file-transfer" => cfg.allow_file_transfer = true,
             "--allow-tunnel" => cfg.allow_tunnel = true,
+            "--allow-chat" => cfg.allow_chat = true,
+            "--send-chat" => {
+                i += 1;
+                let value = args.get(i).ok_or("--send-chat requires message text")?;
+                make_chat_text(value)
+                    .map_err(|e| format!("invalid --send-chat message: {e}"))?;
+                cfg.send_chat.push(value.clone());
+            }
+            "--clipboard-sync" => cfg.clipboard_sync = true,
+            "--send-file" => {
+                i += 1;
+                let value = args.get(i).ok_or("--send-file requires a file path")?;
+                let path = PathBuf::from(value);
+                if !path.is_file() {
+                    return Err(format!("--send-file '{}' is not an existing file", path.display()));
+                }
+                cfg.send_files.push(path);
+            }
             "--tunnel-remote" => cfg.tunnel_remote = true,
             "--tunnel-listen" => {
                 i += 1;
@@ -2583,6 +2987,24 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
                 .into(),
         );
     }
+    if cfg.clipboard_sync && !cfg.allow_clipboard {
+        return Err(
+            "--clipboard-sync requires --allow-clipboard (independent clipboard grant)"
+                .into(),
+        );
+    }
+    if !cfg.send_files.is_empty() && !cfg.allow_file_transfer {
+        return Err(
+            "--send-file requires --allow-file-transfer (independent file_transfer grant)"
+                .into(),
+        );
+    }
+    if !cfg.send_chat.is_empty() && !cfg.allow_chat {
+        return Err(
+            "--send-chat requires --allow-chat (independent chat grant; other capabilities never imply chat)"
+                .into(),
+        );
+    }
     if cfg.printer_spool.is_some() && !cfg.allow_file_transfer {
         return Err(
             "--printer-spool requires --allow-file-transfer (printer redirection is gated by the file_transfer capability)"
@@ -2720,7 +3142,8 @@ fn print_help() {
     println!("        [--no-service]");
     println!("        [--codec auto|h264|hevc] [--fps <1-120>] [--bitrate <bps>]");
     println!("        [--no-video] [--cert-out <pinned-cert.der>] [--grant-ttl-sec <s>]");
-    println!("        [--allow-audio] [--allow-clipboard] [--allow-file-transfer] [--allow-tunnel]");
+    println!("        [--allow-audio] [--allow-clipboard] [--allow-file-transfer] [--allow-tunnel] [--allow-chat]");
+    println!("        [--send-chat <text>]... [--clipboard-sync] [--send-file <path>]...");
     println!("        [--receive-dir <dir>] [--identity <file>] [--pairings <file>] [--audit-log <file>]");
     println!("        [--unattended [<profile-file>]] [--allow-unpaired]");
     println!("  agent --probe      Print hardware/runtime probes and exit");
@@ -2749,6 +3172,13 @@ fn print_help() {
     println!("permissions intersected with the current agent policy and rate-limited/locked");
     println!("out after repeated failures. --audit-log appends JSON-lines audit events");
     println!("(session/auth/pairing/permission/update) with secret fields redacted.");
+    println!("--allow-chat grants the independent Chat capability (never implied by other");
+    println!("capabilities); --send-chat <text> sends a chat message to the viewer after handshake");
+    println!("(repeatable; requires --allow-chat). Incoming viewer chat is displayed on stderr.");
+    println!("--clipboard-sync watches the agent clipboard and syncs changes both ways with");
+    println!("viewer --clipboard-sync (requires --allow-clipboard; contents never logged).");
+    println!("--send-file <path> sends an existing file to the viewer (repeatable; requires");
+    println!("--allow-file-transfer and viewer --receive-dir).");
     println!("--receive-dir sets the confined destination for incoming file transfers (default");
     println!("%LOCALAPPDATA%\\DeskOmega\\Received); per-session quota is 512 MiB.");
     println!("Control pipe commands: ping, status, release (release held keys), revoke (drop");
@@ -3229,6 +3659,9 @@ async fn main() {
         tunnel_target: cfg.tunnel_target.clone(),
         tunnel_remote: cfg.tunnel_remote,
         printer_spool: cfg.printer_spool.clone(),
+        send_chat: cfg.send_chat.clone(),
+        clipboard_sync: cfg.clipboard_sync,
+        send_files: cfg.send_files.clone(),
     });
     eprintln!(
         "[agent] grant policy: permissions=0x{:02X} codec={} fps={} video={} ttl={}s",
@@ -3430,4 +3863,52 @@ mod tests {
         assert!(cfg.enable_unattended);
         assert_eq!(cfg.unattended_file, None);
     }
+    #[test]
+    fn cli_parses_chat_clipboard_and_file_flags_with_independent_grants() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // --send-chat requires --allow-chat, and --allow-chat alone is enough.
+        assert!(parse_args_from(&args(&["--send-chat", "hello"])).is_err());
+        assert!(parse_args_from(&args(&["--allow-clipboard", "--send-chat", "hello"])).is_err());
+        assert!(parse_args_from(&args(&["--allow-file-transfer", "--send-chat", "hello"])).is_err());
+        let cfg = parse_args_from(&args(&["--allow-chat", "--send-chat", "hello", "--send-chat", "world"]))
+            .unwrap();
+        assert!(cfg.allow_chat);
+        assert_eq!(cfg.send_chat, vec!["hello".to_string(), "world".to_string()]);
+        let perms = cfg.permissions();
+        assert!(perms.contains(Permissions::CHAT));
+        assert!(perms.contains(Permissions::SCREEN_VIEW));
+        assert!(!perms.contains(Permissions::KEYBOARD_INPUT));
+        assert!(!perms.contains(Permissions::AUDIO));
+        assert!(!perms.contains(Permissions::CLIPBOARD));
+        assert!(!perms.contains(Permissions::FILE_TRANSFER));
+        assert!(!perms.contains(Permissions::TCP_TUNNEL));
+        // Overlong / control chat payloads are rejected at CLI parse time.
+        let long = "x".repeat(chat::MAX_CHAT_PAYLOAD + 1);
+        assert!(parse_args_from(&args(&["--allow-chat", "--send-chat", &long])).is_err());
+        // Control characters are permitted on the wire (other clients may
+        // send them) but are escaped for local display, never rendered raw.
+        let cfg = parse_args_from(&args(&["--allow-chat", "--send-chat", "a\u{0007}b"])).unwrap();
+        let preview = display_preview(&cfg.send_chat[0]);
+        assert_eq!(preview, "a\\u{7}b");
+        assert!(!preview.contains('\u{0007}'));
+
+        // --clipboard-sync requires --allow-clipboard and grants only clipboard.
+        assert!(parse_args_from(&args(&["--clipboard-sync"])).is_err());
+        let cfg = parse_args_from(&args(&["--allow-clipboard", "--clipboard-sync"])).unwrap();
+        assert!(cfg.clipboard_sync);
+        assert!(cfg.permissions().contains(Permissions::CLIPBOARD));
+        assert!(!cfg.permissions().contains(Permissions::CHAT));
+        assert!(!cfg.permissions().contains(Permissions::FILE_TRANSFER));
+
+        // --send-file requires --allow-file-transfer and an existing regular file.
+        assert!(parse_args_from(&args(&["--send-file", "missing-file.bin"])).is_err());
+        assert!(parse_args_from(&args(&["--send-file", "Cargo.toml"])).is_err());
+        let cfg = parse_args_from(&args(&["--allow-file-transfer", "--send-file", "Cargo.toml"]))
+            .unwrap();
+        assert_eq!(cfg.send_files, vec![PathBuf::from("Cargo.toml")]);
+        assert!(cfg.permissions().contains(Permissions::FILE_TRANSFER));
+        assert!(!cfg.permissions().contains(Permissions::CLIPBOARD));
+        assert!(!cfg.permissions().contains(Permissions::CHAT));
+    }
+
 }

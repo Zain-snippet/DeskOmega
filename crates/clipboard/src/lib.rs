@@ -9,9 +9,9 @@ use core::fmt;
 
 pub const MAX_CLIPBOARD_TEXT: usize = 64 * 1024;
 
-const CF_UNICODETEXT: u32 = 0x0001;
+const CF_UNICODETEXT: u32 = 0x000D; // Win32 CF_UNICODETEXT (CF_TEXT is 1)
 const GMEM_MOVEABLE: u32 = 0x0002;
-const GMEM_ZEROINIT: u32 = 0x0004;
+const GMEM_ZEROINIT: u32 = 0x0040;
 const ERROR_SUCCESS: u32 = 0;
 
 #[allow(non_snake_case)]
@@ -150,10 +150,9 @@ pub fn write_clipboard_text(text: &str) -> Result<(), ClipboardError> {
         max: MAX_CLIPBOARD_TEXT,
     })?;
 
-    let _guard = open_clipboard()?;
-    if unsafe { raw::EmptyClipboard() } == 0 {
-        return Err(ClipboardError::Win32("EmptyClipboard"));
-    }
+    // Allocate and fill the global block before touching the current
+    // clipboard contents, so an allocation failure cannot empty the user's
+    // clipboard.
     let h_global = unsafe { raw::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) };
     if h_global.is_null() {
         return Err(ClipboardError::Win32("GlobalAlloc"));
@@ -177,6 +176,11 @@ pub fn write_clipboard_text(text: &str) -> Result<(), ClipboardError> {
         return Err(ClipboardError::Win32("GlobalUnlock"));
     }
 
+    let _guard = open_clipboard()?;
+    if unsafe { raw::EmptyClipboard() } == 0 {
+        unsafe { raw::GlobalFree(h_global) };
+        return Err(ClipboardError::Win32("EmptyClipboard"));
+    }
     let set = unsafe { raw::SetClipboardData(CF_UNICODETEXT, h_global) };
     if set.is_null() {
         unsafe { raw::GlobalFree(h_global) };
@@ -257,6 +261,44 @@ impl ClipboardPayload {
             .map_err(|_| ClipboardError::InvalidUtf8)?
             .to_owned();
         Ok(Self { text })
+    }
+}
+
+/// Suppresses echoing a clipboard change back to the peer that just sent it.
+///
+/// Continuous sync writes remote text into the local clipboard, which bumps
+/// the Win32 clipboard sequence number. The poller must recognize that change
+/// as a mirror of the text it just sent or applied instead of forwarding it
+/// back forever. Entries expire after a short window so a genuine local copy
+/// of the same text later still propagates.
+#[derive(Debug, Default)]
+pub struct ClipboardEchoGuard {
+    last: Option<(String, std::time::Instant)>,
+}
+
+impl ClipboardEchoGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remember text that was just sent to or received from the peer.
+    pub fn record(&mut self, text: &str) {
+        self.last = Some((text.to_owned(), std::time::Instant::now()));
+    }
+
+    /// True when `text` matches the protected text within `window`.
+    pub fn is_suppressed(&mut self, text: &str, window: std::time::Duration) -> bool {
+        match &self.last {
+            Some((protected, at)) if protected == text => {
+                if at.elapsed() <= window {
+                    true
+                } else {
+                    self.last = None;
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 }
 
@@ -376,7 +418,10 @@ mod tests {
     fn win32_sequence_number_does_not_panic() {
         let mut m = ClipboardMonitor::new();
         let _ = m.poll();
-        assert_eq!(clipboard_sequence_number(), clipboard_sequence_number());
+        // The clipboard is shared with other concurrently running tests/processes,
+        // so the sequence number may change at any time; just exercise it.
+        let seq = clipboard_sequence_number();
+        let _ = m.observe(seq);
     }
 
     #[test]
@@ -392,4 +437,17 @@ mod tests {
             assert!(matches!(result.unwrap_err(), ClipboardError::Win32(_)));
         }
     }
+    #[test]
+    fn echo_guard_suppresses_own_text_only_within_window() {
+        let mut g = ClipboardEchoGuard::new();
+        assert!(!g.is_suppressed("hello", std::time::Duration::from_secs(5)));
+        g.record("hello");
+        assert!(g.is_suppressed("hello", std::time::Duration::from_secs(5)));
+        assert!(!g.is_suppressed("hello!", std::time::Duration::from_secs(5)));
+        assert!(g.is_suppressed("hello", std::time::Duration::from_millis(0)) == false);
+        g.record("other");
+        assert!(!g.is_suppressed("hello", std::time::Duration::from_secs(5)));
+        assert!(g.is_suppressed("other", std::time::Duration::from_secs(5)));
+    }
+
 }

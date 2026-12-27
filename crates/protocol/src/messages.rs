@@ -84,26 +84,34 @@ pub const MAX_VIDEO_FRAME_BYTES: usize = MAX_VIDEO_PAYLOAD;
 
 /// Capability bitfield shared with the security crate.
 ///
-/// `Permissions` is a plain `u8` bitfield; capability checks are performed by
-/// the receiving endpoint on every action.
+/// `Permissions` is a plain `u16` bitfield; capability checks are performed by
+/// the receiving endpoint on every action. Bit 8 (`CHAT`) is independent from
+/// clipboard/file/audio/tunnel capabilities: no feature capability is implied
+/// by another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Permissions(pub u8);
+pub struct Permissions(pub u16);
 
 impl Permissions {
-    pub const SCREEN_VIEW: u8 = 1 << 0;
-    pub const KEYBOARD_INPUT: u8 = 1 << 1;
-    pub const MOUSE_INPUT: u8 = 1 << 2;
-    pub const AUDIO: u8 = 1 << 3;
-    pub const CLIPBOARD: u8 = 1 << 4;
-    pub const FILE_TRANSFER: u8 = 1 << 5;
-    pub const TCP_TUNNEL: u8 = 1 << 6;
-    pub const ADMIN: u8 = 1 << 7;
+    pub const SCREEN_VIEW: u16 = 1 << 0;
+    pub const KEYBOARD_INPUT: u16 = 1 << 1;
+    pub const MOUSE_INPUT: u16 = 1 << 2;
+    pub const AUDIO: u16 = 1 << 3;
+    pub const CLIPBOARD: u16 = 1 << 4;
+    pub const FILE_TRANSFER: u16 = 1 << 5;
+    pub const TCP_TUNNEL: u16 = 1 << 6;
+    pub const ADMIN: u16 = 1 << 7;
+    /// Independent chat capability (never implied by clipboard/view/etc.).
+    pub const CHAT: u16 = 1 << 8;
+    /// Mask of all defined capability bits.
+    pub const KNOWN_BITS: u16 = Self::CHAT | Self::ADMIN | Self::TCP_TUNNEL
+        | Self::FILE_TRANSFER | Self::CLIPBOARD | Self::AUDIO | Self::MOUSE_INPUT
+        | Self::KEYBOARD_INPUT | Self::SCREEN_VIEW;
 
-    pub const fn from_bits(bits: u8) -> Self {
+    pub const fn from_bits(bits: u16) -> Self {
         Self(bits)
     }
 
-    pub const fn bits(self) -> u8 {
+    pub const fn bits(self) -> u16 {
         self.0
     }
 
@@ -111,16 +119,16 @@ impl Permissions {
         self.0 == 0
     }
 
-    pub const fn contains(self, capability: u8) -> bool {
+    pub const fn contains(self, capability: u16) -> bool {
         (self.0 & capability) == capability
     }
 
-    pub const fn with(self, capability: u8) -> Self {
+    pub const fn with(self, capability: u16) -> Self {
         Self(self.0 | capability)
     }
 
     pub const fn all() -> Self {
-        Self(0xFF)
+        Self(Self::KNOWN_BITS)
     }
 
     pub const fn view_only() -> Self {
@@ -365,7 +373,7 @@ impl Message {
             Message::SessionGrant(g) => {
                 w.raw(&g.session_id);
                 w.u64(g.session_epoch);
-                w.u8(g.permissions.bits());
+                w.u16(g.permissions.bits());
                 w.u64(g.issued_at_ms);
                 w.u64(g.expires_at_ms);
             }
@@ -373,7 +381,7 @@ impl Message {
                 permissions,
                 expires_at_ms,
             } => {
-                w.u8(permissions.bits());
+                w.u16(permissions.bits());
                 w.u64(*expires_at_ms);
             }
             Message::Heartbeat { seq } => w.u64(*seq),
@@ -573,7 +581,7 @@ impl Message {
                 let mut session_id = [0u8; 16];
                 session_id.copy_from_slice(sid);
                 let session_epoch = r.u64()?;
-                let permissions = Permissions::from_bits(r.u8()?);
+                let permissions = Permissions::from_bits(r.u16()?);
                 let issued_at_ms = r.u64()?;
                 let expires_at_ms = r.u64()?;
                 Message::SessionGrant(SessionGrantPayload {
@@ -585,7 +593,7 @@ impl Message {
                 })
             }
             PERMISSION_UPDATE => {
-                let permissions = Permissions::from_bits(r.u8()?);
+                let permissions = Permissions::from_bits(r.u16()?);
                 let expires_at_ms = r.u64()?;
                 Message::PermissionUpdate {
                     permissions,
