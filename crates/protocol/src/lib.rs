@@ -17,8 +17,8 @@ pub use framing::{
     decode_frame, encode_frame, Frame, FrameHeader, HEADER_LEN, PROTOCOL_VERSION,
 };
 pub use media::{
-    decode_video_datagram, encode_video_datagram, fragment_video_frame, VideoDatagram,
-    MAX_FRAGMENT_COUNT, VIDEO_FRAGMENT_PAYLOAD,
+    decode_audio_datagram, decode_video_datagram, encode_audio_datagram, encode_video_datagram,
+    fragment_video_frame, AudioDatagram, VideoDatagram, MAX_FRAGMENT_COUNT, VIDEO_FRAGMENT_PAYLOAD,
 };
 pub use messages::{
     channel_of, max_payload_for, msg_type, AudioHeader, Channel, Message, Permissions,

@@ -15,7 +15,8 @@
 use crate::error::ProtocolError;
 use crate::framing::{decode_frame, encode_frame, FrameHeader};
 use crate::messages::{
-    Message, VideoHeader, MAX_MEDIA_DATAGRAM, MAX_VIDEO_FRAME_BYTES,
+    AudioHeader, Message, VideoHeader, MAX_AUDIO_PAYLOAD, MAX_MEDIA_DATAGRAM,
+    MAX_VIDEO_FRAME_BYTES,
 };
 
 /// Maximum raw encoded bytes carried in one QUIC DATAGRAM. Keeps the whole
@@ -23,6 +24,86 @@ use crate::messages::{
 pub const VIDEO_FRAGMENT_PAYLOAD: usize = 1100;
 /// Hard cap on fragment count for a single frame.
 pub const MAX_FRAGMENT_COUNT: u16 = 2048;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDatagram {
+    pub session_epoch: u64,
+    pub header: AudioHeader,
+    pub payload: Vec<u8>,
+}
+
+/// Encode one Opus audio packet as a QUIC DATAGRAM:
+/// `[protocol frame: AudioDatagram(header)][raw Opus bytes]`.
+pub fn encode_audio_datagram(
+    session_epoch: u64,
+    seq: u32,
+    timestamp_us: u64,
+    opus: &[u8],
+) -> Result<Vec<u8>, ProtocolError> {
+    if opus.is_empty() {
+        return Err(ProtocolError::InvalidLength);
+    }
+    if opus.len() > MAX_AUDIO_PAYLOAD {
+        return Err(ProtocolError::PayloadTooLarge {
+            len: opus.len(),
+            max: MAX_AUDIO_PAYLOAD,
+        });
+    }
+    let opus_len = u16::try_from(opus.len()).map_err(|_| ProtocolError::InvalidLength)?;
+    let header = AudioHeader {
+        seq,
+        timestamp_us,
+        opus_len,
+    };
+    let mut out = encode_frame(session_epoch, &Message::AudioDatagram(header))?;
+    if out.len() + opus.len() > MAX_MEDIA_DATAGRAM {
+        return Err(ProtocolError::PayloadTooLarge {
+            len: out.len() + opus.len(),
+            max: MAX_MEDIA_DATAGRAM,
+        });
+    }
+    out.extend_from_slice(opus);
+    Ok(out)
+}
+
+/// Decode one datagram produced by [`encode_audio_datagram`], validating the
+/// protocol frame, epoch binding and declared Opus length.
+pub fn decode_audio_datagram(bytes: &[u8]) -> Result<AudioDatagram, ProtocolError> {
+    if bytes.len() > MAX_MEDIA_DATAGRAM {
+        return Err(ProtocolError::PayloadTooLarge {
+            len: bytes.len(),
+            max: MAX_MEDIA_DATAGRAM,
+        });
+    }
+    let frame_header = FrameHeader::decode(bytes)?;
+    let header_len = frame_header.total_len()?;
+    if bytes.len() < header_len {
+        return Err(ProtocolError::UnexpectedEof);
+    }
+    let frame = decode_frame(&bytes[..header_len])?;
+    let header = match frame.message {
+        Message::AudioDatagram(h) => h,
+        _ => return Err(ProtocolError::InvalidMessageType(frame_header.msg_type)),
+    };
+    let payload = &bytes[header_len..];
+    if payload.is_empty() {
+        return Err(ProtocolError::InvalidLength);
+    }
+    if payload.len() > MAX_AUDIO_PAYLOAD {
+        return Err(ProtocolError::PayloadTooLarge {
+            len: payload.len(),
+            max: MAX_AUDIO_PAYLOAD,
+        });
+    }
+    if header.opus_len as usize != payload.len() {
+        return Err(ProtocolError::InvalidLength);
+    }
+    Ok(AudioDatagram {
+        session_epoch: frame.session_epoch,
+        header,
+        payload: payload.to_vec(),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoDatagram {
@@ -213,5 +294,33 @@ mod tests {
         let mut bad = dg.clone();
         bad[10] = 30; // AUDIO_DATAGRAM instead of VIDEO_DATAGRAM
         assert!(decode_video_datagram(&bad).is_err());
+    }
+
+    #[test]
+    fn audio_datagram_roundtrip_and_bounds() {
+        let dg = encode_audio_datagram(9, 42, 1_234_567, b"opus-packet").unwrap();
+        let dec = decode_audio_datagram(&dg).unwrap();
+        assert_eq!(dec.session_epoch, 9);
+        assert_eq!(dec.header.seq, 42);
+        assert_eq!(dec.header.timestamp_us, 1_234_567);
+        assert_eq!(dec.header.opus_len as usize, 11);
+        assert_eq!(dec.payload, b"opus-packet");
+        // Empty and oversize packets are rejected before framing.
+        assert!(encode_audio_datagram(9, 1, 0, &[]).is_err());
+        assert!(encode_audio_datagram(9, 1, 0, &vec![0u8; MAX_AUDIO_PAYLOAD + 1]).is_err());
+        // Truncated opus payload / mismatched opus_len rejected on decode.
+        assert!(decode_audio_datagram(&dg[..dg.len() - 1]).is_err());
+        assert!(decode_audio_datagram(&[0u8; 4]).is_err());
+        // Wrong message type (video frame) rejected.
+        let vh = VideoHeader {
+            frame_id: 1,
+            ref_frame_id: 0,
+            fragment_idx: 0,
+            fragment_count: 1,
+            is_keyframe: true,
+            timestamp_us: 0,
+        };
+        let vdg = encode_video_datagram(9, &vh, b"x").unwrap();
+        assert!(decode_audio_datagram(&vdg).is_err());
     }
 }
