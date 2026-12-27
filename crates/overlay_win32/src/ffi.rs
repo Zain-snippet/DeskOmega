@@ -45,11 +45,25 @@ pub const WS_VISIBLE: u32 = 0x1000_0000;
 
 // Window messages
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_ERASEBKGND: u32 = 0x0014;
-pub const WM_HOTKEY: u32 = 0x0312;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_KEYUP: u32 = 0x0101;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_SYSKEYUP: u32 = 0x0105;
 pub const WM_TIMER: u32 = 0x0113;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_MBUTTONDOWN: u32 = 0x0207;
+pub const WM_MBUTTONUP: u32 = 0x0208;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_HOTKEY: u32 = 0x0312;
 pub const WM_APP: u32 = 0x8000;
 
 // GDI / DIB constants
@@ -253,6 +267,8 @@ extern "system" {
     ) -> i32;
     pub fn SetWindowDisplayAffinity(hwnd: *mut c_void, dw_affinity: u32) -> i32;
     pub fn GetWindowDisplayAffinity(hwnd: *mut c_void, pdw_affinity: *mut u32) -> i32;
+    pub fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    pub fn SetFocus(hwnd: *mut c_void) -> isize;
     pub fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
     pub fn IsWindowVisible(hwnd: *mut c_void) -> i32;
     pub fn SetWindowPos(

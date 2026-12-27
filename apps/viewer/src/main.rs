@@ -38,8 +38,10 @@ use protocol::{decode_video_datagram, Message, Permissions, PROTOCOL_VERSION};
 use security::{
     create_client_proof, parse_hex_key, verify_server_proof, DeviceIdentity, SessionGrant,
 };
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -123,6 +125,227 @@ fn render_active() -> bool {
         .unwrap_or(false)
 }
 
+// ---------------------------------------------------------------------------
+// Viewer-side input capture (grant-gated, opt-in with --control)
+// ---------------------------------------------------------------------------
+
+/// Bit values match `protocol::Permissions::KEYBOARD_INPUT` / `MOUSE_INPUT`.
+const INPUT_CAP_KEYBOARD: u8 = 1 << 1;
+const INPUT_CAP_MOUSE: u8 = 1 << 2;
+
+/// Capabilities the viewer is currently allowed to send, derived from the
+/// agent-issued grant and updated by `PermissionUpdate` (0 = input disabled).
+static INPUT_ALLOWED: AtomicU8 = AtomicU8::new(0);
+/// Monotonic sequence shared by every input message in this viewer session.
+static INPUT_SEQ: AtomicU64 = AtomicU64::new(1);
+static INPUT_TX: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Message>>>> =
+    OnceLock::new();
+static HELD_KEYS: OnceLock<Mutex<BTreeSet<u16>>> = OnceLock::new();
+
+fn held_keys() -> MutexGuard<'static, BTreeSet<u16>> {
+    HELD_KEYS
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn next_input_seq() -> u64 {
+    INPUT_SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
+fn input_tx_slot() -> MutexGuard<'static, Option<tokio::sync::mpsc::UnboundedSender<Message>>> {
+    INPUT_TX
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn input_allowed() -> u8 {
+    INPUT_ALLOWED.load(Ordering::SeqCst)
+}
+
+fn input_set_allowed(bits: u8) {
+    INPUT_ALLOWED.store(bits, Ordering::SeqCst);
+}
+
+fn clear_held_keys_local() {
+    held_keys().clear();
+}
+
+/// Push an input protocol message to the dedicated input sender task.
+fn push_input_message(msg: Message) {
+    let guard = input_tx_slot();
+    if let Some(tx) = guard.as_ref() {
+        if tx.send(msg).is_err() {
+            eprintln!("[viewer] input queue closed; dropping input");
+        }
+    }
+}
+
+/// Send key-up events for every key the viewer believes is held (focus loss).
+/// Only safe while the agent still grants keyboard input; otherwise keys were
+/// already released on the agent side when the permission was revoked.
+fn release_held_keys_to_agent() {
+    let keys: Vec<u16> = held_keys().iter().copied().collect();
+    if keys.is_empty() {
+        return;
+    }
+    if input_allowed() & INPUT_CAP_KEYBOARD != 0 {
+        for scan in &keys {
+            push_input_message(Message::KeyEvent {
+                seq: next_input_seq(),
+                scan_code: *scan,
+                key_down: false,
+            });
+        }
+    }
+    clear_held_keys_local();
+}
+
+/// Convert overlay client coordinates to agent desktop pixel coordinates using
+/// the same aspect-preserving letterbox layout as `paint_overlay`.
+fn client_to_remote(hwnd: Hwnd, cx: i32, cy: i32) -> Option<(i32, i32)> {
+    let (fw, fh) = {
+        let st = render_state();
+        let v = st.video.as_ref()?;
+        (v.width as i32, v.height as i32)
+    };
+    if fw <= 0 || fh <= 0 {
+        return None;
+    }
+    let mut rc = WinRect::zeroed();
+    unsafe {
+        GetClientRect(hwnd as *mut c_void, &mut rc);
+    }
+    let cw = rc.width().max(1);
+    let ch = rc.height().max(1);
+    let scale = (cw as f64 / fw as f64).min(ch as f64 / fh as f64);
+    let dw = ((fw as f64 * scale).round() as i32).clamp(1, cw);
+    let dh = ((fh as f64 * scale).round() as i32).clamp(1, ch);
+    let dx = (cw - dw) / 2;
+    let dy = (ch - dh) / 2;
+    let rx = (((cx - dx) as f64) * fw as f64 / dw as f64).round() as i32;
+    let ry = (((cy - dy) as f64) * fh as f64 / dh as f64).round() as i32;
+    Some((rx.clamp(0, fw - 1), ry.clamp(0, fh - 1)))
+}
+
+/// Handle input window messages in the overlay wndproc. Returns `Some(result)`
+/// when the message was an input message (consumed), `None` otherwise.
+unsafe fn handle_input_message(
+    hwnd: Hwnd,
+    msg: u32,
+    wparam: Wparam,
+    lparam: Lparam,
+) -> Option<Lresult> {
+    let caps = input_allowed();
+    match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if caps & INPUT_CAP_KEYBOARD != 0 {
+                let scan = ((lparam >> 16) & 0xFF) as u16;
+                if scan != 0 {
+                    held_keys().insert(scan);
+                    push_input_message(Message::KeyEvent {
+                        seq: next_input_seq(),
+                        scan_code: scan,
+                        key_down: true,
+                    });
+                }
+            }
+            Some(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            if caps & INPUT_CAP_KEYBOARD != 0 {
+                let scan = ((lparam >> 16) & 0xFF) as u16;
+                if scan != 0 {
+                    held_keys().remove(&scan);
+                    push_input_message(Message::KeyEvent {
+                        seq: next_input_seq(),
+                        scan_code: scan,
+                        key_down: false,
+                    });
+                }
+            }
+            Some(0)
+        }
+        WM_KILLFOCUS => {
+            release_held_keys_to_agent();
+            Some(0)
+        }
+        WM_MOUSEMOVE if caps & INPUT_CAP_MOUSE != 0 => {
+            let cx = (lparam & 0xFFFF) as u16 as i16 as i32;
+            let cy = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+            if let Some((x, y)) = client_to_remote(hwnd, cx, cy) {
+                push_input_message(Message::MouseMove {
+                    seq: next_input_seq(),
+                    x,
+                    y,
+                });
+            }
+            Some(0)
+        }
+        WM_LBUTTONDOWN
+        | WM_LBUTTONUP
+        | WM_RBUTTONDOWN
+        | WM_RBUTTONUP
+        | WM_MBUTTONDOWN
+        | WM_MBUTTONUP
+            if caps & INPUT_CAP_MOUSE != 0 =>
+        {
+            let (button, down) = match msg {
+                WM_LBUTTONDOWN => (0u8, true),
+                WM_LBUTTONUP => (0u8, false),
+                WM_RBUTTONDOWN => (1u8, true),
+                WM_RBUTTONUP => (1u8, false),
+                WM_MBUTTONDOWN => (2u8, true),
+                _ => (2u8, false),
+            };
+            let cx = (lparam & 0xFFFF) as u16 as i16 as i32;
+            let cy = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+            if let Some((x, y)) = client_to_remote(hwnd, cx, cy) {
+                push_input_message(Message::MouseMove {
+                    seq: next_input_seq(),
+                    x,
+                    y,
+                });
+            }
+            push_input_message(Message::MouseButton {
+                seq: next_input_seq(),
+                button,
+                down,
+            });
+            Some(0)
+        }
+        WM_MOUSEWHEEL if caps & INPUT_CAP_MOUSE != 0 => {
+            let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+            push_input_message(Message::MouseWheel {
+                seq: next_input_seq(),
+                delta_x: 0,
+                delta_y: delta,
+            });
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+/// Clears viewer input state when the connected session ends.
+struct InputSessionGuard;
+
+impl InputSessionGuard {
+    fn install(tx: tokio::sync::mpsc::UnboundedSender<Message>) -> Self {
+        *input_tx_slot() = Some(tx);
+        Self
+    }
+}
+
+impl Drop for InputSessionGuard {
+    fn drop(&mut self) {
+        input_set_allowed(0);
+        clear_held_keys_local();
+        *input_tx_slot() = None;
+    }
+}
+
 fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -136,6 +359,9 @@ unsafe extern "system" fn overlay_wndproc(
     wparam: Wparam,
     lparam: Lparam,
 ) -> Lresult {
+    if let Some(result) = handle_input_message(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     match msg {
         WM_HOTKEY => {
             handle_hotkey(hwnd, wparam as i32);
@@ -438,6 +664,8 @@ struct ClientConfig {
     target_frames: Option<u64>,
     bmp: Option<PathBuf>,
     timeout_ms: u64,
+    control: bool,
+    input_demo: bool,
 }
 
 fn push_decoded_frame(frame: decoder::DecodedFrame) {
@@ -623,6 +851,57 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
         return Err("agent grant does not include screen_view".into());
     }
 
+    // Input path: opt-in with --control, only when the agent-issued grant
+    // carries keyboard/mouse permissions. The sender task serializes every
+    // input request so sequence numbers reach the agent in order.
+    let initial_input = if cfg.control {
+        perms.bits() & (Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT)
+    } else {
+        0
+    };
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let _input_guard = InputSessionGuard::install(input_tx);
+    input_set_allowed(initial_input);
+    eprintln!(
+        "[viewer] input capture: {} (agent_granted=0x{:02X} local_allowed=0x{:02X})",
+        if !cfg.control {
+            "disabled (pass --control to send keyboard/mouse)"
+        } else if initial_input == 0 {
+            "control requested but grant has no keyboard/mouse permission"
+        } else {
+            "ARMED for keyboard/mouse when the overlay has focus"
+        },
+        perms.bits() & (Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT),
+        initial_input
+    );
+    let input_conn = conn.clone();
+    let _input_task = tokio::spawn(async move {
+        while let Some(msg) = input_rx.recv().await {
+            match request(&input_conn, epoch, &msg).await {
+                Ok((_, Message::Heartbeat { .. })) => {}
+                Ok((_, Message::Goodbye { reason })) => {
+                    eprintln!(
+                        "[viewer] input rejected by agent (Goodbye reason={reason}); disabling local input"
+                    );
+                    input_set_allowed(0);
+                    clear_held_keys_local();
+                    break;
+                }
+                Ok((_, other)) => {
+                    eprintln!(
+                        "[viewer] unexpected reply to input type {}: {}",
+                        msg.type_code(),
+                        other.type_code()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[viewer] input request failed: {e}");
+                    break;
+                }
+            }
+        }
+    });
+
     // 5) Media loop: QUIC DATAGRAMs (video fragments) + reliable control streams.
     let mut decoder: Option<MfVideoDecoder> = None;
     let mut reassembler = VideoReassembler::new();
@@ -745,10 +1024,27 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                         }
                     }
                     Message::PermissionUpdate { permissions, expires_at_ms } => {
-                        eprintln!(
-                            "[viewer] permission update: permissions=0x{:02X} expires_at_ms={expires_at_ms}",
+                        let new_bits = if cfg.control {
                             permissions.bits()
+                                & (Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT)
+                        } else {
+                            0
+                        };
+                        let old_bits = input_allowed();
+                        if old_bits & INPUT_CAP_KEYBOARD != 0 && new_bits & INPUT_CAP_KEYBOARD == 0 {
+                            // The agent releases held keys itself when revoking.
+                            clear_held_keys_local();
+                        }
+                        input_set_allowed(new_bits);
+                        eprintln!(
+                            "[viewer] permission update: permissions=0x{:02X} expires_at_ms={expires_at_ms} local_input=0x{:02X} (was 0x{:02X})",
+                            permissions.bits(),
+                            new_bits,
+                            old_bits
                         );
+                        if new_bits == 0 {
+                            eprintln!("[viewer] input capture stopped by permission update");
+                        }
                     }
                     Message::Goodbye { reason } => {
                         return Err(format!("agent closed session (Goodbye reason={reason})"));
@@ -783,6 +1079,10 @@ fn run_connect(cfg: ClientConfig) -> i32 {
         window::destroy_window(hwnd);
         window::unregister_window_class(CLASS_NAME);
         return 1;
+    }
+    unsafe {
+        SetForegroundWindow(hwnd as *mut c_void);
+        SetFocus(hwnd as *mut c_void);
     }
     let hotkeys = default_hotkeys();
     let hotkeys_registered = match register_hotkeys(hwnd, &hotkeys) {
@@ -836,6 +1136,68 @@ fn run_connect(cfg: ClientConfig) -> i32 {
             fail_render("agent connection ended before target frames were painted".into());
         }
     });
+
+    // Optional scripted input self-test: posts real window messages into this
+    // overlay so the full wndproc -> input channel -> QUIC -> agent gate/
+    // dispatcher/sink path is exercised. Held-key window is 2 s so an operator
+    // (or test) can `revoke` via the agent control pipe while a key is held.
+    if cfg.input_demo {
+        let demo_hwnd = hwnd;
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let ready = {
+                    let st = render_state();
+                    st.video.is_some() && st.decoded_frames >= 1
+                };
+                if ready && input_allowed() != 0 {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    eprintln!(
+                        "[viewer] input-demo: timed out waiting for video + input permission (allowed=0x{:02X})",
+                        input_allowed()
+                    );
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let (cw, ch) = {
+                let mut rc = WinRect::zeroed();
+                unsafe { GetClientRect(demo_hwnd as *mut c_void, &mut rc); }
+                (rc.width().max(1), rc.height().max(1))
+            };
+            let (cx, cy) = (cw / 2, ch / 2);
+            let xy = |x: i32, y: i32| -> Lparam {
+                (((y & 0xFFFF) << 16) | (x & 0xFFFF)) as Lparam
+            };
+            let post = |msg: u32, wp: Wparam, lp: Lparam| unsafe {
+                PostMessageW(demo_hwnd as *mut c_void, msg, wp, lp);
+            };
+            eprintln!(
+                "[viewer] input-demo: posting scripted mouse/keyboard window messages (client {}x{})",
+                cw, ch
+            );
+            post(WM_MOUSEMOVE, 0, xy(cx - 40, cy));
+            std::thread::sleep(Duration::from_millis(120));
+            post(WM_MOUSEMOVE, 0, xy(cx, cy));
+            std::thread::sleep(Duration::from_millis(120));
+            post(WM_LBUTTONDOWN, 0, xy(cx, cy));
+            std::thread::sleep(Duration::from_millis(100));
+            post(WM_LBUTTONUP, 0, xy(cx, cy));
+            std::thread::sleep(Duration::from_millis(120));
+            post(WM_MOUSEWHEEL, (120u32 << 16) as Wparam, xy(cx, cy));
+            std::thread::sleep(Duration::from_millis(150));
+            let scan = 0x1Eu32; // 'A' scan code
+            let key_down_lp = (1i64 | ((scan as i64) << 16)) as Lparam;
+            let key_up_lp = ((key_down_lp as i64) | (1i64 << 30) | (1i64 << 31)) as Lparam;
+            post(WM_KEYDOWN, scan as Wparam, key_down_lp);
+            eprintln!("[viewer] input-demo: key scan=0x{scan:02X} down (held 2000 ms)");
+            std::thread::sleep(Duration::from_millis(2000));
+            post(WM_KEYUP, scan as Wparam, key_up_lp);
+            eprintln!("[viewer] input-demo: key scan=0x{scan:02X} up; script complete");
+        });
+    }
 
     let quit_code = window::run_message_loop();
     unsafe {
@@ -1024,8 +1386,11 @@ fn print_help() {
     println!("  viewer --smoke    Run automated overlay self-test and exit");
     println!("  viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)");
     println!("         [--server-key <ed25519-pubkey-hex>] [--frames <N>] [--bmp <path>]");
-    println!("         [--timeout-ms <ms>]");
+    println!("         [--timeout-ms <ms>] [--control] [--input-demo]");
     println!("                    Connect to an agent, authenticate, decode and render live video");
+    println!("                    --control lets the overlay send keyboard/mouse input when the");
+    println!("                    agent-issued grant allows it (overlay window must have focus);");
+    println!("                    --input-demo posts a scripted input sequence for automated tests");
     println!("  viewer --help     Show this help");
     println!("  viewer --version  Show version");
     println!();
@@ -1063,6 +1428,8 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
     let mut target_frames: Option<u64> = None;
     let mut bmp: Option<PathBuf> = None;
     let mut timeout_ms: u64 = 30_000;
+    let mut control = false;
+    let mut input_demo = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1122,6 +1489,8 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
                     return Err("--timeout-ms must be >= 100".into());
                 }
             }
+            "--control" => control = true,
+            "--input-demo" => input_demo = true,
             other => return Err(format!("unknown argument '{other}' for --connect mode")),
         }
         i += 1;
@@ -1140,6 +1509,9 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
     if bmp.is_some() && target_frames.is_none() {
         return Err("--bmp requires --frames <N> so the viewer knows when to save".into());
     }
+    if input_demo && !control {
+        return Err("--input-demo requires --control".into());
+    }
     Ok(Some(ClientConfig {
         connect,
         pin,
@@ -1147,6 +1519,8 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
         target_frames,
         bmp,
         timeout_ms,
+        control,
+        input_demo,
     }))
 }
 

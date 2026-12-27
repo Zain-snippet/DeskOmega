@@ -220,8 +220,14 @@ impl<S: InputSink> InputDispatcher<S> {
         Ok(())
     }
 
-    /// On disconnect release every held key (safety; no grant required).
+    /// Release every currently held key through the sink (safety on disconnect).
     pub fn on_disconnect(&mut self) {
+        self.release_held_keys();
+    }
+
+    /// Release every held key without requiring a grant. Used on disconnect and
+    /// when a session's input permission is revoked.
+    pub fn release_held_keys(&mut self) {
         self.release_all();
     }
 

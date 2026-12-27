@@ -13,11 +13,20 @@
 //!     - input messages (`KeyEvent`, `MouseMove`, `MouseButton`, `MouseWheel`,
 //!       `InputReset`) -> **every action** goes through `SessionGrant::require`
 //!       inside `InputDispatcher` before the sink is invoked.
+//!     - the ACL'd control pipe can `revoke` input for every active session:
+//!       held keys are released immediately, clients receive
+//!       `PermissionUpdate{permissions: 0}`, further input is rejected, and
+//!       screen viewing continues.
 //!   By default the input sink is a dry-run logger. Pass `--allow-input` to use
-//!   the real Win32 `SendInput` sink (still fully grant-gated).
+//!   the real Win32 `SendInput` sink (still fully grant-gated); add
+//!   `--dry-run-input` to grant input permission while keeping the dry-run
+//!   sink for safe testing.
 //! * An ACL'd session-scoped control pipe (`\\.\pipe\deskomega-<session>-control`,
-//!   DACL: SYSTEM + Administrators + current user only) answers `ping` -> `pong`
-//!   and `status` -> `agent: ok`.
+//!   DACL: SYSTEM + Administrators + current user only) answers `ping` -> `pong`,
+//!   `status` -> `agent: ok ...`, `revoke` -> revoke input on all sessions, and
+//!   `release` -> release held keys on all sessions without closing them.
+//!   Sessions poll a shared revocation generation via `tokio::sync::Notify`
+//!   and a `ReleaseKeys` pulse; input is dropped as soon as revocation lands.
 
 use capture::{enumerate_monitors, probe_dxgi, CaptureError, DxgiCapture, FrameCapture};
 use encoder::{Codec, MftEncoder, RawFrame, VideoEncoder};
@@ -31,9 +40,84 @@ use security::{
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Shared control state for live sessions: an input-revocation generation
+/// (bumped by the control pipe's `revoke`) and an async wake-up source so
+/// blocked sessions notice immediately.
+struct ControlSignals {
+    revoked_generation: AtomicU64,
+    notify: tokio::sync::Notify,
+    release_generation: AtomicU64,
+    release_notify: tokio::sync::Notify,
+}
+
+impl ControlSignals {
+    fn new() -> Self {
+        Self {
+            revoked_generation: AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+            release_generation: AtomicU64::new(0),
+            release_notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.revoked_generation.load(Ordering::SeqCst)
+    }
+
+    /// Revoke input for every session issued under an older generation.
+    fn revoke(&self) -> u64 {
+        let next = self.revoked_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.notify.notify_waiters();
+        next
+    }
+
+    fn is_revoked_since(&self, seen: u64) -> bool {
+        self.generation() != seen
+    }
+
+    /// Resolves as soon as the generation differs from `seen`.
+    async fn changed_since(&self, seen: u64) {
+        loop {
+            if self.is_revoked_since(seen) {
+                return;
+            }
+            let notified = self.notify.notified();
+            if self.is_revoked_since(seen) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Ask sessions to release every held key without revoking input.
+    fn release_keys(&self) -> u64 {
+        let next = self.release_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.release_notify.notify_waiters();
+        next
+    }
+
+    fn release_generation(&self) -> u64 {
+        self.release_generation.load(Ordering::SeqCst)
+    }
+
+    /// Resolves as soon as the release generation differs from `seen`.
+    async fn released_since(&self, seen: u64) {
+        loop {
+            if self.release_generation() != seen {
+                return;
+            }
+            let notified = self.release_notify.notified();
+            if self.release_generation() != seen {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 const GOODBYE_NO_GRANT: u16 = 1;
 const GOODBYE_BAD_GRANT: u16 = 2;
@@ -74,7 +158,15 @@ impl InputSink for AgentSink {
                 );
                 Ok(())
             }
-            AgentSink::Live(sink) => sink.key_scan(scan_code, key_down),
+            AgentSink::Live(sink) => {
+                let result = sink.key_scan(scan_code, key_down);
+                if result.is_ok() {
+                    eprintln!(
+                        "[agent] live key input scan=0x{scan_code:02X} down={key_down} (SendInput accepted)"
+                    );
+                }
+                result
+            }
         }
     }
 
@@ -84,7 +176,13 @@ impl InputSink for AgentSink {
                 eprintln!("[agent] authorized mouse move x={x} y={y} (dry-run)");
                 Ok(())
             }
-            AgentSink::Live(sink) => sink.mouse_move_absolute(x, y),
+            AgentSink::Live(sink) => {
+                let result = sink.mouse_move_absolute(x, y);
+                if result.is_ok() {
+                    eprintln!("[agent] live mouse move x={x} y={y} (SendInput accepted)");
+                }
+                result
+            }
         }
     }
 
@@ -94,7 +192,13 @@ impl InputSink for AgentSink {
                 eprintln!("[agent] authorized mouse button={button} down={down} (dry-run)");
                 Ok(())
             }
-            AgentSink::Live(sink) => sink.mouse_button(button, down),
+            AgentSink::Live(sink) => {
+                let result = sink.mouse_button(button, down);
+                if result.is_ok() {
+                    eprintln!("[agent] live mouse button={button} down={down} (SendInput accepted)");
+                }
+                result
+            }
         }
     }
 
@@ -104,7 +208,13 @@ impl InputSink for AgentSink {
                 eprintln!("[agent] authorized mouse wheel delta_y={delta_y} (dry-run)");
                 Ok(())
             }
-            AgentSink::Live(sink) => sink.mouse_wheel(delta_y),
+            AgentSink::Live(sink) => {
+                let result = sink.mouse_wheel(delta_y);
+                if result.is_ok() {
+                    eprintln!("[agent] live mouse wheel delta_y={delta_y} (SendInput accepted)");
+                }
+                result
+            }
         }
     }
 }
@@ -126,6 +236,7 @@ struct Policy {
     no_video: bool,
     allow_live_input: bool,
     grant_ttl_ms: u64,
+    signals: Arc<ControlSignals>,
 }
 
 fn goodbye_reason(err: &InputError) -> u16 {
@@ -437,6 +548,9 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     let mut dispatcher = InputDispatcher::with_sink(AgentSink::new(policy.allow_live_input));
     let stop_video = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(false));
+    // Record the revocation generation *before* issuing the grant so a revoke
+    // that races with the handshake still applies to this session.
+    let issued_generation = policy.signals.generation();
 
     let (grant, client_device_id) = match handshake(&conn, &policy).await {
         Ok(v) => v,
@@ -462,10 +576,59 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
         eprintln!("[agent] video disabled by --no-video");
     }
 
+    let mut input_revoked = false;
+    let mut seen_revocation = issued_generation;
+    let mut seen_release = policy.signals.release_generation();
     loop {
-        let (mut send, _recv, frame_epoch, msg) = match networking::accept_message(&conn).await {
-            Ok(v) => v,
-            Err(e) => {
+        enum ControlEvent {
+            Message(Result<(quinn::SendStream, quinn::RecvStream, u64, Message), networking::NetworkingError>),
+            Revoked,
+            ReleaseKeys,
+        }
+        let event = tokio::select! {
+            r = networking::accept_message(&conn) => ControlEvent::Message(r),
+            _ = policy.signals.changed_since(seen_revocation), if !input_revoked => ControlEvent::Revoked,
+            _ = policy.signals.released_since(seen_release) => ControlEvent::ReleaseKeys,
+        };
+        let (mut send, _recv, frame_epoch, msg) = match event {
+            ControlEvent::Revoked => {
+                seen_revocation = policy.signals.generation();
+                input_revoked = true;
+                let held = dispatcher.held_keys();
+                dispatcher.release_held_keys();
+                let now = unix_ms();
+                eprintln!(
+                    "[agent] input permission REVOKED for session (epoch={epoch}); released {} held key(s) {:?}, video continues",
+                    held.len(),
+                    held
+                );
+                if let Err(e) = networking::send_message(
+                    &conn,
+                    epoch,
+                    &Message::PermissionUpdate {
+                        permissions: Permissions::from_bits(0),
+                        expires_at_ms: now,
+                    },
+                )
+                .await
+                {
+                    eprintln!("[agent] failed to notify client of input revocation: {e}");
+                }
+                continue;
+            }
+            ControlEvent::ReleaseKeys => {
+                seen_release = policy.signals.release_generation();
+                let held = dispatcher.held_keys();
+                dispatcher.release_held_keys();
+                eprintln!(
+                    "[agent] control request: released {} held key(s) {:?}",
+                    held.len(),
+                    held
+                );
+                continue;
+            }
+            ControlEvent::Message(Ok(v)) => v,
+            ControlEvent::Message(Err(e)) => {
                 eprintln!("[agent] connection stream ended: {e}");
                 break;
             }
@@ -524,6 +687,24 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 eprintln!("[agent] rejected client-sent SessionGrant (agent issues grants)");
                 reply = Message::Goodbye {
                     reason: GOODBYE_BAD_GRANT,
+                };
+                close = true;
+            }
+            // Once input permission has been revoked for this session, every
+            // further input action is rejected before reaching the dispatcher.
+            // (`InputReset` still falls through so it can release held keys.)
+            other @ (Message::KeyEvent { .. }
+            | Message::MouseMove { .. }
+            | Message::MouseButton { .. }
+            | Message::MouseWheel { .. })
+                if input_revoked =>
+            {
+                eprintln!(
+                    "[agent] input rejected (type {}): input permission revoked for this session",
+                    other.type_code()
+                );
+                reply = Message::Goodbye {
+                    reason: GOODBYE_PERMISSION,
                 };
                 close = true;
             }
@@ -663,7 +844,9 @@ fn print_probe() {
     }
 }
 
-fn spawn_control_pipe() -> Result<std::thread::JoinHandle<()>, String> {
+fn spawn_control_pipe(
+    signals: Arc<ControlSignals>,
+) -> Result<std::thread::JoinHandle<()>, String> {
     let name = ipc::session_pipe_name("control").map_err(|e| e.to_string())?;
     let server = ipc::PipeServer::bind(&name).map_err(|e| e.to_string())?;
     eprintln!("[agent] ACL'd control pipe listening: {name}");
@@ -687,7 +870,26 @@ fn spawn_control_pipe() -> Result<std::thread::JoinHandle<()>, String> {
             let text = String::from_utf8_lossy(&req);
             let response: Vec<u8> = match text.trim() {
                 "ping" => b"pong".to_vec(),
-                "status" => b"agent: ok".to_vec(),
+                "status" => format!(
+                    "agent: ok revoked_generation={} release_generation={}",
+                    signals.generation(),
+                    signals.release_generation()
+                )
+                .into_bytes(),
+                "revoke" => {
+                    let generation = signals.revoke();
+                    eprintln!(
+                        "[agent] control pipe: input revoked for all sessions (generation={generation})"
+                    );
+                    format!("revoked generation={generation}").into_bytes()
+                }
+                "release" => {
+                    let generation = signals.release_keys();
+                    eprintln!(
+                        "[agent] control pipe: release-held-keys requested (generation={generation})"
+                    );
+                    format!("released generation={generation}").into_bytes()
+                }
                 other => format!("unknown command: {other}").into_bytes(),
             };
             if let Err(e) = conn.write_message(&response) {
@@ -702,6 +904,7 @@ struct Config {
     probe_only: bool,
     listen: SocketAddr,
     allow_input: bool,
+    dry_run_input: bool,
     control_pipe: bool,
     codec: Option<Codec>,
     fps: u32,
@@ -742,6 +945,7 @@ fn parse_args() -> Result<Config, String> {
         probe_only: false,
         listen: "127.0.0.1:4433".parse().unwrap(),
         allow_input: false,
+        dry_run_input: false,
         control_pipe: true,
         codec: None,
         fps: 30,
@@ -760,6 +964,7 @@ fn parse_args() -> Result<Config, String> {
         match args[i].as_str() {
             "--probe" => cfg.probe_only = true,
             "--allow-input" => cfg.allow_input = true,
+            "--dry-run-input" => cfg.dry_run_input = true,
             "--allow-audio" => cfg.allow_audio = true,
             "--allow-clipboard" => cfg.allow_clipboard = true,
             "--allow-file-transfer" => cfg.allow_file_transfer = true,
@@ -841,7 +1046,7 @@ fn parse_args() -> Result<Config, String> {
 fn print_help() {
     println!("DeskOmega agent");
     println!("USAGE:");
-    println!("  agent [--listen <ip:port>] [--allow-input] [--no-control-pipe]");
+    println!("  agent [--listen <ip:port>] [--allow-input] [--dry-run-input] [--no-control-pipe]");
     println!("        [--codec auto|h264|hevc] [--fps <1-120>] [--bitrate <bps>]");
     println!("        [--no-video] [--cert-out <pinned-cert.der>] [--grant-ttl-sec <s>]");
     println!("        [--allow-audio] [--allow-clipboard] [--allow-file-transfer] [--allow-tunnel]");
@@ -851,7 +1056,10 @@ fn print_help() {
     println!();
     println!("Defaults: --listen 127.0.0.1:4433, input sink is a dry-run logger, grant is");
     println!("screen_view only for 30 minutes. Pass --allow-input to grant keyboard/mouse");
-    println!("and route authorized input to Win32 SendInput.");
+    println!("and route authorized input to Win32 SendInput; add --dry-run-input to keep the");
+    println!("dry-run logger while still granting input permission (for safe testing).");
+    println!("Control pipe commands: ping, status, release (release held keys), revoke (drop");
+    println!("input for all active sessions immediately; video keeps streaming).");
 }
 
 #[tokio::main]
@@ -909,6 +1117,8 @@ async fn main() {
         security::hex_encode(&identity.public_key())
     );
 
+    let signals = Arc::new(ControlSignals::new());
+    let live_sink = cfg.allow_input && !cfg.dry_run_input;
     let policy = Arc::new(Policy {
         identity,
         permissions: cfg.permissions(),
@@ -916,8 +1126,9 @@ async fn main() {
         fps: cfg.fps,
         bitrate_bps: cfg.bitrate_bps,
         no_video: cfg.no_video,
-        allow_live_input: cfg.allow_input,
+        allow_live_input: live_sink,
         grant_ttl_ms: cfg.grant_ttl_ms,
+        signals: signals.clone(),
     });
     eprintln!(
         "[agent] grant policy: permissions=0x{:02X} codec={} fps={} video={} ttl={}s",
@@ -932,15 +1143,17 @@ async fn main() {
     );
     eprintln!(
         "[agent] input sink: {}",
-        if cfg.allow_input {
+        if live_sink {
             "LIVE Win32 SendInput (grant-gated)"
+        } else if cfg.allow_input {
+            "dry-run logger (input granted, --dry-run-input)"
         } else {
             "dry-run logger (pass --allow-input for live SendInput)"
         }
     );
 
     let _pipe_guard = if cfg.control_pipe {
-        match spawn_control_pipe() {
+        match spawn_control_pipe(signals.clone()) {
             Ok(handle) => Some(handle),
             Err(e) => {
                 eprintln!("[agent] warning: control pipe unavailable: {e}");
@@ -960,5 +1173,61 @@ async fn main() {
         tokio::spawn(async move {
             handle_connection(conn, policy).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn revocation_wakes_blocked_sessions_and_is_generation_scoped() {
+        let signals = Arc::new(ControlSignals::new());
+        assert_eq!(signals.generation(), 0);
+        assert!(!signals.is_revoked_since(0));
+
+        // A session that saw generation 0 blocks until `revoke`.
+        let waiter = {
+            let s = signals.clone();
+            tokio::spawn(async move {
+                s.changed_since(0).await;
+                s.generation()
+            })
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(signals.revoke(), 1);
+        assert_eq!(waiter.await.unwrap(), 1);
+
+        // A session issued after the revoke (generation 1) is unaffected by
+        // it and would only wake for the next revoke.
+        assert!(!signals.is_revoked_since(1));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), signals.changed_since(1))
+                .await
+                .is_err()
+        );
+
+        // Second revoke advances the generation for the newer session.
+        assert_eq!(signals.revoke(), 2);
+        tokio::time::timeout(Duration::from_millis(200), signals.changed_since(1))
+            .await
+            .expect("second revoke must wake generation-1 sessions");
+    }
+
+    #[tokio::test]
+    async fn release_pulse_wakes_only_waiters_of_the_previous_generation() {
+        let signals = Arc::new(ControlSignals::new());
+        assert_eq!(signals.release_generation(), 0);
+        assert_eq!(signals.release_keys(), 1);
+        tokio::time::timeout(Duration::from_millis(200), signals.released_since(0))
+            .await
+            .expect("release pulse must resolve for old generation");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), signals.released_since(1))
+                .await
+                .is_err()
+        );
+        // Release pulses never affect input revocation state.
+        assert_eq!(signals.generation(), 0);
     }
 }
