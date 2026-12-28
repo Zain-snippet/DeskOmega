@@ -652,6 +652,14 @@ The initial `DeskOmega.exe` shell was a skeleton that did not actually wire the 
 - Cleanup preserves the existing `C:\ProgramData\DeskOmega` data and per-user settings.
 - The fresh service install recreates automatic startup, restart recovery, firewall rules, Start Menu shortcut, and uninstall registration.
 
+### Slice 18 — reduce viewer flicker and remote pointer latency (`v0.1.7`)
+
+- Viewer frames are now drawn into a persistent off-screen GDI bitmap and copied to the window in one blit, avoiding visible black-clear/partial-frame flashes.
+- GDI scaling uses `COLORONCOLOR` for lower presentation cost; the reusable backbuffer is resized only when the client window size changes.
+- Decoded frame storage is shared cheaply, and painting no longer holds the render-state mutex while GDI draws, so presentation cannot block decoder/network state updates.
+- Frame notifications are coalesced so a slow UI thread cannot accumulate redundant repaint messages.
+- Mouse moves are coalesced over a short 8ms window and sent without waiting for a reply round trip. The agent still runs the normal grant, epoch, and strict sequence checks before applying movement; buttons/keys continue to use acknowledged requests.
+- Validation (Windows 10 build 19045): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass; all viewer, networking, and overlay tests pass. `cargo build --workspace --release` exits 0; `deskomega.exe --smoke` passes; `viewer.exe --smoke` reports 10 passed / 0 failed. `Build-Release.ps1` produced `dist/DeskOmega-Setup-0.1.7.exe` (SHA-256 `eadca24c59817615f7ddfdca7643e3e5843e8968c53b924dee6a81fb2eafa019`).
 ### Slice 16 — reliable viewer startup via enlarged UDP buffers and multi-frame reassembly (`v0.1.5`, commit `4443dc3`)
 
 - **Root cause of slow/failed startup:** OS-level UDP socket buffers (default ~200KB on Windows) were too small for full-HD keyframe datagram bursts (~200-330KB at 12 Mbps). Fragments were dropped in the kernel socket queue while the viewer was still configuring its decoder, leaving `decoded=0` permanently. The agent logged frames being sent, but the viewer received zero datagrams. Earlier 84KB/77-fragment keyframes succeeded on localhost; larger keyframes at 12 Mbps exposed the loss.

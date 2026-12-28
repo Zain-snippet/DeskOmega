@@ -81,8 +81,8 @@ pub const WM_APP: u32 = 0x8000;
 pub const DIB_RGB_COLORS: u32 = 0;
 pub const SRCCOPY: u32 = 0x00CC_0020;
 pub const BLACKNESS: u32 = 0x0000_0042;
-/// `SetStretchBltMode` value for halftone (smooth downscaling).
-pub const HALFTONE: i32 = 4;
+/// `SetStretchBltMode` value for fast, low-latency scaling.
+pub const COLORONCOLOR: i32 = 3;
 
 pub type Hdc = *mut c_void;
 
@@ -359,10 +359,26 @@ extern "system" {
 
 #[link(name = "gdi32")]
 extern "system" {
-    /// `SetStretchBltMode` mode for high-quality scaled blits.
+    /// `SetStretchBltMode` mode for fast, low-latency scaled blits.
     pub fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
     pub fn SetBrushOrgEx(hdc: Hdc, x: i32, y: i32, lppt: *mut Point) -> i32;
     pub fn PatBlt(hdc: Hdc, x: i32, y: i32, width: i32, height: i32, rop: u32) -> i32;
+    pub fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+    pub fn CreateCompatibleBitmap(hdc: Hdc, width: i32, height: i32) -> *mut c_void;
+    pub fn SelectObject(hdc: Hdc, object: *mut c_void) -> *mut c_void;
+    pub fn DeleteObject(object: *mut c_void) -> i32;
+    pub fn DeleteDC(hdc: Hdc) -> i32;
+    pub fn BitBlt(
+        dest: Hdc,
+        x_dest: i32,
+        y_dest: i32,
+        width: i32,
+        height: i32,
+        src: Hdc,
+        x_src: i32,
+        y_src: i32,
+        rop: u32,
+    ) -> i32;
     pub fn StretchDIBits(
         hdc: Hdc,
         x_dest: i32,

@@ -1741,6 +1741,7 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
         let now = unix_ms();
         let reply: Message;
         let close: bool;
+        let mut send_reply = true;
         match msg {
             Message::Heartbeat { seq } => {
                 if !grant.is_valid(now) {
@@ -2248,6 +2249,10 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 Ok(()) => {
                     reply = Message::Heartbeat { seq: 0 };
                     close = false;
+                    // Mouse positions are latency-sensitive and already pass
+                    // the same grant, epoch, and sequence validation. Avoid
+                    // making each move wait for a response round trip.
+                    send_reply = !matches!(&other, Message::MouseMove { .. });
                 }
                 Err(e) => {
                     eprintln!("[agent] input rejected (type {}): {e}", other.type_code());
@@ -2257,6 +2262,9 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                     close = true;
                 }
             },
+        }
+        if !send_reply && !close {
+            continue;
         }
         let write_result = if close {
             networking::write_frame_and_wait(&mut send, frame_epoch, &reply).await

@@ -65,10 +65,11 @@ struct VideoInfo {
     fps: u16,
 }
 
+#[derive(Clone)]
 struct FrameBuf {
     width: u32,
     height: u32,
-    bgra: Vec<u8>,
+    bgra: Arc<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -92,6 +93,63 @@ struct RenderState {
 }
 
 static RENDER: OnceLock<Mutex<RenderState>> = OnceLock::new();
+/// Keep the UI message queue bounded when video arrives faster than painting.
+static FRAME_NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct Backbuffer {
+    dc: usize,
+    bitmap: usize,
+    previous_bitmap: usize,
+    width: i32,
+    height: i32,
+}
+
+impl Backbuffer {
+    unsafe fn ensure(&mut self, reference: Hdc, width: i32, height: i32) -> Hdc {
+        if self.dc != 0 && self.width == width && self.height == height {
+            return self.dc as Hdc;
+        }
+        self.release();
+        let dc = CreateCompatibleDC(reference);
+        if dc.is_null() {
+            return core::ptr::null_mut();
+        }
+        let bitmap = CreateCompatibleBitmap(reference, width, height);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return core::ptr::null_mut();
+        }
+        let previous = SelectObject(dc, bitmap);
+        if previous.is_null() || previous as isize == -1 {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return core::ptr::null_mut();
+        }
+        self.dc = dc as usize;
+        self.bitmap = bitmap as usize;
+        self.previous_bitmap = previous as usize;
+        self.width = width;
+        self.height = height;
+        dc
+    }
+
+    unsafe fn release(&mut self) {
+        if self.dc != 0 {
+            let dc = self.dc as Hdc;
+            if self.previous_bitmap != 0 {
+                SelectObject(dc, self.previous_bitmap as *mut c_void);
+            }
+            if self.bitmap != 0 {
+                DeleteObject(self.bitmap as *mut c_void);
+            }
+            DeleteDC(dc);
+        }
+        *self = Self::default();
+    }
+}
+
+static BACKBUFFER: OnceLock<Mutex<Backbuffer>> = OnceLock::new();
 
 fn render_state() -> MutexGuard<'static, RenderState> {
     RENDER
@@ -164,6 +222,18 @@ impl InputQueue {
             queue.push_back(msg);
         }
         self.notify.notify_one();
+    }
+
+    fn take_pending_mouse_move(&self) -> Option<Message> {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut latest = None;
+        while matches!(queue.front(), Some(Message::MouseMove { .. })) {
+            latest = queue.pop_front();
+        }
+        latest
     }
 
     async fn recv(&self) -> Option<Message> {
@@ -423,6 +493,7 @@ unsafe extern "system" fn overlay_wndproc(
         WM_ERASEBKGND if render_active() => 1,
         WM_PAINT if render_active() => paint_overlay(hwnd),
         WM_APP_NEW_FRAME if render_active() => {
+            FRAME_NOTIFY_PENDING.store(false, Ordering::Release);
             InvalidateRect(hwnd as *mut c_void, core::ptr::null(), 0);
             0
         }
@@ -462,88 +533,106 @@ unsafe extern "system" fn overlay_wndproc(
     }
 }
 
-/// Paint the latest decoded frame into the overlay client area, preserving its
-/// aspect ratio. Counts distinct painted frame generations and completes an
-/// automated `--frames N` run when the target is reached.
+/// Draw one complete frame to an off-screen compatible bitmap and blit it in a
+/// single operation. This avoids exposing the black clear / partial GDI stretch
+/// on screen and keeps the window thread free of the render-state mutex.
+unsafe fn draw_frame_buffered(hdc: Hdc, hwnd: Hwnd, frame: &FrameBuf) {
+    if frame.width == 0 || frame.height == 0 || frame.bgra.is_empty() {
+        return;
+    }
+    let mut rc = WinRect::zeroed();
+    GetClientRect(hwnd as *mut c_void, &mut rc);
+    let cw = rc.width().max(1);
+    let ch = rc.height().max(1);
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let scale = (cw as f64 / fw as f64).min(ch as f64 / fh as f64);
+    let dw = ((fw as f64 * scale).round() as i32).clamp(1, cw);
+    let dh = ((fh as f64 * scale).round() as i32).clamp(1, ch);
+    let dx = (cw - dw) / 2;
+    let dy = (ch - dh) / 2;
+    let bmi = BitmapInfoHeader::top_down_bgra(fw, fh);
+
+    let memory_dc = BACKBUFFER
+        .get_or_init(|| Mutex::new(Backbuffer::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .ensure(hdc, cw, ch);
+    let target_dc = if memory_dc.is_null() { hdc } else { memory_dc };
+    PatBlt(target_dc, 0, 0, cw, ch, BLACKNESS);
+    SetStretchBltMode(target_dc, COLORONCOLOR);
+    StretchDIBits(
+        target_dc,
+        dx,
+        dy,
+        dw,
+        dh,
+        0,
+        0,
+        fw,
+        fh,
+        frame.bgra.as_ptr() as *const c_void,
+        &bmi,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+    if !memory_dc.is_null() {
+        BitBlt(hdc, 0, 0, cw, ch, memory_dc, 0, 0, SRCCOPY);
+    }
+}
+
+/// Paint the latest decoded frame, counting distinct painted generations for
+/// automated `--frames N` runs. Frame storage is shared cheaply so painting
+/// never holds the render mutex or blocks the network/decoder worker.
 unsafe fn paint_overlay(hwnd: Hwnd) -> Lresult {
     let mut ps = PaintStruct::zeroed();
     let hdc = BeginPaint(hwnd as *mut c_void, &mut ps);
     if hdc.is_null() {
         return 0;
     }
+    let snapshot = {
+        let st = render_state();
+        st.frame.clone().map(|frame| (frame, st.generation))
+    };
     let mut done_code: Option<i32> = None;
-    {
-        let mut st = render_state();
-        if let Some(frame) = st.frame.take() {
-            if frame.width > 0 && frame.height > 0 && !frame.bgra.is_empty() {
-                let mut rc = WinRect::zeroed();
-                GetClientRect(hwnd as *mut c_void, &mut rc);
-                let cw = rc.width().max(1);
-                let ch = rc.height().max(1);
-                let fw = frame.width as i32;
-                let fh = frame.height as i32;
-                // Fill letterbox bars with black before drawing the frame.
-                PatBlt(hdc, 0, 0, cw, ch, BLACKNESS);
-                let scale = (cw as f64 / fw as f64).min(ch as f64 / fh as f64);
-                let dw = ((fw as f64 * scale).round() as i32).clamp(1, cw.max(1));
-                let dh = ((fh as f64 * scale).round() as i32).clamp(1, ch.max(1));
-                let dx = (cw - dw) / 2;
-                let dy = (ch - dh) / 2;
-                let bmi = BitmapInfoHeader::top_down_bgra(fw, fh);
-                // Use smooth halftone scaling when the window is resized away
-                // from the remote screen's native resolution so text stays
-                // legible instead of dropping pixels.
-                SetStretchBltMode(hdc, HALFTONE);
-                SetBrushOrgEx(hdc, 0, 0, core::ptr::null_mut());
-                StretchDIBits(
-                    hdc,
-                    dx,
-                    dy,
-                    dw,
-                    dh,
-                    0,
-                    0,
-                    fw,
-                    fh,
-                    frame.bgra.as_ptr() as *const c_void,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-            }
-            if st.generation != st.painted_generation {
-                st.painted_generation = st.generation;
+    if let Some((frame, generation)) = snapshot {
+        draw_frame_buffered(hdc, hwnd, &frame);
+        let mut bmp_to_save = None;
+        {
+            let mut st = render_state();
+            if generation != st.painted_generation {
+                st.painted_generation = generation;
                 st.painted_frames += 1;
-                if let Some(target) = st.target_frames {
-                    if st.painted_frames >= target && !st.completed {
-                        if let Some(path) = st.bmp_path.clone() {
-                            match save_bmp_bgra(&path, frame.width, frame.height, &frame.bgra) {
-                                Ok(()) => eprintln!(
-                                    "[viewer] wrote {} ({}x{} BGRA->BGR BMP)",
-                                    path.display(),
-                                    frame.width,
-                                    frame.height
-                                ),
-                                Err(e) => {
-                                    st.error = Some(format!(
-                                        "failed to write --bmp {}: {e}",
-                                        path.display()
-                                    ));
-                                    st.exit_code = 1;
-                                }
-                            }
-                        }
-                        st.completed = true;
-                        eprintln!(
-                            "[viewer] painted target {} frames (decoded={} replaced={})",
-                            st.painted_frames, st.decoded_frames, st.replaced_frames
-                        );
-                        KillTimer(hwnd as *mut c_void, TIMER_TIMEOUT_ID);
-                        done_code = Some(st.exit_code);
-                    }
+                if st
+                    .target_frames
+                    .is_some_and(|target| st.painted_frames >= target)
+                    && !st.completed
+                {
+                    bmp_to_save = st.bmp_path.clone().map(|path| (path, frame.clone()));
+                    st.completed = true;
+                    eprintln!(
+                        "[viewer] painted target {} frames (decoded={} replaced={})",
+                        st.painted_frames, st.decoded_frames, st.replaced_frames
+                    );
+                    KillTimer(hwnd as *mut c_void, TIMER_TIMEOUT_ID);
+                    done_code = Some(st.exit_code);
                 }
             }
-            st.frame = Some(frame);
+        }
+        if let Some((path, frame)) = bmp_to_save {
+            if let Err(e) = save_bmp_bgra(&path, frame.width, frame.height, &frame.bgra) {
+                let mut st = render_state();
+                st.error = Some(format!("failed to write --bmp {}: {e}", path.display()));
+                st.exit_code = 1;
+                done_code = Some(1);
+            } else {
+                eprintln!(
+                    "[viewer] wrote {} ({}x{} BGRA->BGR BMP)",
+                    path.display(),
+                    frame.width,
+                    frame.height
+                );
+            }
         }
     }
     EndPaint(hwnd as *mut c_void, &ps);
@@ -787,7 +876,7 @@ fn push_decoded_frame(frame: decoder::DecodedFrame) {
     st.frame = Some(FrameBuf {
         width,
         height,
-        bgra: frame.bgra,
+        bgra: Arc::new(frame.bgra),
     });
     st.generation += 1;
     let hwnd = st.hwnd;
@@ -795,7 +884,7 @@ fn push_decoded_frame(frame: decoder::DecodedFrame) {
     if n <= 3 || n.is_multiple_of(30) {
         eprintln!("[viewer] decoded frame #{n} {width}x{height} ts_us={ts} (queue depth 1)");
     }
-    if hwnd != 0 {
+    if hwnd != 0 && !FRAME_NOTIFY_PENDING.swap(true, Ordering::AcqRel) {
         unsafe {
             PostMessageW(hwnd as *mut c_void, WM_APP_NEW_FRAME, 0, 0);
         }
@@ -1233,10 +1322,28 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     );
     let input_conn = conn.clone();
     let _input_task = tokio::spawn(async move {
-        while let Some(msg) = input_queue.recv().await {
-            match request(&input_conn, epoch, &msg).await {
-                Ok((_, Message::Heartbeat { .. })) => {}
-                Ok((_, Message::Goodbye { reason })) => {
+        while let Some(mut msg) = input_queue.recv().await {
+            if matches!(&msg, Message::MouseMove { .. }) {
+                // Briefly collect a burst of hardware mouse events; only the
+                // newest location is useful to the remote desktop.
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                if let Some(latest) = input_queue.take_pending_mouse_move() {
+                    msg = latest;
+                }
+            }
+            let one_way_move = matches!(&msg, Message::MouseMove { .. });
+            let result = if one_way_move {
+                networking::send_message(&input_conn, epoch, &msg)
+                    .await
+                    .map(|()| None)
+            } else {
+                request(&input_conn, epoch, &msg)
+                    .await
+                    .map(|(_, reply)| Some(reply))
+            };
+            match result {
+                Ok(None) | Ok(Some(Message::Heartbeat { .. })) => {}
+                Ok(Some(Message::Goodbye { reason })) => {
                     eprintln!(
                         "[viewer] input rejected by agent (Goodbye reason={reason}); disabling local input"
                     );
@@ -1244,7 +1351,7 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                     clear_held_keys_local();
                     break;
                 }
-                Ok((_, other)) => {
+                Ok(Some(other)) => {
                     eprintln!(
                         "[viewer] unexpected reply to input type {}: {}",
                         msg.type_code(),
@@ -1252,7 +1359,7 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                     );
                 }
                 Err(e) => {
-                    eprintln!("[viewer] input request failed: {e}");
+                    eprintln!("[viewer] input send failed: {e}");
                     break;
                 }
             }
@@ -2721,6 +2828,7 @@ fn run_connect(cfg: ClientConfig) -> i32 {
         "[viewer] DeskOmega viewer running (hwnd=0x{hwnd:X}, resizable window; close to disconnect)"
     );
 
+    FRAME_NOTIFY_PENDING.store(false, Ordering::Release);
     {
         let mut st = render_state();
         *st = RenderState {
@@ -2863,6 +2971,7 @@ fn run_connect(cfg: ClientConfig) -> i32 {
     // Give the network worker a moment to send QUIC CONNECTION_CLOSE so the
     // agent can promptly record `session.ended` (bounded by its own polling).
     let _ = worker.join();
+    FRAME_NOTIFY_PENDING.store(false, Ordering::Release);
     window::destroy_window(hwnd);
     window::unregister_window_class(CLASS_NAME);
     if failed {
@@ -3485,6 +3594,37 @@ mod tests {
         // The trailing move 4 was replaced by move 5, while move 2 (queued
         // before the button) and every button/key event remain in order.
         assert_eq!(seqs, vec![2, 3, 5, 6, 7]);
+    }
+
+    #[test]
+    fn pending_mouse_move_drain_keeps_following_input_in_order() {
+        let queue = InputQueue::new();
+        queue.push(Message::MouseMove { seq: 1, x: 1, y: 1 });
+        queue.push(Message::MouseMove { seq: 2, x: 2, y: 2 });
+        assert!(matches!(
+            queue.take_pending_mouse_move(),
+            Some(Message::MouseMove { seq: 2, x: 2, y: 2 })
+        ));
+        queue.push(Message::MouseMove { seq: 3, x: 3, y: 3 });
+        queue.push(Message::MouseButton {
+            seq: 4,
+            button: 0,
+            down: true,
+        });
+        queue.push(Message::MouseMove { seq: 5, x: 5, y: 5 });
+        assert!(matches!(
+            queue.take_pending_mouse_move(),
+            Some(Message::MouseMove { seq: 3, x: 3, y: 3 })
+        ));
+        let pending = queue.queue.lock().unwrap();
+        assert!(matches!(
+            pending.front(),
+            Some(Message::MouseButton { seq: 4, .. })
+        ));
+        assert!(matches!(
+            pending.get(1),
+            Some(Message::MouseMove { seq: 5, .. })
+        ));
     }
 
     #[test]
