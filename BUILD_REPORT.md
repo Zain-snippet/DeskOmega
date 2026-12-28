@@ -645,3 +645,24 @@ The initial `DeskOmega.exe` shell was a skeleton that did not actually wire the 
   - The `v0.1.4` Windows release workflow (run `52342793557`) succeeded and published `DeskOmega-Setup-0.1.4.exe` (10,685,440 bytes, SHA-256 `b59e1241a7857b98bdff77364eeef686390097c8c3f744c05ce0082075ab2ce4`) plus matching `.exe.sha256`. The published assets were independently downloaded from GitHub, the installer hash matched its sidecar, `--extract-only` validated the embedded payload, and the extracted `deskomega.exe --smoke` exited 0.
   - The published v0.1.4 installer still needs final user-run elevated installation/upgrade verification, and real two-PC LAN control remains for manual two-machine testing.
 
+### Slice 16 — reliable viewer startup via enlarged UDP buffers and multi-frame reassembly (`v0.1.5`, commit `4443dc3`)
+
+- **Root cause of slow/failed startup:** OS-level UDP socket buffers (default ~200KB on Windows) were too small for full-HD keyframe datagram bursts (~200-330KB at 12 Mbps). Fragments were dropped in the kernel socket queue while the viewer was still configuring its decoder, leaving `decoded=0` permanently. The agent logged frames being sent, but the viewer received zero datagrams. Earlier 84KB/77-fragment keyframes succeeded on localhost; larger keyframes at 12 Mbps exposed the loss.
+
+- **Fix (`crates/networking/src/quic.rs`, `crates/networking/src/media.rs`, `apps/agent/src/main.rs`, `apps/viewer/src/main.rs`):**
+  - Added `socket2` dependency; `bind_udp_socket()` creates custom UDP sockets with `SO_RCVBUF`/`SO_SNDBUF` = 4 MiB for both `QuicServer::bind` and `QuicClient::bind_pinned` via `Endpoint::new(EndpointConfig::default(), ..., socket, quinn::default_runtime())`.
+  - Raised Quinn datagram buffers from 1 MiB to 4 MiB in `transport_config()`.
+  - Replaced the single-frame `VideoReassembler` with a multi-frame version holding up to 4 concurrent partial frames (`MAX_PARTIAL_FRAMES=4`), evicting the oldest only when at capacity. A lossy keyframe stays buffered while the next keyframe arrives, so whichever completes first is delivered.
+  - Viewer requests a keyframe immediately after `VideoConfig`/decoder setup; paces fallback keyframe requests at 200ms when no frame completes; keeps partial frames in the reassembler before the decoder is configured (no longer drops/resets).
+  - Removed `send_datagram_wait` head-of-line blocking from the agent's video worker; all frames use non-blocking `send_datagram` — loss is recovered by the multi-frame reassembler + keyframe requests.
+
+- **Validation on this host (2026-12-29, Windows 10 19045):**
+  - `cargo fmt --all -- --check` — exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings` — exit 0.
+  - `cargo test --workspace` — exit 0; networking crate 10/10 tests pass (including new multi-frame reassembler tests for concurrent partial frames, eviction, and stale-frame handling).
+  - `cargo build --workspace --release` — exit 0 (~3m 33s).
+  - Loopback stress test: 30 consecutive `viewer --connect 127.0.0.1:PORT --frames 1 --timeout-ms 6000` runs against one agent instance — **30/30 decoded frame #1, 0 incomplete/discarded failures**. Per-run elapsed ~3.0-3.1s in debug builds.
+  - Previous diagnostic `[agent-debug]`, `[viewer-debug]`, `[media-debug]` `DESKOMEGA_MEDIA_DEBUG`-gated logging retained as opt-in diagnostics.
+
+- **GitHub push:** commit `4443dc3` pushed to `origin/main`. CI workflow (Windows checks + fuzz) and release workflow on `v*` tag are unchanged from v0.1.4.
+
