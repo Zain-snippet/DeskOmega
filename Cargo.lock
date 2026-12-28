@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "audio",
  "capture",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "audio"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "opus1",
  "windows",
@@ -115,7 +115,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "capture"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "windows",
 ]
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "input",
  "protocol",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "clipboard"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "const-oid"
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "decoder"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "encoder",
  "tokio",
@@ -271,7 +271,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "deskomega"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ipc",
  "protocol",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "deskomega-bench"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "capture",
  "encoder",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "deskomega_setup"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "digest"
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "encoder"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "windows",
 ]
@@ -359,7 +359,7 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "file_transfer"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "find-msvc-tools"
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "fuzz_smoke"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ipc",
  "networking",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "input"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clipboard",
  "protocol",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "ipc"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "jni"
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "networking"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytes",
  "protocol",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "networking_loopback"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "input",
  "networking",
@@ -642,14 +642,14 @@ checksum = "8371789de09e00d6805166461224f024848c1fd155c6df28da8c19eebcc3650d"
 
 [[package]]
 name = "overlay_smoke"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "overlay_win32",
 ]
 
 [[package]]
 name = "overlay_win32"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "password-hash"
@@ -702,7 +702,7 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "privileged_helper"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ipc",
  "telemetry",
@@ -719,11 +719,11 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "protocol_roundtrip"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "protocol",
  "security",
@@ -869,7 +869,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relay_server"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "networking",
  "telemetry",
@@ -993,7 +993,7 @@ checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "security"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "argon2",
  "ed25519-dalek",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "system_service"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ipc",
  "telemetry",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "telemetry"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "tunnel"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "protocol",
  "security",
@@ -1378,7 +1378,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "audio",
  "chat",
@@ -1401,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "virtual_printer"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "file_transfer",
  "protocol",
