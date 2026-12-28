@@ -53,6 +53,8 @@ const TIMER_ID_STATUS: u32 = 1;
 const STATUS_POLL_MS: u32 = 1500;
 #[cfg(windows)]
 const WM_APP_STATUS: u32 = WM_APP + 1;
+#[cfg(windows)]
+const WM_APP_HOST_DONE: u32 = WM_APP + 2;
 
 #[cfg(windows)]
 mod id {
@@ -77,9 +79,9 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(windows)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -839,6 +841,7 @@ struct AppState {
     host_agent_pid: Mutex<Option<u32>>,
     host_status: Mutex<HostStatus>,
     host_error: Mutex<Option<String>>,
+    host_op_seq: Arc<AtomicU64>,
     service_status: Mutex<String>,
     allow_input: Mutex<bool>,
     viewer_pid: Mutex<Option<u32>>,
@@ -847,6 +850,7 @@ struct AppState {
     viewer_error: Mutex<Option<String>>,
     viewer_probe: Arc<Mutex<ViewerProbe>>,
     poll_in_flight: Arc<AtomicBool>,
+    poll_pending: Arc<AtomicBool>,
     // Control window handles (owned by the main window).
     main_hwnd: win32::HWND,
     host_id_edit: win32::HWND,
@@ -875,6 +879,7 @@ impl AppState {
             host_agent_pid: Mutex::new(None),
             host_status: Mutex::new(HostStatus::Stopped),
             host_error: Mutex::new(None),
+            host_op_seq: Arc::new(AtomicU64::new(0)),
             service_status: Mutex::new("Checking…".to_string()),
             allow_input: Mutex::new(false),
             viewer_pid: Mutex::new(None),
@@ -883,6 +888,7 @@ impl AppState {
             viewer_error: Mutex::new(None),
             viewer_probe: Arc::new(Mutex::new(ViewerProbe::default())),
             poll_in_flight: Arc::new(AtomicBool::new(false)),
+            poll_pending: Arc::new(AtomicBool::new(false)),
             main_hwnd,
             host_id_edit: 0,
             host_ep_edit: 0,
@@ -1455,9 +1461,10 @@ fn apply_status_probe(st: &mut AppState, probe: StatusProbe) {
 
 #[cfg(windows)]
 fn request_status_probe(hwnd: win32::HWND) {
-    let Some((in_flight, agent_pid, viewer_pid, viewer_probe)) = with_state(hwnd, |st| {
+    let Some((in_flight, pending, agent_pid, viewer_pid, viewer_probe)) = with_state(hwnd, |st| {
         (
             Arc::clone(&st.poll_in_flight),
+            Arc::clone(&st.poll_pending),
             *st.host_agent_pid.lock().unwrap(),
             *st.viewer_pid.lock().unwrap(),
             Arc::clone(&st.viewer_probe),
@@ -1466,6 +1473,10 @@ fn request_status_probe(hwnd: win32::HWND) {
         return;
     };
     if in_flight.swap(true, Ordering::SeqCst) {
+        // Remember that state changed while the previous probe was running;
+        // refresh again as soon as it completes instead of waiting a full
+        // timer interval.
+        pending.store(true, Ordering::SeqCst);
         return;
     }
     std::thread::spawn(move || {
@@ -1578,111 +1589,170 @@ fn cert_connection_id() -> Option<String> {
 // Process control actions (Windows only)
 // ---------------------------------------------------------------------------
 
-/// Core agent spawning. Writes the current session passcode into a dedicated
-/// Argon2id profile (via stdin), then starts `agent.exe` with unattended login
-/// enabled and exports its pinned TLS certificate for the viewer.
+/// Serializes every operation that reads/writes/clears the host's Argon2id
+/// profile. Preparing a password runs Argon2id, so it never happens on the UI
+/// thread; the lock guarantees a cancelled start cannot overwrite a newer
+/// profile or leave stale credentials behind.
 #[cfg(windows)]
-fn start_agent_inner(st: &mut AppState) {
-    *st.host_error.lock().unwrap() = None;
-    let allow_input = *st.allow_input.lock().unwrap();
-    let grant = match local_grant(allow_input) {
-        Some(g) => g,
-        None => {
-            *st.host_status.lock().unwrap() = HostStatus::Stopped;
-            *st.host_error.lock().unwrap() = Some("could not create a local session grant".into());
-            return;
-        }
-    };
+fn host_profile_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[cfg(windows)]
+struct HostStartReady {
+    exe: String,
+    profile: PathBuf,
+    cert: PathBuf,
+    allow_input: bool,
+}
+
+#[cfg(windows)]
+struct HostStartOutcome {
+    seq: u64,
+    result: Result<HostStartReady, String>,
+}
+
+/// Background half of Start/restart: validates the local grant and paths,
+/// checks for a conflicting agent, derives/writes the Argon2id profile and
+/// clears the old certificate. It never touches the UI.
+#[cfg(windows)]
+fn prepare_host_start(
+    seq: u64,
+    seq_arc: &AtomicU64,
+    allow_input: bool,
+    passcode: &str,
+) -> Result<HostStartReady, String> {
+    let grant = local_grant(allow_input)
+        .ok_or_else(|| "could not create a local session grant".to_string())?;
     // Defense: never run a host without at least screen_view.
     if !grant.has_permission(Capability::ScreenView) {
-        *st.host_status.lock().unwrap() = HostStatus::Stopped;
-        *st.host_error.lock().unwrap() = Some("local session grant lacks screen_view".into());
-        return;
+        return Err("local session grant lacks screen_view".into());
     }
-    let exe = match locate_sibling("agent.exe") {
-        Ok(e) => e,
-        Err(e) => {
-            *st.host_status.lock().unwrap() = HostStatus::Stopped;
-            *st.host_error.lock().unwrap() = Some(e);
-            return;
-        }
-    };
+    let exe = locate_sibling("agent.exe")?;
+    let _guard = host_profile_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if seq_arc.load(Ordering::SeqCst) != seq {
+        return Err("host start superseded".into());
+    }
     if agent_control_ok() {
-        *st.host_status.lock().unwrap() = HostStatus::Stopped;
-        *st.host_error.lock().unwrap() =
-            Some("another agent is already running in this Windows session".into());
-        return;
+        return Err("another agent is already running in this Windows session".into());
     }
-    let profile = match unattended_path() {
-        Ok(p) => p,
-        Err(e) => {
-            *st.host_status.lock().unwrap() = HostStatus::Stopped;
-            *st.host_error.lock().unwrap() = Some(e);
-            return;
-        }
-    };
-    let cert = match cert_path() {
-        Ok(p) => p,
-        Err(e) => {
-            *st.host_status.lock().unwrap() = HostStatus::Stopped;
-            *st.host_error.lock().unwrap() = Some(e);
-            return;
-        }
-    };
-    let passcode = st.passcode.lock().unwrap().clone();
-    if let Err(e) = configure_host_password(&exe, &profile, &passcode) {
-        *st.host_status.lock().unwrap() = HostStatus::Stopped;
-        *st.host_error.lock().unwrap() = Some(e);
-        return;
+    let profile = unattended_path()?;
+    let cert = cert_path()?;
+    configure_host_password(&exe, &profile, passcode)?;
+    // If Start was cancelled/restarted while Argon2id was running, leave the
+    // cleanup to the operation that superseded us (it holds/will take the same
+    // lock) rather than deleting a newer profile.
+    if seq_arc.load(Ordering::SeqCst) != seq {
+        return Err("host start superseded".into());
     }
-    // The profile has been (re)written by this instance: we now own the
-    // session files and must clear them when DeskOmega exits.
-    st.host_owned = true;
     let _ = std::fs::remove_file(&cert);
+    Ok(HostStartReady {
+        exe,
+        profile,
+        cert,
+        allow_input,
+    })
+}
 
-    let mut cmd = Command::new(&exe);
-    cmd.arg("--listen").arg(AGENT_LISTEN);
-    cmd.arg("--unattended").arg(&profile);
-    cmd.arg("--cert-out").arg(&cert);
-    if allow_input {
-        cmd.arg("--allow-input");
-    }
-    let log_path = agent_log_path();
-    match st.proc.spawn_logged(cmd, log_path.as_deref()) {
-        Ok(pid) => {
-            *st.host_agent_pid.lock().unwrap() = Some(pid);
-            *st.host_status.lock().unwrap() = HostStatus::Starting;
-            *st.connection_id.lock().unwrap() = "Starting…".to_string();
+/// Start (or restart) the managed host agent without blocking the UI thread.
+/// The status flips to Starting immediately; Argon2id password setup and
+/// control-pipe checks run on a worker thread and post the result back.
+#[cfg(windows)]
+fn request_start_agent(hwnd: win32::HWND) {
+    let Some((seq, seq_arc, allow_input, passcode)) = with_state_mut(hwnd, |st| {
+        let seq = st.host_op_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let allow_input = *st.allow_input.lock().unwrap();
+        let passcode = st.passcode.lock().unwrap().clone();
+        *st.host_error.lock().unwrap() = None;
+        *st.host_status.lock().unwrap() = HostStatus::Starting;
+        *st.connection_id.lock().unwrap() = "Starting...".to_string();
+        if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
+            st.proc.stop_by_pid(pid);
         }
-        Err(e) => {
-            *st.host_status.lock().unwrap() = HostStatus::Stopped;
-            *st.host_error.lock().unwrap() = Some(format!("failed to start agent.exe: {e}"));
+        render_status(st);
+        (seq, Arc::clone(&st.host_op_seq), allow_input, passcode)
+    }) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let result = prepare_host_start(seq, &seq_arc, allow_input, &passcode);
+        let ptr = Box::into_raw(Box::new(HostStartOutcome { seq, result }));
+        if unsafe { PostMessageW(hwnd, WM_APP_HOST_DONE, 0, ptr as isize) } == 0 {
+            drop(unsafe { Box::from_raw(ptr) });
         }
+    });
+}
+
+/// UI-thread completion for [`request_start_agent`]. Spawns the agent only if
+/// this outcome still belongs to the latest Start/Stop/Revoke operation.
+#[cfg(windows)]
+fn apply_host_start_outcome(hwnd: win32::HWND, outcome: HostStartOutcome) {
+    let applied = with_state_mut(hwnd, |st| {
+        if st.host_op_seq.load(Ordering::SeqCst) != outcome.seq {
+            return false;
+        }
+        match outcome.result {
+            Ok(ready) => {
+                // The profile has been (re)written by this instance: we now own
+                // the session files and must clear them when DeskOmega exits.
+                st.host_owned = true;
+                let mut cmd = Command::new(&ready.exe);
+                cmd.arg("--listen").arg(AGENT_LISTEN);
+                cmd.arg("--unattended").arg(&ready.profile);
+                cmd.arg("--cert-out").arg(&ready.cert);
+                if ready.allow_input {
+                    cmd.arg("--allow-input");
+                }
+                let log_path = agent_log_path();
+                match st.proc.spawn_logged(cmd, log_path.as_deref()) {
+                    Ok(pid) => {
+                        *st.host_agent_pid.lock().unwrap() = Some(pid);
+                        *st.host_status.lock().unwrap() = HostStatus::Starting;
+                        *st.connection_id.lock().unwrap() = "Starting...".to_string();
+                    }
+                    Err(e) => {
+                        *st.host_status.lock().unwrap() = HostStatus::Stopped;
+                        *st.host_error.lock().unwrap() =
+                            Some(format!("failed to start agent.exe: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                *st.host_status.lock().unwrap() = HostStatus::Stopped;
+                *st.host_error.lock().unwrap() = Some(e);
+            }
+        }
+        render_status(st);
+        true
+    })
+    .unwrap_or(false);
+    if applied {
+        request_status_probe(hwnd);
     }
 }
 
 #[cfg(windows)]
 fn start_agent(hwnd: win32::HWND) {
-    with_state_mut(hwnd, |st| {
-        if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
-            st.proc.stop_by_pid(pid);
-        }
-        start_agent_inner(st);
-    });
+    request_start_agent(hwnd);
 }
 
-/// Stop the managed agent and invalidate access: revoke input over the
-/// control pipe, stop the agent, delete the Argon2id profile and exported
-/// certificate, and rotate the session passcode.
+/// Stop the managed agent and invalidate access: stop it immediately on the
+/// UI thread, then revoke/delete the Argon2id profile and exported certificate
+/// in the background while rotating the session passcode.
 #[cfg(windows)]
 fn revoke_host(hwnd: win32::HWND) {
-    // Never touch session files that belong to another instance's agent.
-    let owned = with_state(hwnd, |st| st.host_owned).unwrap_or(false);
-    if !owned {
-        return;
-    }
-    let _ = agent_control_cmd("revoke");
-    with_state_mut(hwnd, |st| {
+    let Some(cleanup) = with_state_mut(hwnd, |st| {
+        // Cancel any in-flight start so it cannot spawn after revocation.
+        st.host_op_seq.fetch_add(1, Ordering::SeqCst);
+        let starting = *st.host_status.lock().unwrap() == HostStatus::Starting;
+        let owned = st.host_owned;
+        // Never touch session files that belong to another instance's agent.
+        if !owned && !starting {
+            return false;
+        }
         if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
             st.proc.stop_by_pid(pid);
         }
@@ -1690,27 +1760,44 @@ fn revoke_host(hwnd: win32::HWND) {
         *st.host_error.lock().unwrap() = None;
         *st.connection_id.lock().unwrap() = "Not sharing yet".to_string();
         st.host_owned = false;
-    });
-    clear_host_password();
-    if let Ok(cert) = cert_path() {
-        let _ = std::fs::remove_file(cert);
-    }
-    let new_pass = session_passcode();
-    with_state_mut(hwnd, |st| {
+        let new_pass = session_passcode();
         *st.passcode.lock().unwrap() = new_pass.clone();
         set_edit_text(st.host_pass_edit, &new_pass);
-    });
+        render_status(st);
+        true
+    }) else {
+        return;
+    };
+    if cleanup {
+        std::thread::spawn(move || {
+            let _guard = host_profile_lock()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Best effort: the old agent is already terminated, so this only
+            // succeeds if it was still draining; harmless otherwise.
+            let _ = agent_control_cmd("revoke");
+            // Clear while holding the profile lock. Any newer Start waiting on
+            // this lock will write its fresh profile after we release it.
+            clear_host_password();
+            if let Ok(cert) = cert_path() {
+                let _ = std::fs::remove_file(cert);
+            }
+        });
+    }
 }
 
 #[cfg(windows)]
 fn stop_host(hwnd: win32::HWND) {
     with_state_mut(hwnd, |st| {
+        // Invalidate any in-flight start and stop the running agent.
+        st.host_op_seq.fetch_add(1, Ordering::SeqCst);
         if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
             st.proc.stop_by_pid(pid);
         }
         *st.host_status.lock().unwrap() = HostStatus::Stopped;
         *st.host_error.lock().unwrap() = None;
         *st.connection_id.lock().unwrap() = "Not sharing yet".to_string();
+        render_status(st);
     });
 }
 
@@ -1840,6 +1927,8 @@ unsafe extern "system" fn wndproc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
             if !ptr.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                // Invalidate any background start result before dropping state.
+                unsafe { (*ptr).host_op_seq.fetch_add(1, Ordering::SeqCst) };
                 // Dropping AppState stops every child (viewer + agent) through
                 // ProcessManager, and closing the Job Object guarantees it.
                 let state = Box::from_raw(ptr);
@@ -1847,6 +1936,11 @@ unsafe extern "system" fn wndproc(
                 drop(state);
                 if owned {
                     // Do not leave this session's host access usable after exit.
+                    // Take the profile lock so a background start that is still
+                    // finishing cannot recreate credentials after this cleanup.
+                    let _guard = host_profile_lock()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     clear_host_password();
                     if let Ok(cert) = cert_path() {
                         let _ = std::fs::remove_file(cert);
@@ -1864,12 +1958,25 @@ unsafe extern "system" fn wndproc(
         }
         WM_APP_STATUS => {
             let ptr = lparam as *mut StatusProbe;
+            let mut re_probe = false;
             if !ptr.is_null() {
                 let probe = *Box::from_raw(ptr);
                 with_state_mut(hwnd, |st| {
                     st.poll_in_flight.store(false, Ordering::SeqCst);
                     apply_status_probe(st, probe);
+                    re_probe = st.poll_pending.swap(false, Ordering::SeqCst);
                 });
+            }
+            if re_probe {
+                request_status_probe(hwnd);
+            }
+            0
+        }
+        WM_APP_HOST_DONE => {
+            let ptr = lparam as *mut HostStartOutcome;
+            if !ptr.is_null() {
+                let outcome = *Box::from_raw(ptr);
+                apply_host_start_outcome(hwnd, outcome);
             }
             0
         }
@@ -1878,39 +1985,36 @@ unsafe extern "system" fn wndproc(
             match cmd_id {
                 id::HOST_START => {
                     start_agent(hwnd);
-                    with_state_mut(hwnd, refresh_status);
                     request_status_probe(hwnd);
                 }
                 id::HOST_STOP => {
                     stop_host(hwnd);
-                    with_state_mut(hwnd, refresh_status);
                     request_status_probe(hwnd);
                 }
                 id::HOST_REVOKE => {
                     revoke_host(hwnd);
-                    with_state_mut(hwnd, refresh_status);
                     request_status_probe(hwnd);
                 }
                 id::HOST_ALLOW_INPUT => {
                     let checked = SendMessageW(lparam as win32::HWND, BM_GETCHECK, 0, 0) != 0;
-                    with_state_mut(hwnd, |st| {
+                    let restart = with_state_mut(hwnd, |st| {
                         let changed = {
                             let mut allow = st.allow_input.lock().unwrap();
                             let changed = *allow != checked;
                             *allow = checked;
                             changed
                         };
-                        // Restart a running agent so the new input policy takes
-                        // effect (the grant is issued per session).
-                        if changed && st.host_agent_pid.lock().unwrap().is_some() {
-                            if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
-                                st.proc.stop_by_pid(pid);
-                            }
-                            start_agent_inner(st);
-                        }
-                    });
-                    with_state_mut(hwnd, refresh_status);
-                    request_status_probe(hwnd);
+                        // Restart a running/starting agent so the new input
+                        // policy takes effect (the grant is issued per session).
+                        changed
+                            && (st.host_agent_pid.lock().unwrap().is_some()
+                                || *st.host_status.lock().unwrap() == HostStatus::Starting)
+                    })
+                    .unwrap_or(false);
+                    if restart {
+                        start_agent(hwnd);
+                        request_status_probe(hwnd);
+                    }
                 }
                 id::HOST_COPY_ID => {
                     if let Some(cid) =
@@ -1944,17 +2048,17 @@ unsafe extern "system" fn wndproc(
                         set_edit_text(st.host_pass_edit, &new_pass);
                     });
                     // A running agent loaded the previous profile at startup;
-                    // restart it with the new passcode now.
+                    // restart it asynchronously with the new passcode now.
                     let running = with_state(hwnd, |st| {
                         st.host_agent_pid
                             .lock()
                             .unwrap()
                             .is_some_and(|pid| st.proc.process_alive_by_pid(pid))
+                            || *st.host_status.lock().unwrap() == HostStatus::Starting
                     })
                     .unwrap_or(false);
                     if running {
                         start_agent(hwnd);
-                        with_state_mut(hwnd, refresh_status);
                         request_status_probe(hwnd);
                     }
                 }
