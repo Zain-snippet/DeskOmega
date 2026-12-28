@@ -3,7 +3,8 @@
 //! * Reliable control/input messages use bi-directional QUIC streams.
 //! * Real-time media uses QUIC DATAGRAMs (stale frames may be dropped).
 //! * Clients pin the server certificate DER, its SHA-256 fingerprint, or a
-//!   6-character Connection ID derived from that fingerprint; the default
+//!   6-character Connection ID derived from that fingerprint (see
+//!   `protocol::connection_code`); the default
 //!   client verifier rejects any non-matching certificate. A skip-verification
 //!   config exists only behind the non-default `dev-insecure` feature for local
 //!   experiments.
@@ -36,7 +37,7 @@ pub enum CertPin {
     /// SHA-256 fingerprint of the expected server certificate DER.
     Sha256([u8; 32]),
     /// Six-character Connection ID derived from the certificate's SHA-256
-    /// digest (see `security::connection_code`). This validates the
+    /// digest (see `protocol::connection_code`). This validates the
     /// certificate against a short user-entered code and still verifies the
     /// TLS handshake signature; full [`CertPin::Sha256`] pinning is stronger.
     ConnectionCode(String),
@@ -121,7 +122,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
             CertPin::Der(expected) => expected.as_slice() == end_entity.as_ref(),
             CertPin::Sha256(expected) => cert_sha256(end_entity) == *expected,
             CertPin::ConnectionCode(expected) => {
-                security::connection_code_matches(&cert_sha256(end_entity), expected)
+                protocol::connection_code_matches(&cert_sha256(end_entity), expected)
             }
         };
         if matches {
@@ -180,7 +181,7 @@ pub fn client_config_pinned(pin: CertPin) -> Result<ClientConfig, NetworkingErro
         }
     }
     if let CertPin::ConnectionCode(code) = &pin {
-        if security::normalize_connection_code(code).as_deref() != Some(code.as_str()) {
+        if protocol::normalize_connection_code(code).as_deref() != Some(code.as_str()) {
             return Err(NetworkingError::Config(
                 "Connection ID must be 6 characters using the Connection ID alphabet".into(),
             ));

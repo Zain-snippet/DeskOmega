@@ -8,8 +8,6 @@
 //! Argon2id password authentication. Callers that support full cert pinning
 //! should prefer the 64-hex SHA-256 fingerprint where available.
 
-use subtle::ConstantTimeEq;
-
 /// Number of characters in a Connection ID.
 pub const CONNECTION_CODE_LEN: usize = 6;
 
@@ -53,7 +51,11 @@ pub fn connection_code_matches(digest: &[u8; 32], expected: &str) -> bool {
         return false;
     }
     let actual = connection_code(digest);
-    actual.as_bytes().ct_eq(expected.as_bytes()).into()
+    let mut diff = 0u8;
+    for (a, b) in actual.as_bytes().iter().zip(expected.as_bytes()) {
+        diff |= a ^ b;
+    }
+    core::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]

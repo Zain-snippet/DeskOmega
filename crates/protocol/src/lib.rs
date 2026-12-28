@@ -6,12 +6,16 @@
 //! any slice/allocation.
 
 pub mod codec;
+pub mod connection_code;
 pub mod error;
 pub mod framing;
 pub mod media;
 pub mod messages;
 
 pub use codec::{Reader, Writer};
+pub use connection_code::{
+    connection_code, connection_code_matches, normalize_connection_code, CONNECTION_CODE_LEN,
+};
 pub use error::ProtocolError;
 pub use framing::{decode_frame, encode_frame, Frame, FrameHeader, HEADER_LEN, PROTOCOL_VERSION};
 pub use media::{

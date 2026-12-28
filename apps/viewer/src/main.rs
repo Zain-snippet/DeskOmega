@@ -3082,7 +3082,7 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
                     .get(i)
                     .ok_or("--connection-id requires a 6-character code")?;
                 connection_code = Some(
-                    security::normalize_connection_code(value)
+                    protocol::normalize_connection_code(value)
                         .ok_or("--connection-id must be 6 characters from the Connection ID alphabet (no 0, 1, I, O)")?,
                 );
             }

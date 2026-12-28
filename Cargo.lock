@@ -590,7 +590,6 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustls",
- "security",
  "sha2",
  "tokio",
 ]

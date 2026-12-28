@@ -157,7 +157,7 @@ fn random_bytes(buf: &mut [u8]) {
 #[cfg(windows)]
 fn session_passcode() -> String {
     const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    const LEN: usize = security::CONNECTION_CODE_LEN;
+    const LEN: usize = protocol::CONNECTION_CODE_LEN;
     let mut b = [0u8; LEN];
     random_bytes(&mut b);
     b.iter()
@@ -1571,7 +1571,7 @@ fn cert_connection_id() -> Option<String> {
         return None;
     }
     let digest = security::update::sha256_bytes(&bytes);
-    Some(security::connection_code(&digest))
+    Some(protocol::connection_code(&digest))
 }
 
 // ---------------------------------------------------------------------------
@@ -1758,7 +1758,7 @@ fn spawn_viewer(hwnd: win32::HWND, addr: &str, pin_input: &str, passcode: &str) 
 
     let mut cmd = Command::new(exe);
     cmd.arg("--connect").arg(&addr);
-    if let Some(code) = security::normalize_connection_code(&pin_input) {
+    if let Some(code) = protocol::normalize_connection_code(&pin_input) {
         cmd.arg("--connection-id").arg(code);
     } else if pin_input.len() == 64 && pin_input.bytes().all(|b| b.is_ascii_hexdigit()) {
         // Full SHA-256 fingerprint remains accepted for advanced/manual use.
@@ -1916,7 +1916,7 @@ unsafe extern "system" fn wndproc(
                     if let Some(cid) =
                         with_state(hwnd, |st| st.connection_id.lock().unwrap().clone())
                     {
-                        if security::normalize_connection_code(&cid).is_some() {
+                        if protocol::normalize_connection_code(&cid).is_some() {
                             copy_to_clipboard(hwnd, &cid);
                         }
                     }
@@ -2105,7 +2105,7 @@ fn run_smoke_test() {
 
     // 2. Generate a session passcode (never printed).
     let pass = session_passcode();
-    if pass.len() != security::CONNECTION_CODE_LEN {
+    if pass.len() != protocol::CONNECTION_CODE_LEN {
         failures.push("session passcode has unexpected length".to_string());
     } else {
         println!("[smoke] generated session passcode ({} chars)", pass.len());
@@ -2232,7 +2232,7 @@ mod tests {
         assert!(pass
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
-        assert!(security::normalize_connection_code(&pass).is_some());
+        assert!(protocol::normalize_connection_code(&pass).is_some());
         assert_ne!(pass, session_passcode());
     }
 

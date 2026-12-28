@@ -443,7 +443,7 @@ mod tests {
         eprintln!("[test] correct pin accepted");
 
         // 4) 6-character Connection ID pin: wrong code rejected, right code accepted.
-        let mut wrong_code = security::connection_code(&server.certificate_sha256());
+        let mut wrong_code = protocol::connection_code(&server.certificate_sha256());
         let first = wrong_code.remove(0);
         let replacement = if first == 'A' { 'B' } else { 'A' };
         wrong_code.insert(0, replacement);
@@ -455,7 +455,7 @@ mod tests {
         eprintln!("[test] wrong connection code rejected: {}", r4.unwrap_err());
 
         let r5 = connect_with_pin(
-            CertPin::ConnectionCode(security::connection_code(&server.certificate_sha256())),
+            CertPin::ConnectionCode(protocol::connection_code(&server.certificate_sha256())),
             addr,
         )
         .await;

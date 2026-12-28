@@ -7,7 +7,6 @@ description = "DeskOmega QUIC transport (Quinn) and opaque relay client"
 
 [dependencies]
 protocol = { path = "../protocol" }
-security = { path = "../security" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
 quinn = "0.11"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
