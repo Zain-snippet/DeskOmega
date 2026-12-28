@@ -645,6 +645,13 @@ The initial `DeskOmega.exe` shell was a skeleton that did not actually wire the 
   - The `v0.1.4` Windows release workflow (run `52342793557`) succeeded and published `DeskOmega-Setup-0.1.4.exe` (10,685,440 bytes, SHA-256 `b59e1241a7857b98bdff77364eeef686390097c8c3f744c05ce0082075ab2ce4`) plus matching `.exe.sha256`. The published assets were independently downloaded from GitHub, the installer hash matched its sidecar, `--extract-only` validated the embedded payload, and the extracted `deskomega.exe --smoke` exited 0.
   - The published v0.1.4 installer still needs final user-run elevated installation/upgrade verification, and real two-PC LAN control remains for manual two-machine testing.
 
+### Slice 17 — clean self-repairing service upgrades (`v0.1.6`)
+
+- Upgrade setup now stops and uninstalls the existing `DeskOmegaSystemService` before copying a new payload and performing a fresh service installation.
+- This avoids in-place `ChangeServiceConfig2W` recovery-policy failures with Windows error 5 on PCs with partially configured or stale installed services.
+- Cleanup preserves the existing `C:\ProgramData\DeskOmega` data and per-user settings.
+- The fresh service install recreates automatic startup, restart recovery, firewall rules, Start Menu shortcut, and uninstall registration.
+
 ### Slice 16 — reliable viewer startup via enlarged UDP buffers and multi-frame reassembly (`v0.1.5`, commit `4443dc3`)
 
 - **Root cause of slow/failed startup:** OS-level UDP socket buffers (default ~200KB on Windows) were too small for full-HD keyframe datagram bursts (~200-330KB at 12 Mbps). Fragments were dropped in the kernel socket queue while the viewer was still configuring its decoder, leaving `decoded=0` permanently. The agent logged frames being sent, but the viewer received zero datagrams. Earlier 84KB/77-fragment keyframes succeeded on localhost; larger keyframes at 12 Mbps exposed the loss.

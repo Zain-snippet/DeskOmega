@@ -364,14 +364,24 @@ mod windows_setup {
         payload_valid()?;
         let dir = install_dir()?;
         stop_running_app()?;
+
+        // Repair upgrades cleanly. Some machines have an old or partially
+        // configured DeskOmega service that cannot be updated in place with
+        // ChangeServiceConfig2W (SCM access denied). Stop and fully remove the
+        // owned service before copying the new payload and performing a fresh
+        // install. Per-user profiles and shared machine data are preserved.
         let old_service = dir.join("system_service.exe");
         if old_service.is_file() {
-            let _ = run_hidden(
-                old_service
-                    .to_str()
-                    .ok_or("Invalid service executable path")?,
-                &[OsStr::new("--stop")],
-            );
+            let old_service = old_service
+                .to_str()
+                .ok_or("Invalid service executable path")?;
+            let _ = run_hidden(old_service, &[OsStr::new("--stop")]);
+            let uninstall_result = run_hidden(old_service, &[OsStr::new("--uninstall")]);
+            if let Err(error) = uninstall_result {
+                return Err(format!(
+                    "Could not remove the existing DeskOmega system service cleanly: {error}. Close DeskOmega, reboot, and retry setup."
+                ));
+            }
         }
         let data = data_dir()?;
         fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
