@@ -566,7 +566,7 @@ Verification: `cargo check --workspace`, `cargo test --workspace` and `cargo bui
 
 ### Slice 12 — working GUI host/viewer integration, installer hardening, and `v0.1.1` release package (`apps/deskomega`, `apps/agent`, `apps/viewer`, packaging, docs)
 
-The initial `DeskOmega.exe` shell was a skeleton that did not actually wire the passcode/authentication flow or manage host access reliably. This slice makes the unified GUI usable end to end, hardens the installer and packaging, and bumps the workspace to **0.1.1** (commits `8605f5c`, `6103df8`, `d9d200d`, `47bf47d`, plus the commit containing this slice).
+The initial `DeskOmega.exe` shell was a skeleton that did not actually wire the passcode/authentication flow or manage host access reliably. This slice makes the unified GUI usable end to end, hardens the installer and packaging, and bumps the workspace to **0.1.1** (commits `8605f5c`, `6103df8`, `d9d200d`, `47bf47d`, and `9a5664f`).
 
 - **Agent active-session tracking and live status (`apps/agent`):**
   - `ControlSignals` now tracks `active_sessions: AtomicUsize` with an `ActiveSessionGuard` held for each accepted session; the control-pipe `status` reply includes `active_sessions=N` alongside the revocation/release generations.
