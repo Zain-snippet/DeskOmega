@@ -846,6 +846,13 @@ fn run_video_worker(
         policy.bitrate_bps
     );
 
+    if std::env::var_os("DESKOMEGA_MEDIA_DEBUG").is_some() {
+        eprintln!(
+            "[agent-debug] video worker max_datagram_size={:?} send_buffer_space={}",
+            conn.max_datagram_size(),
+            conn.datagram_send_buffer_space()
+        );
+    }
     let mut frame_id: u32 = 0;
     let mut prev_id: u32 = 0;
     let mut first = true;
@@ -911,7 +918,7 @@ fn run_video_worker(
             frame_id = 1;
         }
         let ref_id = if encoded.is_keyframe { 0 } else { prev_id };
-        match networking::send_video_frame(
+        let send_result = networking::send_video_frame(
             &conn,
             epoch,
             frame_id,
@@ -919,7 +926,8 @@ fn run_video_worker(
             encoded.is_keyframe,
             encoded.timestamp_us,
             &encoded.data,
-        ) {
+        );
+        match send_result {
             Ok(fragments) => {
                 prev_id = frame_id;
                 sent_frames += 1;

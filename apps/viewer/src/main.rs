@@ -1680,6 +1680,9 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     // 5) Media loop: QUIC DATAGRAMs (video fragments + audio packets) + reliable control streams.
     let mut decoder: Option<MfVideoDecoder> = None;
     let mut reassembler = VideoReassembler::new();
+    // Track when we last decoded a frame, used to pace fallback keyframe
+    // requests when no frame is completing (fragment loss on keyframes).
+    let mut last_frame_completed = Instant::now() - Duration::from_secs(10);
     let mut last_keyframe_req = Instant::now() - Duration::from_secs(10);
     let mut decode_failures = 0u64;
     let mut datagrams_ignored = 0u64;
@@ -1741,6 +1744,21 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                // Fallback keyframe request: if the decoder is configured but
+                // no frame has completed in the last 500ms (fragment loss on
+                // keyframes), ask for another keyframe. Paced at 500ms to
+                // avoid flooding the agent with requests.
+                if decoder.is_some()
+                    && last_frame_completed.elapsed() > Duration::from_millis(200)
+                    && last_keyframe_req.elapsed() > Duration::from_millis(200)
+                {
+                    last_keyframe_req = Instant::now();
+                    eprintln!(
+                        "[viewer] no frame completed in {:?}, requesting keyframe",
+                        last_frame_completed.elapsed()
+                    );
+                    let _ = send_keyframe_request(&conn, epoch, 3).await;
+                }
                 continue;
             }
             dg = conn.read_datagram() => {
@@ -1806,11 +1824,10 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                     datagrams_ignored += 1;
                     continue;
                 }
-                if decoder.is_none() {
-                    // Network thread is faster than reliable VideoConfig; the
-                    // agent will emit a keyframe on request once configured.
-                    continue;
-                }
+                // Push every video datagram into the reassembler, even before
+                // the decoder is configured. The multi-frame reassembler can
+                // hold multiple partial frames, so a keyframe that loses
+                // fragments can stay buffered while the next keyframe arrives.
                 let before_drop = reassembler.dropped_incomplete();
                 let completed = match reassembler.push(vid.header, &vid.payload) {
                     Ok(Some(frame)) => Some(frame),
@@ -1824,40 +1841,50 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                     }
                 };
                 if reassembler.dropped_incomplete() > before_drop {
-                    // An incomplete frame was superseded (loss): ask for a keyframe.
+                    // An incomplete frame was evicted due to capacity: ask for
+                    // a keyframe so we have a fresh complete access unit.
                     if last_keyframe_req.elapsed() > Duration::from_millis(300) {
                         last_keyframe_req = Instant::now();
                         eprintln!(
-                            "[viewer] frame incomplete (dropped_incomplete={}), requesting keyframe",
+                            "[viewer] frame evicted (dropped_incomplete={}), requesting keyframe",
                             reassembler.dropped_incomplete()
                         );
                         let _ = send_keyframe_request(&conn, epoch, 1).await;
                     }
                 }
                 if let Some(frame) = completed {
-                    let dec = decoder.as_mut().expect("decoder configured");
-                    match dec.decode_with_keyframe(&frame.data, frame.header.timestamp_us, frame.header.is_keyframe) {
-                        Ok(frames) => {
-                            for f in frames {
-                                push_decoded_frame(f);
+                    if let Some(dec) = decoder.as_mut() {
+                        match dec.decode_with_keyframe(
+                            &frame.data,
+                            frame.header.timestamp_us,
+                            frame.header.is_keyframe,
+                        ) {
+                            Ok(frames) => {
+                                for f in frames {
+                                    push_decoded_frame(f);
+                                }
+                                last_frame_completed = Instant::now();
                             }
-                        }
-                        Err(e) => {
-                            decode_failures += 1;
-                            if decode_failures <= 5 || decode_failures.is_multiple_of(30) {
-                                eprintln!(
-                                    "[viewer] decode error #{decode_failures} (frame {} key={} bytes={}): {e}",
-                                    frame.header.frame_id,
-                                    frame.header.is_keyframe,
-                                    frame.data.len()
-                                );
-                            }
-                            if last_keyframe_req.elapsed() > Duration::from_millis(300) {
-                                last_keyframe_req = Instant::now();
-                                let _ = send_keyframe_request(&conn, epoch, 2).await;
+                            Err(e) => {
+                                decode_failures += 1;
+                                if decode_failures <= 5 || decode_failures.is_multiple_of(30) {
+                                    eprintln!(
+                                        "[viewer] decode error #{decode_failures} (frame {} key={} bytes={}): {e}",
+                                        frame.header.frame_id,
+                                        frame.header.is_keyframe,
+                                        frame.data.len()
+                                    );
+                                }
+                                if last_keyframe_req.elapsed() > Duration::from_millis(300) {
+                                    last_keyframe_req = Instant::now();
+                                    let _ = send_keyframe_request(&conn, epoch, 2).await;
+                                }
                             }
                         }
                     }
+                    // If the decoder isn't configured yet, the completed frame
+                    // is already cached in the reassembler's completed queue
+                    // and will be decoded when VideoConfig arrives.
                 }
             }
             bi = conn.accept_bi() => {
@@ -1888,7 +1915,52 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                             dec.mft_name()
                         );
                         decoder = Some(dec);
-                        reassembler = VideoReassembler::new();
+                        if std::env::var_os("DESKOMEGA_MEDIA_DEBUG").is_some() {
+                            eprintln!(
+                                "[viewer-debug] configured decoder; draining completed frames from reassembler"
+                            );
+                        }
+                        // Decode any frames that completed while the decoder
+                        // was not yet configured (fragments arrived before
+                        // VideoConfig). Partial frames stay buffered and can
+                        // still complete as more fragments arrive.
+                        while let Some(frame) = reassembler.pop_completed() {
+                            let dec = decoder.as_mut().expect("decoder configured");
+                            match dec.decode_with_keyframe(
+                                &frame.data,
+                                frame.header.timestamp_us,
+                                frame.header.is_keyframe,
+                            ) {
+                                Ok(frames) => {
+                                    for decoded in frames {
+                                        push_decoded_frame(decoded);
+                                    }
+                                    last_frame_completed = Instant::now();
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "[viewer] cached frame decode error (frame {} key={} bytes={}): {e}",
+                                        frame.header.frame_id,
+                                        frame.header.is_keyframe,
+                                        frame.data.len()
+                                    );
+                                }
+                            }
+                        }
+                        // Request a keyframe immediately so we have a fresh
+                        // complete access unit even if the first frame's
+                        // datagrams were lost in transit.
+                        if last_keyframe_req.elapsed() > Duration::from_millis(100) {
+                            last_keyframe_req = Instant::now();
+                            let _ = send_keyframe_request(&conn, epoch, 0).await;
+                        }
+                        // Do not wait for lossy datagrams to discover that the
+                        // reassembler started behind frame 1. Once the decoder
+                        // exists, explicitly request the first keyframe.
+                        if last_keyframe_req.elapsed() > Duration::from_millis(100) {
+                            last_keyframe_req = Instant::now();
+                            let _ = send_keyframe_request(&conn, epoch, 3).await;
+                        }
                         {
                             let mut st = render_state();
                             st.video = Some(VideoInfo {

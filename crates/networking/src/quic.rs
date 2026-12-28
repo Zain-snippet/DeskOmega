@@ -16,16 +16,43 @@ use bytes::Bytes;
 use protocol::{decode_frame, encode_frame, Message, HEADER_LEN, MAX_VIDEO_PAYLOAD};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{
-    ClientConfig, Connection, Endpoint, IdleTimeout, RecvStream, SendStream, ServerConfig,
-    TransportConfig,
+    ClientConfig, Connection, Endpoint, EndpointConfig, IdleTimeout, RecvStream, SendStream,
+    ServerConfig, TransportConfig,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
+use socket2::{Domain, Socket, Type};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// OS-level UDP socket buffer size (4 MiB) to absorb keyframe datagram bursts
+/// without dropping fragments in the kernel socket queue.
+const UDP_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+
+/// Create a UDP bound socket with enlarged send/receive buffers for QUIC.
+fn bind_udp_socket(addr: SocketAddr) -> Result<UdpSocket, NetworkingError> {
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::DGRAM, None)
+        .map_err(|e| NetworkingError::Config(format!("create UDP socket: {e}")))?;
+    socket
+        .set_recv_buffer_size(UDP_BUFFER_SIZE)
+        .map_err(|e| NetworkingError::Config(format!("set UDP recv buffer: {e}")))?;
+    socket
+        .set_send_buffer_size(UDP_BUFFER_SIZE)
+        .map_err(|e| NetworkingError::Config(format!("set UDP send buffer: {e}")))?;
+    socket
+        .bind(&addr.into())
+        .map_err(|e| NetworkingError::Config(format!("bind UDP socket: {e}")))?;
+    let std_socket: UdpSocket = socket.into();
+    Ok(std_socket)
+}
 
 const MAX_STREAM_FRAME: usize = HEADER_LEN + MAX_VIDEO_PAYLOAD;
 
@@ -81,8 +108,11 @@ pub fn self_signed(
 fn transport_config() -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     // Enable application datagrams for lossy real-time media.
-    t.datagram_receive_buffer_size(Some(1024 * 1024));
-    t.datagram_send_buffer_size(1024 * 1024);
+    // A full-HD keyframe can exceed 100 KiB and is sent as ~200 unreliable
+    // datagrams. Keep enough application-level queueing to absorb one keyframe
+    // burst plus the next P-frame without dropping the decoder's access unit.
+    t.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    t.datagram_send_buffer_size(4 * 1024 * 1024);
     if let Ok(timeout) = IdleTimeout::try_from(Duration::from_secs(30)) {
         t.max_idle_timeout(Some(timeout));
     }
@@ -219,7 +249,14 @@ impl QuicServer {
         let mut cfg = ServerConfig::with_single_cert(certs, key)
             .map_err(|e| NetworkingError::Config(format!("server cert: {e}")))?;
         cfg.transport_config(transport_config());
-        let endpoint = Endpoint::server(cfg, addr)?;
+        let socket = bind_udp_socket(addr)?;
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(cfg),
+            socket,
+            quinn::default_runtime().expect("quinn default runtime"),
+        )
+        .map_err(|e| NetworkingError::Config(format!("create server endpoint: {e}")))?;
         Ok(Self { endpoint, cert_der })
     }
 
@@ -277,7 +314,15 @@ pub struct QuicClient {
 
 impl QuicClient {
     pub fn bind_pinned(pin: CertPin) -> Result<Self, NetworkingError> {
-        let mut endpoint = Endpoint::client("0.0.0.0:0".parse().expect("valid bind addr"))?;
+        let socket = bind_udp_socket("0.0.0.0:0".parse().expect("valid bind addr"))?;
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            None::<ServerConfig>,
+            socket,
+            quinn::default_runtime().expect("quinn default runtime"),
+        )
+        .map_err(|e| NetworkingError::Config(format!("create client endpoint: {e}")))?;
+        let mut endpoint = endpoint;
         endpoint.set_default_client_config(client_config_pinned(pin)?);
         Ok(Self { endpoint })
     }
