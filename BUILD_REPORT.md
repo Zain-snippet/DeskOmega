@@ -628,3 +628,17 @@ The initial `DeskOmega.exe` shell was a skeleton that did not actually wire the 
   - The `v0.1.3` Windows release workflow succeeded and published `DeskOmega-Setup-0.1.3.exe` (10,662,912 bytes, SHA-256 `5b273450a68ca8896041e8b8b55b1094a6bb5c88902903ae0b597e6431ea14ed`) plus matching `.exe.sha256`. The published assets were independently downloaded from GitHub, the installer hash matched its sidecar, `--extract-only` validated the embedded payload, and the extracted `deskomega.exe --smoke` exited 0.
   - Elevated installation/firewall refresh and real two-PC LAN control still require manual elevated/two-machine validation by the user.
 
+### Slice 15 — upgrade ACL repair and setup diagnostics (`v0.1.4`)
+
+- **Real-PC upgrade failure root cause:** v0.1.2/v0.1.3 setup ran `icacls.exe <ProgramData>\DeskOmega /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /T`. On an existing `%ProgramData%\DeskOmega` tree this left existing leaf files, notably `system-service.jsonl`, with an empty DACL. The elevated `system_service.exe --install` process then failed with exit code 1 while opening its audit log. Setup discarded child stdout/stderr, so the dialog only reported the generic exit code.
+- **Fix (`apps/setup/src/main.rs`):** setup applies the protected inheritable DACL only to the `%ProgramData%\DeskOmega` root, then resets each existing child subtree with `icacls /reset /T /C`, falling back to `takeown /A` and a retry if a reset fails. This repairs existing v0.1.2/v0.1.3 data trees during upgrade while keeping machine data restricted to SYSTEM and local Administrators.
+- **Setup diagnostics:** setup now captures stdout/stderr for every hidden helper command and appends version/elevation, each command and captured output, failing step, and completion to `%LOCALAPPDATA%\DeskOmega\setup.log`. Error dialogs identify the failing step, include captured output, and point to the log; no credentials or passcodes are logged. Added troubleshooting guidance to `docs/INSTALLATION.md` and bumped the workspace version to `0.1.4`.
+- **Validation on this host (2026-12-28, Windows 10 19045):**
+  - `cargo fmt --all -- --check` — exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings` — exit 0.
+  - `cargo test --workspace` — all pass (**230 passed / 0 failed**).
+  - `cargo build --workspace --release` — exit 0.
+  - `target\release\deskomega.exe --smoke` — exit 0 (6-character passcode, profile round-trip, control status, agent start/stop all passed).
+  - `packaging/windows/Build-Release.ps1 -OutputDirectory dist` locally produced `dist/DeskOmega-Setup-0.1.4.exe` (12,084,736 bytes, SHA-256 `1f17acd9632e70d8bbb6ad32c868f3c302866eb5bfe8c9bd1ee9e45011140144`) and matching `.exe.sha256`; `--extract-only` verified all four embedded binaries byte-identical to local release outputs and all config templates identical, and the extracted `deskomega.exe --smoke` exited 0.
+  - A diagnostic build containing the same setup source changes (version 0.1.3) was run elevated on the affected host and repaired the existing installation: `DeskOmegaSystemService` is `RUNNING` under LocalSystem with auto-start, the `DeskOmega Remote Desktop` UDP 4433 firewall rule covers all profiles, the Installed Apps entry and Start Menu shortcut exist, and the DeskOmega GUI and agent started. `%LOCALAPPDATA%\DeskOmega\setup.log` captured each command and result.
+

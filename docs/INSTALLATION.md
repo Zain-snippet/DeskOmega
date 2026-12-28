@@ -10,13 +10,13 @@ DeskOmega remains an experimental prototype. Review the [README](../README.md) a
 2. Optionally verify the SHA-256 digest in PowerShell:
 
    ```powershell
-   $installer = (Resolve-Path '.\DeskOmega-Setup-0.1.3.exe').Path
+   $installer = (Resolve-Path '.\DeskOmega-Setup-0.1.4.exe').Path
    $expected = ((Get-Content -Raw "$installer.sha256").Trim() -split '\s+')[0].ToLowerInvariant()
    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
    if ($actual -ne $expected) { throw 'SHA-256 mismatch; do not run this installer.' }
    ```
 
-   Replace `0.1.3` with the downloaded version. A sidecar is an integrity check, not a publisher signature.
+   Replace `0.1.4` with the downloaded version. A sidecar is an integrity check, not a publisher signature.
 3. Double-click the setup executable and approve the Windows administrator prompt. Setup installs the app and service, adds the host firewall rule, creates a Start Menu shortcut, and opens DeskOmega. No archive extraction or separate downloads are needed.
 
 The native setup is self-contained. For developer/package validation only, `DeskOmega-Setup-<version>.exe --extract-only [destination]` validates and extracts the embedded payload under the current user's temporary directory (or the optional destination) without installing anything.
@@ -42,6 +42,7 @@ To uninstall, open **Settings → Apps → Installed apps → DeskOmega → Unin
 
 - **Windows asks for administrator approval:** the setup installs a machine-wide app and Windows service. Approve the prompt only if the installer came from the expected DeskOmega release.
 - **The other PC cannot connect:** confirm the displayed address, port 4433, the current 6-character Connection ID and passcode, and that both computers are reachable on the same LAN/VPN. Setup adds a Windows Firewall rule for `agent.exe` UDP 4433 on all network profiles, including home Wi-Fi marked Public; if an older installation still fails, run the newer setup again to refresh the rule. Also check third-party firewalls, VPN routing, and Wi-Fi client isolation. Do not forward port 4433 from the internet.
+- **Setup fails or reports a service error:** read the failing step and command output in the error dialog. Setup also appends full details, including command output, to `%LOCALAPPDATA%\DeskOmega\setup.log` (it records no credentials or passcodes). Upgrades from older builds repair restrictive permissions on `%ProgramData%\DeskOmega` automatically; rerun the current setup executable if an earlier upgrade failed during service startup.
 - **Connection ID changed:** the agent uses a fresh ephemeral certificate when it starts. Share the currently displayed Connection ID each time a new sharing session starts.
 - **Wrong passcode or Connection ID:** re-enter the host's current 6-character one-time passcode and 6-character Connection ID. Both change when the host restarts sharing. Never bypass certificate verification.
 - **Viewer shows Disconnected:** read the status detail in the GUI; it reports the connection error and suggests checking reachability, authentication, and current host details.

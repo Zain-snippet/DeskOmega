@@ -9,10 +9,12 @@ fn main() {
 mod windows_setup {
     use std::{
         ffi::OsStr,
-        fs,
+        fs::{self, OpenOptions},
+        io::Write,
         os::windows::{ffi::OsStrExt, process::CommandExt},
         path::{Path, PathBuf},
-        process::{Command, ExitStatus},
+        process::{Command, ExitStatus, Output, Stdio},
+        time::{SystemTime, UNIX_EPOCH},
     };
 
     include!(concat!(env!("OUT_DIR"), "/payload.rs"));
@@ -73,21 +75,146 @@ mod windows_setup {
         }
     }
 
-    fn run_hidden(program: &str, args: &[&OsStr]) -> Result<ExitStatus, String> {
-        Command::new(program)
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .map_err(|e| format!("Could not start {program}: {e}"))
+    fn setup_log_path() -> PathBuf {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("DeskOmega")
+            .join("setup.log")
     }
 
-    fn run_checked(program: &str, args: &[&OsStr]) -> Result<(), String> {
-        let status = run_hidden(program, args)?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("{program} failed with status {status}"))
+    fn log_event(message: &str) {
+        let path = setup_log_path();
+        if let Some(parent) = path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
         }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            let ts_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let _ = writeln!(file, "[{ts_ms}] {message}");
+        }
+    }
+
+    fn describe_command(program: &str, args: &[&OsStr]) -> String {
+        let mut parts = vec![format!("{program:?}")];
+        for arg in args {
+            parts.push(format!("{:?}", arg.to_string_lossy()));
+        }
+        parts.join(" ")
+    }
+
+    fn trim_output(bytes: &[u8]) -> String {
+        const LIMIT: usize = 4000;
+        let text = String::from_utf8_lossy(bytes);
+        let trimmed = text.trim();
+        if trimmed.len() <= LIMIT {
+            return trimmed.to_string();
+        }
+        let mut end = LIMIT;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...[truncated]", &trimmed[..end])
+    }
+
+    fn run_output(program: &str, args: &[&OsStr]) -> Result<Output, String> {
+        let command = describe_command(program, args);
+        log_event(&format!("run: {command}"));
+        let output = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| {
+                let error = format!("Could not start {program}: {e}");
+                log_event(&format!("FAILED {command}: {error}"));
+                error
+            })?;
+        log_event(&format!(
+            "result: {} stdout={:?} stderr={:?}",
+            output.status,
+            trim_output(&output.stdout),
+            trim_output(&output.stderr)
+        ));
+        Ok(output)
+    }
+
+    fn run_hidden(program: &str, args: &[&OsStr]) -> Result<ExitStatus, String> {
+        run_output(program, args).map(|output| output.status)
+    }
+
+    fn command_failure(program: &str, output: &Output, step: &str) -> String {
+        let stderr = trim_output(&output.stderr);
+        let stdout = trim_output(&output.stdout);
+        let mut detail = format!("{step}: {program} failed ({})", output.status);
+        if !stderr.is_empty() {
+            detail.push_str("\n\n");
+            detail.push_str(&stderr);
+        }
+        if !stdout.is_empty() {
+            detail.push_str("\n\n");
+            detail.push_str(&stdout);
+        }
+        detail
+    }
+
+    fn run_checked(program: &str, args: &[&OsStr], step: &str) -> Result<(), String> {
+        let output = run_output(program, args)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let detail = command_failure(program, &output, step);
+        log_event(&format!("STEP FAILED: {detail}"));
+        Err(detail)
+    }
+
+    fn reset_inherited_acl(data: &Path) -> Result<(), String> {
+        // `icacls /inheritance:r /grant:r ...(OI)(CI)... /T` silently leaves
+        // existing leaf files with an empty DACL on Windows. Apply the
+        // protected inheritable DACL to the folder root first, then reset
+        // every child subtree so all files and folders inherit it cleanly.
+        let entries =
+            fs::read_dir(data).map_err(|e| format!("Cannot read {}: {e}", data.display()))?;
+        for entry in entries {
+            let path = entry
+                .map_err(|e| format!("Cannot enumerate {}: {e}", data.display()))?
+                .path();
+            let path_os = path.as_os_str();
+            let reset_args = [
+                path_os,
+                OsStr::new("/reset"),
+                OsStr::new("/T"),
+                OsStr::new("/C"),
+            ];
+            let output = run_output("icacls.exe", &reset_args)?;
+            if output.status.success() {
+                continue;
+            }
+            log_event(&format!(
+                "icacls reset failed for {}; taking ownership and retrying",
+                path.display()
+            ));
+            let mut takeown_args: Vec<&OsStr> = vec![OsStr::new("/F"), path_os, OsStr::new("/A")];
+            if path.is_dir() {
+                takeown_args.extend([OsStr::new("/R"), OsStr::new("/D"), OsStr::new("Y")]);
+            }
+            let _ = run_output("takeown.exe", &takeown_args);
+            let retry = run_output("icacls.exe", &reset_args)?;
+            if !retry.status.success() {
+                let detail = command_failure(
+                    "icacls.exe",
+                    &retry,
+                    "Could not repair DeskOmega data folder permissions",
+                );
+                log_event(&format!("STEP FAILED: {detail}"));
+                return Err(detail);
+            }
+        }
+        Ok(())
     }
 
     fn admin() -> bool {
@@ -157,6 +284,7 @@ mod windows_setup {
                 OsStr::new("-Command"),
                 OsStr::new(&script),
             ],
+            "Could not create the Start Menu shortcut",
         )
     }
 
@@ -188,6 +316,7 @@ mod windows_setup {
                     OsStr::new(&value),
                     OsStr::new("/f"),
                 ],
+                "Could not register the DeskOmega uninstall entry",
             )?;
         }
         Ok(())
@@ -278,14 +407,16 @@ mod windows_setup {
                 OsStr::new("/grant:r"),
                 OsStr::new("*S-1-5-18:(OI)(CI)F"),
                 OsStr::new("*S-1-5-32-544:(OI)(CI)F"),
-                OsStr::new("/T"),
             ],
+            "Could not secure the DeskOmega shared data folder",
         )?;
+        reset_inherited_acl(&data)?;
 
         let service = dir.join("system_service.exe");
+        let service = service.to_str().ok_or("Invalid service executable path")?;
         let audit = data.join("system-service.jsonl");
         run_checked(
-            service.to_str().ok_or("Invalid service executable path")?,
+            service,
             &[
                 OsStr::new("--install"),
                 OsStr::new("--startup-type"),
@@ -295,10 +426,12 @@ mod windows_setup {
                 OsStr::new("--audit-log"),
                 audit.as_os_str(),
             ],
+            "Could not install the DeskOmega system service",
         )?;
         run_checked(
-            service.to_str().ok_or("Invalid service executable path")?,
+            service,
             &[OsStr::new("--start")],
+            "Could not start the DeskOmega system service",
         )?;
 
         let app = dir.join("deskomega.exe");
@@ -330,6 +463,7 @@ mod windows_setup {
                 OsStr::new(&firewall_program),
                 OsStr::new("profile=any"),
             ],
+            "Could not create the Windows Firewall rule for UDP 4433",
         )?;
         install_shortcut(&app)?;
         install_uninstall_entry(&dir)?;
@@ -432,8 +566,20 @@ mod windows_setup {
         Ok(target)
     }
 
+    fn error_message(error: &str) -> String {
+        format!(
+            "Setup could not complete:\n\n{error}\n\nNo credentials were collected by the installer.\n\nDetails were saved to:\n{}",
+            setup_log_path().display()
+        )
+    }
+
     pub fn run() {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        log_event(&format!(
+            "DeskOmega Setup {} starting args={args:?} elevated={}",
+            env!("CARGO_PKG_VERSION"),
+            admin()
+        ));
         if let Some(index) = args.iter().position(|arg| arg == "--extract-only") {
             let destination = args.get(index + 1).map(String::as_str);
             match extract_only(destination) {
@@ -458,15 +604,28 @@ mod windows_setup {
                 "--install-elevated"
             };
             if let Err(error) = relaunch_elevated(arg) {
+                log_event(&format!("elevation failed: {error}"));
                 message(&error, true);
             }
             return;
         }
         let result = if is_uninstall { uninstall() } else { install() };
         match result {
-            Ok(()) if is_uninstall => message("DeskOmega has been removed. Your per-user settings and logs were preserved.", false),
-            Ok(()) => message("DeskOmega is installed and ready. Use the Start Menu shortcut to open the app. You can both share this PC and connect to another PC from the same installation.", false),
-            Err(error) => message(&format!("Setup could not complete:\n\n{error}\n\nNo credentials were collected by the installer."), true),
+            Ok(()) if is_uninstall => {
+                log_event("uninstall complete");
+                message(
+                    "DeskOmega has been removed. Your per-user settings and logs were preserved.",
+                    false,
+                );
+            }
+            Ok(()) => {
+                log_event("install complete");
+                message("DeskOmega is installed and ready. Use the Start Menu shortcut to open the app. You can both share this PC and connect to another PC from the same installation.", false);
+            }
+            Err(error) => {
+                log_event(&format!("FAILED: {error}"));
+                message(&error_message(&error), true);
+            }
         }
     }
 }

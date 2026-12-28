@@ -45,7 +45,7 @@ The Windows package can be assembled with:
 ./packaging/windows/Build-Release.ps1 -OutputDirectory "$PWD\dist"
 ```
 
-A tag `vX.Y.Z` triggers the Windows release workflow. The tag must match the workspace version in `Cargo.toml` (currently `0.1.3`). The workflow publishes one self-contained setup `.exe` and its SHA-256 sidecar.
+A tag `vX.Y.Z` triggers the Windows release workflow. The tag must match the workspace version in `Cargo.toml` (currently `0.1.4`). The workflow publishes one self-contained setup `.exe` and its SHA-256 sidecar.
 
 ## Documentation
 
