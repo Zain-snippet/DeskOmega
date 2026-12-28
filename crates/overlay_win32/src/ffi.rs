@@ -42,13 +42,24 @@ pub const SW_SHOWNOACTIVATE: i32 = 4;
 // Window styles
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+
+// Class styles
+pub const CS_VREDRAW: u32 = 0x0001;
+pub const CS_HREDRAW: u32 = 0x0002;
+
+/// Standard arrow cursor resource id (`MakeIntResource(32512)`).
+pub const IDC_ARROW: *const u16 = 32512usize as *const u16;
 
 // Window messages
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_SIZE: u32 = 0x0005;
 pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
@@ -69,6 +80,7 @@ pub const WM_APP: u32 = 0x8000;
 // GDI / DIB constants
 pub const DIB_RGB_COLORS: u32 = 0;
 pub const SRCCOPY: u32 = 0x00CC_0020;
+pub const BLACKNESS: u32 = 0x0000_0042;
 
 pub type Hdc = *mut c_void;
 
@@ -96,6 +108,15 @@ impl WinRect {
     pub fn height(&self) -> i32 {
         self.bottom - self.top
     }
+}
+
+#[repr(C)]
+pub struct MinMaxInfo {
+    pub pt_reserved: Point,
+    pub pt_max_size: Point,
+    pub pt_max_position: Point,
+    pub pt_min_track_size: Point,
+    pub pt_max_track_size: Point,
 }
 
 #[repr(C)]
@@ -317,6 +338,8 @@ extern "system" {
     pub fn DispatchMessageW(lp_msg: *const Msg) -> Lresult;
     pub fn PostQuitMessage(n_exit_code: i32);
     pub fn GetSystemMetrics(n_index: i32) -> i32;
+    pub fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut WinRect) -> i32;
+    pub fn LoadCursorW(hinstance: Hmodule, lp_cursor_name: *const u16) -> Hcursor;
     pub fn BeginPaint(hwnd: *mut c_void, lp_paint: *mut PaintStruct) -> Hdc;
     pub fn EndPaint(hwnd: *mut c_void, lp_paint: *const PaintStruct) -> i32;
     pub fn InvalidateRect(hwnd: *mut c_void, lp_rect: *const WinRect, b_erase: i32) -> i32;
@@ -333,6 +356,7 @@ extern "system" {
 
 #[link(name = "gdi32")]
 extern "system" {
+    pub fn PatBlt(hdc: Hdc, x: i32, y: i32, width: i32, height: i32, rop: u32) -> i32;
     pub fn StretchDIBits(
         hdc: Hdc,
         x_dest: i32,

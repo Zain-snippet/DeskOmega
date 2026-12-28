@@ -34,19 +34,31 @@ fn current_hinstance() -> Hmodule {
     unsafe { GetModuleHandleW(core::ptr::null()) }
 }
 
-/// Register a window class with the given `WndProc`.
-pub fn register_window_class(class_name: &str, wndproc: WndProc) -> Result<(), OverlayError> {
+fn register_window_class_with(
+    class_name: &str,
+    wndproc: WndProc,
+    normal: bool,
+) -> Result<(), OverlayError> {
     let wide = to_wide(class_name);
     let wc = WndClassExW {
         cbSize: core::mem::size_of::<WndClassExW>() as u32,
-        style: 0,
+        style: if normal { CS_HREDRAW | CS_VREDRAW } else { 0 },
         lpfnWndProc: Some(wndproc),
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: current_hinstance(),
         hIcon: core::ptr::null_mut(),
-        hCursor: core::ptr::null_mut(),
-        hbrBackground: core::ptr::null_mut(),
+        hCursor: if normal {
+            unsafe { LoadCursorW(core::ptr::null_mut(), IDC_ARROW) }
+        } else {
+            core::ptr::null_mut()
+        },
+        hbrBackground: if normal {
+            // COLOR_WINDOW + 1 = 6: system window background brush.
+            6 as Hbrush
+        } else {
+            core::ptr::null_mut()
+        },
         lpszMenuName: core::ptr::null(),
         lpszClassName: wide.as_ptr(),
         hIconSm: core::ptr::null_mut(),
@@ -56,6 +68,20 @@ pub fn register_window_class(class_name: &str, wndproc: WndProc) -> Result<(), O
         return Err(OverlayError::last("RegisterClassExW"));
     }
     Ok(())
+}
+
+/// Register a window class with the given `WndProc`.
+pub fn register_window_class(class_name: &str, wndproc: WndProc) -> Result<(), OverlayError> {
+    register_window_class_with(class_name, wndproc, false)
+}
+
+/// Register a normal application window class (arrow cursor, window
+/// background and redraw-on-resize style) for a resizable viewer window.
+pub fn register_normal_window_class(
+    class_name: &str,
+    wndproc: WndProc,
+) -> Result<(), OverlayError> {
+    register_window_class_with(class_name, wndproc, true)
 }
 
 /// Unregister a previously registered window class.
@@ -86,6 +112,54 @@ pub fn create_window(
             style,
             100,
             100,
+            width,
+            height,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            current_hinstance(),
+            core::ptr::null_mut(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err(OverlayError::last("CreateWindowExW"));
+    }
+    Ok(hwnd as Hwnd)
+}
+
+/// Create a normal top-level, resizable application window with a title bar,
+/// minimize/maximize buttons and a standard arrow cursor. Unlike
+/// [`create_window`] this is intended for the interactive remote viewer
+/// rather than the borderless stealth overlay.
+pub fn create_app_window(
+    class_name: &str,
+    title: &str,
+    width: i32,
+    height: i32,
+    visible: bool,
+) -> Result<Hwnd, OverlayError> {
+    let class = to_wide(class_name);
+    let title_w = to_wide(title);
+    let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | if visible { WS_VISIBLE } else { 0 };
+    let screen_w = unsafe { GetSystemMetrics(0) };
+    let screen_h = unsafe { GetSystemMetrics(1) };
+    let x = if screen_w > width {
+        (screen_w - width) / 2
+    } else {
+        0
+    };
+    let y = if screen_h > height {
+        (screen_h - height) / 2
+    } else {
+        0
+    };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title_w.as_ptr(),
+            style,
+            x,
+            y,
             width,
             height,
             core::ptr::null_mut(),

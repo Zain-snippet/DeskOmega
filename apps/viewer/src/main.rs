@@ -350,6 +350,20 @@ unsafe extern "system" fn overlay_wndproc(
             handle_hotkey(hwnd, wparam as i32);
             0
         }
+        WM_SIZE => {
+            // Repaint the current frame into the resized client area.
+            if render_active() {
+                InvalidateRect(hwnd as *mut c_void, core::ptr::null(), 0);
+            }
+            0
+        }
+        WM_GETMINMAXINFO if lparam != 0 => {
+            let result = DefWindowProcW(hwnd as *mut c_void, msg, wparam, lparam);
+            let info = &mut *(lparam as *mut MinMaxInfo);
+            // Keep the window usable and the remote image legible.
+            info.pt_min_track_size = Point { x: 640, y: 360 };
+            result
+        }
         WM_ERASEBKGND if render_active() => 1,
         WM_PAINT if render_active() => paint_overlay(hwnd),
         WM_APP_NEW_FRAME if render_active() => {
@@ -412,6 +426,8 @@ unsafe fn paint_overlay(hwnd: Hwnd) -> Lresult {
                 let ch = rc.height().max(1);
                 let fw = frame.width as i32;
                 let fh = frame.height as i32;
+                // Fill letterbox bars with black before drawing the frame.
+                PatBlt(hdc, 0, 0, cw, ch, BLACKNESS);
                 let scale = (cw as f64 / fw as f64).min(ch as f64 / fh as f64);
                 let dw = ((fw as f64 * scale).round() as i32).clamp(1, cw.max(1));
                 let dh = ((fh as f64 * scale).round() as i32).clamp(1, ch.max(1));
@@ -2541,38 +2557,36 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
 
 fn run_connect(cfg: ClientConfig) -> i32 {
     let _ = telemetry::init_tracing("info");
-    window::register_window_class(CLASS_NAME, overlay_wndproc).expect("register window class");
-    let hwnd = match window::create_window(CLASS_NAME, "DeskOmega Viewer", 960, 540, true) {
+    window::register_normal_window_class(CLASS_NAME, overlay_wndproc)
+        .expect("register window class");
+    // Open a normal, resizable, minimizable window sized to a comfortable
+    // fraction of the desktop instead of a fixed borderless overlay popup.
+    let (want_w, want_h) = unsafe {
+        let sw = GetSystemMetrics(0);
+        let sh = GetSystemMetrics(1);
+        let w = ((sw as f64) * 0.78).round() as i32;
+        let h = ((sh as f64) * 0.78).round() as i32;
+        (
+            w.clamp(960, 1600).min(sw.max(960)),
+            h.clamp(540, 1000).min(sh.max(540)),
+        )
+    };
+    let hwnd = match window::create_app_window(CLASS_NAME, "DeskOmega Viewer", want_w, want_h, true)
+    {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("[viewer] failed to create overlay window: {e}");
+            eprintln!("[viewer] failed to create viewer window: {e}");
             window::unregister_window_class(CLASS_NAME);
             return 1;
         }
     };
-    let overlay_cfg = OverlayConfig {
-        initial_alpha: 255,
-        ..OverlayConfig::default()
-    };
-    if let Err(e) = apply_viewer_overlay_styles(hwnd, &overlay_cfg) {
-        eprintln!("[viewer] failed to apply overlay styles: {e}");
-        window::destroy_window(hwnd);
-        window::unregister_window_class(CLASS_NAME);
-        return 1;
-    }
     unsafe {
         SetForegroundWindow(hwnd as *mut c_void);
         SetFocus(hwnd as *mut c_void);
     }
-    let hotkeys = default_hotkeys();
-    let hotkeys_registered = match register_hotkeys(hwnd, &hotkeys) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("[viewer] warning: could not register hotkeys: {e}");
-            false
-        }
-    };
-    print_banner(hwnd, hotkeys_registered);
+    println!(
+        "[viewer] DeskOmega viewer running (hwnd=0x{hwnd:X}, resizable window; close to disconnect)"
+    );
 
     {
         let mut st = render_state();
@@ -2716,7 +2730,6 @@ fn run_connect(cfg: ClientConfig) -> i32 {
     // Give the network worker a moment to send QUIC CONNECTION_CLOSE so the
     // agent can promptly record `session.ended` (bounded by its own polling).
     let _ = worker.join();
-    unregister_hotkeys(hwnd, &hotkeys);
     window::destroy_window(hwnd);
     window::unregister_window_class(CLASS_NAME);
     if failed {
