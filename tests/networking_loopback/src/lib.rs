@@ -441,6 +441,26 @@ mod tests {
         let r3 = connect_with_pin(server.pin(), addr).await;
         assert!(r3.is_ok(), "correct pin rejected: {r3:?}");
         eprintln!("[test] correct pin accepted");
+
+        // 4) 6-character Connection ID pin: wrong code rejected, right code accepted.
+        let mut wrong_code = security::connection_code(&server.certificate_sha256());
+        let first = wrong_code.remove(0);
+        let replacement = if first == 'A' { 'B' } else { 'A' };
+        wrong_code.insert(0, replacement);
+        let r4 = connect_with_pin(CertPin::ConnectionCode(wrong_code), addr).await;
+        assert!(
+            r4.is_err(),
+            "client accepted mismatched Connection ID: {r4:?}"
+        );
+        eprintln!("[test] wrong connection code rejected: {}", r4.unwrap_err());
+
+        let r5 = connect_with_pin(
+            CertPin::ConnectionCode(security::connection_code(&server.certificate_sha256())),
+            addr,
+        )
+        .await;
+        assert!(r5.is_ok(), "correct Connection ID rejected: {r5:?}");
+        eprintln!("[test] correct connection code accepted");
         accept_task.abort();
     }
 }

@@ -2396,6 +2396,19 @@ fn print_probe() {
     }
 }
 
+/// A status poller closes its pipe after reading the reply, which ends the
+/// next read with a broken/closed-pipe error. That is normal, not a failure.
+fn is_benign_pipe_close(err: &ipc::IpcError) -> bool {
+    matches!(err, ipc::IpcError::PeerClosed)
+        || matches!(
+            err,
+            ipc::IpcError::Pipe {
+                code: 109 | 232 | 233,
+                ..
+            }
+        )
+}
+
 fn spawn_control_pipe(signals: Arc<ControlSignals>) -> Result<std::thread::JoinHandle<()>, String> {
     let name = ipc::session_pipe_name("control").map_err(|e| e.to_string())?;
     let server = ipc::PipeServer::bind(&name).map_err(|e| e.to_string())?;
@@ -2413,7 +2426,9 @@ fn spawn_control_pipe(signals: Arc<ControlSignals>) -> Result<std::thread::JoinH
             let req = match conn.read_message() {
                 Ok(r) => r,
                 Err(e) => {
-                    eprintln!("[agent] control pipe connection ended: {e}");
+                    if !is_benign_pipe_close(&e) {
+                        eprintln!("[agent] control pipe connection ended: {e}");
+                    }
                     break;
                 }
             };

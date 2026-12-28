@@ -33,7 +33,7 @@ agent --unattended-status [--unattended <profile-file>]
 agent --verify-update <manifest> --artifact-dir <dir> --publisher <64-hex key>
 ```
 
-- The GUI host listens on `0.0.0.0:4433` so another LAN/VPN-connected PC can reach it. The GUI displays the active LAN IPv4 address to share. Setup permits inbound UDP 4433 for `agent.exe` on Private and Domain firewall profiles only; do not expose this port to untrusted networks.
+- The GUI host listens on `0.0.0.0:4433` only after **Start** so another LAN/VPN-connected PC can reach it. The GUI displays the active LAN IPv4 address, 6-character Connection ID, and 6-character passcode. Setup permits inbound UDP 4433 for `agent.exe` on all Windows firewall profiles so home Wi-Fi marked Public works; do not expose this port to untrusted networks or the internet.
 - Input injection: disabled by default. `--allow-input` routes authorized keyboard/mouse input through Win32 `SendInput`, gated by a live `SessionGrant`. `--dry-run-input` keeps the logger while still granting permission.
 - Capabilities (`--allow-audio`, `--allow-clipboard`, `--allow-file-transfer`, `--allow-tunnel`, `--allow-chat`) are opt-in and never implied by `--allow-input`.
 - Pairing: print the viewer identity with `viewer.exe --show-identity`, then add its public key with `agent.exe --pair <64-hex>`. Pairing keys are public and stored in `pairings.txt`.
@@ -45,7 +45,7 @@ agent --verify-update <manifest> --artifact-dir <dir> --publisher <64-hex key>
 ```
 viewer --smoke                      Automated overlay self-test, exit
 viewer --show-identity              Print device_id + Ed25519 public key
-viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)
+viewer --connect <ip:port> (--connection-id <6-char> | --cert <der-file> | --fingerprint <sha256hex>)
        [--server-key <ed25519-pubkey-hex>] [--frames <N>] [--bmp <path>]
        [--timeout-ms <ms>] [--control] [--input-demo]
        [--identity <file>] [--password-stdin]
@@ -55,7 +55,7 @@ viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)
        [--printer-dir <dir>] [--clipboard-sync] [--receive-dir <dir>]
 ```
 
-- `--connect` starts connected mode and pins the agent TLS certificate using `--cert` (raw DER file) or `--fingerprint` (64 hex SHA-256 characters). Obtain these from the running agent out of band (agent logs its fingerprint at startup; `agent.exe --cert-out <path>` writes the DER).
+- `--connect` starts connected mode and verifies the agent TLS certificate using `--connection-id` (6-character code shown by the GUI), `--cert` (raw DER file), or `--fingerprint` (64 hex SHA-256 characters). The 6-character code is the first 30 bits of the certificate SHA-256 digest encoded without ambiguous characters; full `--fingerprint`/`--cert` pinning is stronger for advanced/manual use. Obtain these from the running agent out of band (agent logs its fingerprint at startup; `agent.exe --cert-out <path>` writes the DER).
 - `--server-key` additionally pins the agent's Ed25519 public key and performs mutual authentication during the Ed25519 challenge-response.
 - `--password-stdin` reads one unattended password line from stdin when the agent presents a `PasswordChallenge`.
 - Optional capabilities on the viewer require the corresponding agent grant: `--control` (input), `--audio-mic` (audio), `--clipboard-sync`, `--send-file`/`--receive-dir` (file transfer), `--chat` (chat), `--tunnel-listen`/`--tunnel-target`/`--tunnel-remote` (TCP tunnel), `--printer-dir` (spool redirection).
@@ -65,12 +65,12 @@ viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)
 
 `deskomega.exe` is the user-facing GUI. It never bypasses the security crates; it orchestrates the same binaries and pipes documented above:
 
-- **Host panel (Allow Remote Access):** pressing **Start** generates (or reuses) a 12-character session passcode, writes it to the agent's Argon2id/DPAPI profile (`%LOCALAPPDATA%\DeskOmega\deskomega-session.bin`) by running `agent.exe --set-password --unattended <profile> --allow-input` with the passcode on stdin, and starts `agent.exe --listen 0.0.0.0:4433 --unattended <profile> --cert-out %LOCALAPPDATA%\DeskOmega\deskomega-host.der [--allow-input]`.
-- **Connection ID:** the SHA-256 fingerprint of the exported TLS certificate (`deskomega-host.der`). Copy it (or the `.der` file) together with the Session passcode and endpoint to the remote viewer. The certificate is regenerated every time the agent starts, so the Connection ID changes after Start/Regenerate.
+- **Host panel (Allow Remote Access):** pressing **Start** generates (or reuses) a 6-character session passcode, writes it to the agent's Argon2id/DPAPI profile (`%LOCALAPPDATA%\DeskOmega\deskomega-session.bin`) by running `agent.exe --set-password --unattended <profile> --allow-input` with the passcode on stdin, and starts `agent.exe --listen 0.0.0.0:4433 --unattended <profile> --cert-out %LOCALAPPDATA%\DeskOmega\deskomega-host.der [--allow-input]`.
+- **Connection ID:** a 6-character code derived from the SHA-256 fingerprint of the exported TLS certificate (`deskomega-host.der`). Copy it together with the Session passcode and endpoint to the remote viewer. The certificate is regenerated every time the agent starts, so the Connection ID changes after Start/Regenerate.
 - **Host status:** `Stopped` (no agent), `Starting` (agent process alive, control pipe not yet answering), `Ready` (control pipe answers `status` with zero active sessions), `Connected` (at least one authenticated session), `Error` (with details shown below the buttons). The agent's control pipe (`ping`/`status`/`revoke`) is plain text over the ACL'd session pipe, not the service wire protocol.
 - **Allow live input:** restarts a running agent with or without `--allow-input`. The agent only grants keyboard/mouse capabilities when this is on, and the viewer only sends input when the agent-issued `SessionGrant` permits it.
 - **Disconnect / Revoke:** sends `revoke` over the control pipe, stops the agent, deletes the passcode profile and exported certificate, and rotates the displayed passcode. The old passcode is no longer usable. Closing DeskOmega.exe also stops all children (Job Object `KILL_ON_JOB_CLOSE`) and clears these session files.
-- **Viewer panel (Control Remote PC):** **Connect** spawns `viewer.exe --connect <addr> --cert <der-file>|--fingerprint <sha256hex> --control [--password-stdin]`, writing the passcode to the viewer's stdin (never the command line or logs). The remote screen is shown in the viewer's own overlay window, which also handles the opacity/click-through/hide hotkeys; it is intentionally separate from the DeskOmega shell window. Connection state is derived from the viewer process and its log stream: `Connecting` until the agent issues a `SessionGrant`, then `Connected`; failures and unexpected exits are shown as `Disconnected` with the viewer's error message.
+- **Viewer panel (Control Remote PC):** **Connect** spawns `viewer.exe --connect <addr> --connection-id <6-char> --control [--password-stdin]`, writing the passcode to the viewer's stdin (never the command line or logs). A full 64-hex fingerprint or certificate path entered in the Connection ID field is also accepted for manual/advanced use. The remote screen is shown in the viewer's own overlay window, which also handles the opacity/click-through/hide hotkeys; it is intentionally separate from the DeskOmega shell window. Connection state is derived from the viewer process and its log stream: `Connecting` until the agent issues a `SessionGrant`, then `Connected`; failures and unexpected exits are shown as `Disconnected` with the viewer's error message.
 - **Errors:** missing sibling executables, passcode setup failures, an already-running agent, and unexpected child exits are displayed in the status and detail boxes instead of failing silently.
 
 ## service-policy example

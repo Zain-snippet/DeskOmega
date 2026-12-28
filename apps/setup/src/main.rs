@@ -328,7 +328,7 @@ mod windows_setup {
                 OsStr::new("protocol=UDP"),
                 OsStr::new("localport=4433"),
                 OsStr::new(&firewall_program),
-                OsStr::new("profile=private,domain"),
+                OsStr::new("profile=any"),
             ],
         )?;
         install_shortcut(&app)?;

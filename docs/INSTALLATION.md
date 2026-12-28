@@ -10,13 +10,13 @@ DeskOmega remains an experimental prototype. Review the [README](../README.md) a
 2. Optionally verify the SHA-256 digest in PowerShell:
 
    ```powershell
-   $installer = (Resolve-Path '.\DeskOmega-Setup-0.1.2.exe').Path
+   $installer = (Resolve-Path '.\DeskOmega-Setup-0.1.3.exe').Path
    $expected = ((Get-Content -Raw "$installer.sha256").Trim() -split '\s+')[0].ToLowerInvariant()
    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
    if ($actual -ne $expected) { throw 'SHA-256 mismatch; do not run this installer.' }
    ```
 
-   Replace `0.1.2` with the downloaded version. A sidecar is an integrity check, not a publisher signature.
+   Replace `0.1.3` with the downloaded version. A sidecar is an integrity check, not a publisher signature.
 3. Double-click the setup executable and approve the Windows administrator prompt. Setup installs the app and service, adds the host firewall rule, creates a Start Menu shortcut, and opens DeskOmega. No archive extraction or separate downloads are needed.
 
 The native setup is self-contained. For developer/package validation only, `DeskOmega-Setup-<version>.exe --extract-only [destination]` validates and extracts the embedded payload under the current user's temporary directory (or the optional destination) without installing anything.
@@ -25,10 +25,10 @@ The native setup is self-contained. For developer/package validation only, `Desk
 
 The main window contains both workflows:
 
-- **Allow someone to control this PC:** Start sharing, then provide the other person this PC's address, Connection ID, and one-time passcode. The address uses this PC's active LAN IPv4 route and UDP port 4433. Enable **Allow live input** only when keyboard and mouse control are intended. **Disconnect / Revoke** ends sharing and invalidates the session passcode.
-- **Control another PC:** enter that PC's address, Connection ID, and passcode, then select **Connect**. The remote screen opens in a separate viewer window. Use **Disconnect** to end the connection.
+- **Allow someone to control this PC:** Start sharing, then provide the other person this PC's address, 6-character Connection ID, and 6-character one-time passcode. The address uses this PC's active LAN IPv4 route and UDP port 4433. Enable **Allow live input** only when keyboard and mouse control are intended. **Disconnect / Revoke** ends sharing and invalidates the session passcode.
+- **Control another PC:** enter that PC's address, 6-character Connection ID, and passcode, then select **Connect**. The remote screen opens in a separate viewer window. Use **Disconnect** to end the connection.
 
-Both machines need to be reachable over the same LAN or a configured VPN. Direct connections across the public internet/NAT are not provided automatically; do not expose the port to untrusted networks. The agent uses certificate pinning, and the passcode is sent to its viewer child over stdin—not on a command line or in logs.
+Both machines need to be reachable over the same LAN or a configured VPN. Direct connections across the public internet/NAT are not provided automatically; do not expose the port to untrusted networks. The agent verifies the certificate, and the passcode is sent to its viewer child over stdin—not on a command line or in logs.
 
 The Windows service is for machine-level registration/control coordination; it does not launch an interactive host by itself. Start the GUI in the signed-in user's session. The GUI manages its host and viewer child processes, and closing the app ends those sessions.
 
@@ -41,9 +41,9 @@ To uninstall, open **Settings → Apps → Installed apps → DeskOmega → Unin
 ## Troubleshooting
 
 - **Windows asks for administrator approval:** the setup installs a machine-wide app and Windows service. Approve the prompt only if the installer came from the expected DeskOmega release.
-- **The other PC cannot connect:** confirm the displayed address, port 4433, the current Connection ID and passcode, and that both computers are reachable on the same LAN/VPN. The firewall rule is limited to Private and Domain profiles; Public-network exposure is intentionally not enabled.
+- **The other PC cannot connect:** confirm the displayed address, port 4433, the current 6-character Connection ID and passcode, and that both computers are reachable on the same LAN/VPN. Setup adds a Windows Firewall rule for `agent.exe` UDP 4433 on all network profiles, including home Wi-Fi marked Public; if an older installation still fails, run the newer setup again to refresh the rule. Also check third-party firewalls, VPN routing, and Wi-Fi client isolation. Do not forward port 4433 from the internet.
 - **Connection ID changed:** the agent uses a fresh ephemeral certificate when it starts. Share the currently displayed Connection ID each time a new sharing session starts.
-- **Wrong passcode or certificate:** re-enter the host's current one-time passcode and Connection ID. Never bypass certificate pinning.
+- **Wrong passcode or Connection ID:** re-enter the host's current 6-character one-time passcode and 6-character Connection ID. Both change when the host restarts sharing. Never bypass certificate verification.
 - **Viewer shows Disconnected:** read the status detail in the GUI; it reports the connection error and suggests checking reachability, authentication, and current host details.
 
 ## Build the installer from source

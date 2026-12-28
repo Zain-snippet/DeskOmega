@@ -11,7 +11,8 @@
 //! * `Ctrl+Alt+T` — toggle mouse click-through
 //! * `Ctrl+Alt+H` — hide / show overlay
 //!
-//! `--connect <ip:port> --cert <der>` / `--fingerprint <sha256hex>` connects to
+//! `--connect <ip:port> --connection-id <6-char>` / `--cert <der>` /
+//! `--fingerprint <sha256hex>` connects to
 //! an agent over pinned-certificate QUIC, performs the mutual Ed25519
 //! handshake, accepts the agent-issued `SessionGrant`, receives fragmented
 //! video datagrams, decodes H.264/HEVC via Media Foundation and renders the
@@ -2876,7 +2877,9 @@ fn print_help() {
     println!("USAGE:");
     println!("  viewer            Host the stealth overlay window and serve global hotkeys");
     println!("  viewer --smoke    Run automated overlay self-test and exit");
-    println!("  viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)");
+    println!(
+        "  viewer --connect <ip:port> (--connection-id <6-char> | --cert <der-file> | --fingerprint <sha256hex>)"
+    );
     println!("         [--server-key <ed25519-pubkey-hex>] [--frames <N>] [--bmp <path>]");
     println!("         [--timeout-ms <ms>] [--control] [--input-demo]");
     println!("         [--identity <file>] [--password-stdin]");
@@ -2916,8 +2919,9 @@ fn print_help() {
     println!("  viewer --help     Show this help");
     println!("  viewer --version  Show version");
     println!();
-    println!("Connected mode pins the agent's TLS certificate (raw DER file or SHA-256");
-    println!("fingerprint printed by `agent`) and optionally pins the agent's Ed25519 key.");
+    println!("Connected mode verifies the agent's TLS certificate against a 6-character");
+    println!("Connection ID, its raw DER file, or its 64-hex SHA-256 fingerprint (printed by");
+    println!("`agent`) and optionally pins the agent's Ed25519 key.");
     println!("The viewer's Ed25519 identity is persisted DPAPI-protected at");
     println!("%LOCALAPPDATA%\\DeskOmega\\viewer-identity.bin so pairing survives restarts.");
     println!("Hotkeys (when running interactively):");
@@ -3025,6 +3029,7 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
     let mut connect: Option<SocketAddr> = None;
     let mut cert_der: Option<Vec<u8>> = None;
     let mut fingerprint: Option<[u8; 32]> = None;
+    let mut connection_code: Option<String> = None;
     let mut server_key: Option<[u8; 32]> = None;
     let mut target_frames: Option<u64> = None;
     let mut bmp: Option<PathBuf> = None;
@@ -3069,6 +3074,16 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
                 fingerprint = Some(
                     parse_hex_key::<32>(value)
                         .ok_or("--fingerprint must be 64 hex characters (SHA-256)")?,
+                );
+            }
+            "--connection-id" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or("--connection-id requires a 6-character code")?;
+                connection_code = Some(
+                    security::normalize_connection_code(value)
+                        .ok_or("--connection-id must be 6 characters from the Connection ID alphabet (no 0, 1, I, O)")?,
                 );
             }
             "--server-key" => {
@@ -3166,13 +3181,18 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
         i += 1;
     }
     let connect = connect.ok_or("--connect requires an address")?;
-    let pin = match (cert_der, fingerprint) {
-        (Some(der), None) => CertPin::Der(der),
-        (None, Some(fp)) => CertPin::Sha256(fp),
-        (Some(_), Some(_)) => return Err("pass only one of --cert or --fingerprint".into()),
-        (None, None) => {
+    let pin = match (cert_der, fingerprint, connection_code) {
+        (Some(der), None, None) => CertPin::Der(der),
+        (None, Some(fp), None) => CertPin::Sha256(fp),
+        (None, None, Some(code)) => CertPin::ConnectionCode(code),
+        (None, None, None) => {
             return Err(
-                "connected mode requires --cert <der-file> or --fingerprint <sha256hex>".into(),
+                "connected mode requires --connection-id <6-char>, --cert <der-file>, or --fingerprint <sha256hex>".into(),
+            )
+        }
+        _ => {
+            return Err(
+                "pass only one of --connection-id, --cert, or --fingerprint".into(),
             )
         }
     };
@@ -3317,6 +3337,33 @@ mod tests {
         assert!(!cfg.clipboard_sync);
         assert_eq!(cfg.receive_dir, None);
         assert!(cfg.chat.is_empty());
+
+        // 6-character Connection IDs accept lowercase and normalize to uppercase.
+        let cfg = parse_connect_args(&args(&[
+            "--connect",
+            "127.0.0.1:4595",
+            "--connection-id",
+            " ab2cd3 ",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.pin, CertPin::ConnectionCode("AB2CD3".into()));
+        assert!(parse_connect_args(&args(&[
+            "--connect",
+            "127.0.0.1:4595",
+            "--connection-id",
+            "SHORT",
+        ]))
+        .is_err());
+        assert!(parse_connect_args(&args(&[
+            "--connect",
+            "127.0.0.1:4595",
+            "--connection-id",
+            "AB2CD3",
+            "--fingerprint",
+            &"ab".repeat(32),
+        ]))
+        .is_err());
 
         // Flags requiring values reject a missing value.
         for flag in [

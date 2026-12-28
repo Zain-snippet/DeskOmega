@@ -17,9 +17,9 @@ The current build is **Windows x64 only**. The one-file setup installs DeskOmega
 ## Important limitations
 
 - This is an early-stage prototype. It has not had an independent security audit, code signing, or broad hardware/network deployment testing. Do not use it for unattended production access or expose it to untrusted networks.
-- When the user explicitly starts sharing, the GUI host listens on UDP port 4433 and reports its LAN IPv4 address. The installer permits `agent.exe` on Private and Domain firewall profiles only; do not expose the port to untrusted networks.
+- When the user explicitly starts sharing, the GUI host listens on UDP port 4433 and reports its LAN IPv4 address, a 6-character Connection ID, and a 6-character one-time passcode. The installer allows `agent.exe` UDP 4433 through Windows Firewall on all network profiles because Windows commonly marks home Wi-Fi as Public; use sharing only on trusted LAN/VPN networks. Direct connections across the public internet/NAT are not provided.
 - The agent requires a paired viewer or configured unattended-password profile by default. Input injection is off by default; the input sink is a dry-run logger unless explicitly enabled. Optional capabilities (audio, clipboard, file transfer, tunnel, and chat) are opt-in.
-- TLS certificate pinning and an agent Ed25519 key provide peer authentication only when the expected certificate/fingerprint and key are obtained over a trusted, independent channel. A checksum downloaded beside the installer is not a digital signature.
+- The GUI's 6-character Connection ID is derived from the agent's ephemeral TLS certificate and is shorter than a full SHA-256 fingerprint. The CLI still supports full DER/SHA-256 pinning and an agent Ed25519 key; use those where available. A checksum downloaded beside the installer is not a digital signature.
 - Two-machine, cross-network/NAT, and production service-recovery behavior have not been validated. The virtual-printer feature is spool-file redirection, not a Windows printer driver.
 
 Read [Security](SECURITY.md) before enabling input, unattended access, or optional capabilities.
@@ -45,7 +45,7 @@ The Windows package can be assembled with:
 ./packaging/windows/Build-Release.ps1 -OutputDirectory "$PWD\dist"
 ```
 
-A tag `vX.Y.Z` triggers the Windows release workflow. The tag must match the workspace version in `Cargo.toml` (currently `0.1.2`). The workflow publishes one self-contained setup `.exe` and its SHA-256 sidecar.
+A tag `vX.Y.Z` triggers the Windows release workflow. The tag must match the workspace version in `Cargo.toml` (currently `0.1.3`). The workflow publishes one self-contained setup `.exe` and its SHA-256 sidecar.
 
 ## Documentation
 

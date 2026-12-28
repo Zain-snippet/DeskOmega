@@ -3,13 +3,13 @@
 //! One user-facing Windows application that plays both UltraViewer roles:
 //!
 //! * **Host / "Allow Remote Access"** — runs `agent.exe` in the background,
-//!   shows this machine's connection ID (TLS certificate SHA-256 fingerprint),
-//!   endpoint and session passcode, exposes an `--allow-input` toggle and a
-//!   Disconnect / Revoke button that invalidates the passcode.
+//!   shows this machine's 6-character connection ID (derived from the TLS
+//!   certificate), endpoint and session passcode, exposes an `--allow-input`
+//!   toggle and a Disconnect / Revoke button that invalidates the passcode.
 //! * **Viewer / "Control Remote PC"** — connects to a remote agent by
-//!   spawning/managing `viewer.exe` with the target address, certificate pin
-//!   and passcode (the passcode is written to the child's stdin, never placed
-//!   on the command line or logged).
+//!   spawning/managing `viewer.exe` with the target address, connection ID
+//!   (or full certificate pin) and passcode (the passcode is written to the
+//!   child's stdin, never placed on the command line or logged).
 //!
 //! `viewer.exe`, `agent.exe` and `system_service.exe` remain separate managed
 //! child processes; DeskOmega.exe only orchestrates them. All child processes
@@ -150,17 +150,6 @@ fn random_bytes(buf: &mut [u8]) {
     }
 }
 
-#[cfg(windows)]
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    s
-}
-
 /// One-time session passcode shown in the host panel (copy + regenerate).
 /// Written only to the Argon2id-protected unattended profile (via the agent's
 /// stdin `--set-password` mode); never written to logs or passed as an
@@ -168,7 +157,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(windows)]
 fn session_passcode() -> String {
     const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    const LEN: usize = 12;
+    const LEN: usize = security::CONNECTION_CODE_LEN;
     let mut b = [0u8; LEN];
     random_bytes(&mut b);
     b.iter()
@@ -1289,14 +1278,7 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     st.viewer_addr_edit = create_edit(hwnd, rx, cy2, rw, 22, "", false, 0);
     cy2 += 34;
 
-    create_label(
-        hwnd,
-        rx,
-        cy2,
-        rw,
-        18,
-        "Their Connection ID (64-character fingerprint):",
-    );
+    create_label(hwnd, rx, cy2, rw, 18, "Their Connection ID (6 characters):");
     cy2 += 20;
     st.viewer_pin_edit = create_edit(hwnd, rx, cy2, rw, 22, "", false, 0);
     cy2 += 34;
@@ -1327,7 +1309,7 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     st.viewer_detail_edit = create_multiline_edit(hwnd, rx, cy2, rw, 120, "");
     set_edit_text(
         st.viewer_detail_edit,
-        "Enter the other PC's address, Connection ID and one-time passcode, then select Connect. The remote screen opens in its own window. Both PCs must be reachable on the same network or through a VPN.",
+        "Enter the other PC's address, 6-character Connection ID and one-time passcode, then select Connect. The remote screen opens in its own window. Both PCs must be reachable on the same network or through a VPN.",
     );
 
     // Reflect current status immediately.
@@ -1374,7 +1356,11 @@ fn collect_status_probe(
     } else {
         None
     };
-    let connection_id = if agent_alive { cert_pin_hex() } else { None };
+    let connection_id = if agent_alive {
+        cert_connection_id()
+    } else {
+        None
+    };
     let agent_exit_reason = if agent_pid.is_some() && !agent_alive {
         agent_log_path()
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -1560,29 +1546,32 @@ fn render_status(st: &mut AppState) {
 #[cfg(windows)]
 fn friendly_viewer_error(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
-    let hint = if lower.contains("certificate") || lower.contains("fingerprint") {
-        "Check that you entered the current Connection ID from the other PC."
+    let hint = if lower.contains("certificate")
+        || lower.contains("fingerprint")
+        || lower.contains("connection id")
+    {
+        "Check that you entered the other PC's current 6-character Connection ID."
     } else if lower.contains("password") || lower.contains("authentication") {
         "Check the one-time passcode and try again."
     } else if lower.contains("refused") || lower.contains("timed out") || lower.contains("connect")
     {
-        "Check the address and make sure both PCs can reach each other on the same network or VPN."
+        "Check the address, make sure both PCs are on the same network or VPN, and allow DeskOmega through Windows Firewall."
     } else {
         "Check the other PC's address and sharing status, then try again."
     };
     format!("Disconnected: {} {hint}", truncate_chars(error, 140))
 }
 
-/// SHA-256 fingerprint (hex) of the managed agent's exported TLS certificate,
-/// or None if the agent has not written it yet.
+/// 6-character Connection ID derived from the managed agent's exported TLS
+/// certificate, or None if the agent has not written it yet.
 #[cfg(windows)]
-fn cert_pin_hex() -> Option<String> {
+fn cert_connection_id() -> Option<String> {
     let bytes = std::fs::read(cert_path().ok()?).ok()?;
     if bytes.is_empty() {
         return None;
     }
     let digest = security::update::sha256_bytes(&bytes);
-    Some(hex_encode(&digest))
+    Some(security::connection_code(&digest))
 }
 
 // ---------------------------------------------------------------------------
@@ -1755,7 +1744,7 @@ fn spawn_viewer(hwnd: win32::HWND, addr: &str, pin_input: &str, passcode: &str) 
     if pin_input.is_empty() {
         fail(
             hwnd,
-            "host certificate file or SHA-256 fingerprint is required".into(),
+            "Enter the other PC's 6-character Connection ID.".into(),
         );
         return;
     }
@@ -1769,10 +1758,19 @@ fn spawn_viewer(hwnd: win32::HWND, addr: &str, pin_input: &str, passcode: &str) 
 
     let mut cmd = Command::new(exe);
     cmd.arg("--connect").arg(&addr);
-    if pin_input.len() == 64 && pin_input.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if let Some(code) = security::normalize_connection_code(&pin_input) {
+        cmd.arg("--connection-id").arg(code);
+    } else if pin_input.len() == 64 && pin_input.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // Full SHA-256 fingerprint remains accepted for advanced/manual use.
         cmd.arg("--fingerprint").arg(pin_input.to_ascii_lowercase());
-    } else {
+    } else if Path::new(&pin_input).is_file() {
         cmd.arg("--cert").arg(&pin_input);
+    } else {
+        fail(
+            hwnd,
+            "Connection ID must be 6 letters or numbers. Copy the current Connection ID from the other PC.".into(),
+        );
+        return;
     }
     // Keyboard/mouse are only sent when the agent-issued SessionGrant allows
     // them, so requesting control never bypasses the agent's permission gate.
@@ -1834,7 +1832,6 @@ unsafe extern "system" fn wndproc(
             SetTimer(hwnd, TIMER_ID_STATUS, STATUS_POLL_MS, None);
             // Keep sharing off until the user explicitly selects Start.
             with_state_mut(hwnd, refresh_status);
-            request_status_probe(hwnd);
             request_status_probe(hwnd);
             0
         }
@@ -1919,7 +1916,7 @@ unsafe extern "system" fn wndproc(
                     if let Some(cid) =
                         with_state(hwnd, |st| st.connection_id.lock().unwrap().clone())
                     {
-                        if cid.len() == 64 {
+                        if security::normalize_connection_code(&cid).is_some() {
                             copy_to_clipboard(hwnd, &cid);
                         }
                     }
@@ -2108,7 +2105,7 @@ fn run_smoke_test() {
 
     // 2. Generate a session passcode (never printed).
     let pass = session_passcode();
-    if pass.len() != 12 {
+    if pass.len() != security::CONNECTION_CODE_LEN {
         failures.push("session passcode has unexpected length".to_string());
     } else {
         println!("[smoke] generated session passcode ({} chars)", pass.len());
@@ -2231,10 +2228,11 @@ mod tests {
     #[test]
     fn session_passcode_uses_safe_alphabet_and_length() {
         let pass = session_passcode();
-        assert_eq!(pass.len(), 12);
+        assert_eq!(pass.len(), 6);
         assert!(pass
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+        assert!(security::normalize_connection_code(&pass).is_some());
         assert_ne!(pass, session_passcode());
     }
 

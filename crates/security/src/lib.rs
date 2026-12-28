@@ -4,6 +4,7 @@
 //! endpoint.
 
 pub mod auth;
+pub mod connection_code;
 pub mod error;
 pub mod grants;
 pub mod identity;
@@ -15,6 +16,9 @@ pub mod update;
 pub use auth::{
     create_client_proof, create_server_proof, random_nonce, verify_client_proof,
     verify_server_proof,
+};
+pub use connection_code::{
+    connection_code, connection_code_matches, normalize_connection_code, CONNECTION_CODE_LEN,
 };
 pub use error::{Capability, SecurityError};
 pub use grants::SessionGrant;

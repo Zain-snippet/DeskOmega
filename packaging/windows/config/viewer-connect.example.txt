@@ -3,6 +3,8 @@
 # trusted channel. Replace every placeholder before connecting.
 viewer.exe --connect <agent-ip>:4433 --cert <agent-certificate.der> --server-key <64-hex-agent-public-key>
 
+# The GUI displays a 6-character Connection ID; manual CLI use can instead pass
+# --connection-id <6-char-code>. Full --cert/--fingerprint pinning is stronger.
 # For first-time local development, the agent can write its certificate using
 # --cert-out <path>; verify its SHA-256 fingerprint independently before use.
 # Do not remove certificate/key pinning for convenience.
