@@ -4,7 +4,7 @@
 //! actually calls. Mirrors the raw-FFI style used by `crates/ipc`. Nothing
 //! here is security-relevant — it is purely windowing/process orchestration.
 
-#![allow(non_snake_case, dead_code)]
+#![allow(non_snake_case, dead_code, clippy::upper_case_acronyms)]
 
 pub type HWND = isize;
 pub type HINSTANCE = isize;

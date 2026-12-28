@@ -234,7 +234,7 @@ impl ProcessManager {
         let mut children = self.children.lock().unwrap();
         if let Some(pos) = children
             .iter()
-            .position(|slot| slot.as_ref().map_or(false, |c| c.id() == pid))
+            .position(|slot| slot.as_ref().is_some_and(|c| c.id() == pid))
         {
             if let Some(mut child) = children.get_mut(pos).and_then(|s| s.take()) {
                 let _ = child.kill();
@@ -698,31 +698,31 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
         hwnd,
         20,
         y_top,
-        panel_w as i32 + 10,
-        panel_h as i32,
+        panel_w + 10,
+        panel_h,
         "Allow Remote Access (Host)",
     );
     let mut cy = y_top + 30;
 
-    create_label(hwnd, 40, cy, panel_w as i32, 20, "Connection ID:");
+    create_label(hwnd, 40, cy, panel_w, 20, "Connection ID:");
     cy += 22;
-    st.host_id_edit = create_edit(hwnd, 40, cy, panel_w as i32 - 60, 24, "", true, 0);
+    st.host_id_edit = create_edit(hwnd, 40, cy, panel_w - 60, 24, "", true, 0);
     set_edit_text(st.host_id_edit, &st.connection_id);
     cy += 34;
 
-    create_label(hwnd, 40, cy, panel_w as i32, 20, "Endpoint (loopback):");
+    create_label(hwnd, 40, cy, panel_w, 20, "Endpoint (loopback):");
     cy += 22;
-    st.host_ep_edit = create_edit(hwnd, 40, cy, panel_w as i32 - 60, 24, "", true, 0);
-    set_edit_text(st.host_ep_edit, &*st.endpoint.lock().unwrap());
+    st.host_ep_edit = create_edit(hwnd, 40, cy, panel_w - 60, 24, "", true, 0);
+    set_edit_text(st.host_ep_edit, &st.endpoint.lock().unwrap());
     cy += 34;
 
-    create_label(hwnd, 40, cy, panel_w as i32, 20, "Session passcode:");
+    create_label(hwnd, 40, cy, panel_w, 20, "Session passcode:");
     cy += 22;
-    st.host_pass_edit = create_edit(hwnd, 40, cy, panel_w as i32 - 150, 24, "", true, 0);
-    set_edit_text(st.host_pass_edit, &*st.passcode.lock().unwrap());
+    st.host_pass_edit = create_edit(hwnd, 40, cy, panel_w - 150, 24, "", true, 0);
+    set_edit_text(st.host_pass_edit, &st.passcode.lock().unwrap());
     create_button(
         hwnd,
-        40 + panel_w as i32 - 130,
+        40 + panel_w - 130,
         cy,
         60,
         24,
@@ -731,7 +731,7 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     );
     create_button(
         hwnd,
-        40 + panel_w as i32 - 60,
+        40 + panel_w - 60,
         cy,
         50,
         24,
@@ -740,83 +740,68 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     );
     cy += 34;
 
-    create_label(hwnd, 40, cy, panel_w as i32, 20, "Agent status:");
+    create_label(hwnd, 40, cy, panel_w, 20, "Agent status:");
     cy += 22;
-    st.host_status_edit = create_edit(hwnd, 40, cy, panel_w as i32 - 120, 24, "", true, 0);
+    st.host_status_edit = create_edit(hwnd, 40, cy, panel_w - 120, 24, "", true, 0);
     set_edit_text(st.host_status_edit, HostStatus::Stopped.as_str());
     create_button(
         hwnd,
-        40 + panel_w as i32 - 100,
+        40 + panel_w - 100,
         cy,
         50,
         24,
         "Start",
         id::HOST_START,
     );
-    create_button(
-        hwnd,
-        40 + panel_w as i32 - 40,
-        cy,
-        50,
-        24,
-        "Stop",
-        id::HOST_STOP,
-    );
+    create_button(hwnd, 40 + panel_w - 40, cy, 50, 24, "Stop", id::HOST_STOP);
     cy += 34;
 
     create_checkbox(
         hwnd,
         40,
         cy,
-        panel_w as i32,
+        panel_w,
         24,
         "Allow live input (--allow-input)",
         id::HOST_ALLOW_INPUT,
     );
     cy += 34;
 
-    create_label(hwnd, 40, cy, panel_w as i32, 20, "Service support:");
+    create_label(hwnd, 40, cy, panel_w, 20, "Service support:");
     cy += 22;
-    st.host_svc_edit = create_edit(hwnd, 40, cy, panel_w as i32 - 60, 24, "", true, 0);
-    set_edit_text(st.host_svc_edit, &*st.service_status.lock().unwrap());
+    st.host_svc_edit = create_edit(hwnd, 40, cy, panel_w - 60, 24, "", true, 0);
+    set_edit_text(st.host_svc_edit, &st.service_status.lock().unwrap());
     cy += 40;
 
     create_button(
         hwnd,
         40,
         cy,
-        panel_w as i32 - 60,
+        panel_w - 60,
         32,
         "Disconnect / Revoke",
         id::HOST_STOP,
     );
 
     // ----- Right panel: Viewer / "Control Remote PC" -----
-    let x2 = 20 + panel_w as i32 + 20;
+    let x2 = 20 + panel_w + 20;
     create_group(
         hwnd,
         x2,
         y_top,
-        panel_w as i32 + 10,
-        panel_h as i32,
+        panel_w + 10,
+        panel_h,
         "Control Remote PC (Viewer)",
     );
     let mut cy2 = y_top + 30;
 
-    create_label(
-        hwnd,
-        x2 + 20,
-        cy2,
-        panel_w as i32,
-        20,
-        "Remote address (ip:port):",
-    );
+    create_label(hwnd, x2 + 20, cy2, panel_w, 20, "Remote address (ip:port):");
     cy2 += 22;
     st.viewer_addr_edit = create_edit(
         hwnd,
         x2 + 20,
         cy2,
-        panel_w as i32 - 60,
+        panel_w - 60,
         24,
         "127.0.0.1:4433",
         false,
@@ -824,28 +809,14 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     );
     cy2 += 34;
 
-    create_label(
-        hwnd,
-        x2 + 20,
-        cy2,
-        panel_w as i32,
-        20,
-        "Passcode / credentials:",
-    );
+    create_label(hwnd, x2 + 20, cy2, panel_w, 20, "Passcode / credentials:");
     cy2 += 22;
-    st.viewer_creds_edit = create_edit(hwnd, x2 + 20, cy2, panel_w as i32 - 60, 24, "", false, 0);
+    st.viewer_creds_edit = create_edit(hwnd, x2 + 20, cy2, panel_w - 60, 24, "", false, 0);
     cy2 += 34;
 
-    create_label(
-        hwnd,
-        x2 + 20,
-        cy2,
-        panel_w as i32,
-        20,
-        "Relay address (optional):",
-    );
+    create_label(hwnd, x2 + 20, cy2, panel_w, 20, "Relay address (optional):");
     cy2 += 22;
-    st.viewer_relay_edit = create_edit(hwnd, x2 + 20, cy2, panel_w as i32 - 60, 24, "", false, 0);
+    st.viewer_relay_edit = create_edit(hwnd, x2 + 20, cy2, panel_w - 60, 24, "", false, 0);
     cy2 += 34;
 
     create_button(hwnd, x2 + 20, cy2, 80, 32, "Connect", id::VIEWER_CONNECT);
@@ -860,10 +831,9 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     );
     cy2 += 44;
 
-    create_label(hwnd, x2 + 20, cy2, panel_w as i32, 20, "Connection state:");
+    create_label(hwnd, x2 + 20, cy2, panel_w, 20, "Connection state:");
     cy2 += 22;
-    st.viewer_state_edit =
-        create_edit(hwnd, x2 + 20, cy2, panel_w as i32 - 60, 24, "Idle", true, 0);
+    st.viewer_state_edit = create_edit(hwnd, x2 + 20, cy2, panel_w - 60, 24, "Idle", true, 0);
     set_edit_text(st.viewer_state_edit, ViewerStatus::Idle.as_str());
 }
 
@@ -882,7 +852,7 @@ fn refresh_status(st: &mut AppState) {
         .host_agent_pid
         .lock()
         .unwrap()
-        .map_or(false, |pid| st.proc.process_alive_by_pid(pid));
+        .is_some_and(|pid| st.proc.process_alive_by_pid(pid));
     let host_status = if !agent_alive {
         HostStatus::Stopped
     } else if agent_control_ok() {
@@ -897,7 +867,7 @@ fn refresh_status(st: &mut AppState) {
         .viewer_pid
         .lock()
         .unwrap()
-        .map_or(false, |pid| st.proc.process_alive_by_pid(pid));
+        .is_some_and(|pid| st.proc.process_alive_by_pid(pid));
     if viewer_alive {
         *st.viewer_status.lock().unwrap() = ViewerStatus::Connected;
         *st.host_status.lock().unwrap() = HostStatus::Connected;
@@ -1050,7 +1020,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_TIMER => {
             if wparam as u32 == TIMER_ID_STATUS {
-                let _ = with_state_mut(hwnd, |st| refresh_status(st));
+                let _ = with_state_mut(hwnd, refresh_status);
             }
             0
         }
