@@ -34,8 +34,8 @@ jobs:
         with:
           name: deskomega-windows-${{ github.sha }}
           path: |
-            dist/*.zip
-            dist/*.zip.sha256
+            dist/*.exe
+            dist/*.exe.sha256
           if-no-files-found: error
           retention-days: 30
 

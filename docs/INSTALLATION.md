@@ -1,96 +1,61 @@
 # Windows installation
 
-DeskOmega's published package is for **Windows x64**. The overlay's capture-exclusion behavior requires Windows 10 version 2004 / build 19041 or later. This is an experimental prototype; review the root [README](../README.md) and [Security policy](../SECURITY.md) before installation.
+DeskOmega is distributed as a single **Windows x64 setup executable**. The download contains the GUI, host agent, viewer, service helper, and reference configuration templates. During setup, helper executables are unpacked under `%ProgramFiles%\DeskOmega`; they are not separate downloads and are managed by the DeskOmega GUI. The app provides both **sharing this PC** and **connecting to another PC** from the same installation.
 
-## Download and verify
+DeskOmega remains an experimental prototype. Review the [README](../README.md) and [Security policy](../SECURITY.md) before installation. Windows 10 version 2004 / build 19041 or newer is required for capture-exclusion behavior.
 
-1. Download `DeskOmega-<version>-windows-x64.zip` and its matching `.zip.sha256` file from the [GitHub Releases](https://github.com/Zain-snippet/DeskOmega/releases) page.
-2. In PowerShell, change to the download directory and compare the archive hash with the sidecar:
+## Install
+
+1. Download `DeskOmega-Setup-<version>.exe` and the matching `.exe.sha256` sidecar from [GitHub Releases](https://github.com/Zain-snippet/DeskOmega/releases).
+2. Optionally verify the SHA-256 digest in PowerShell:
 
    ```powershell
-   $archive = (Resolve-Path '.\DeskOmega-0.1.1-windows-x64.zip').Path
-   $sidecar = "$archive.sha256"
-   $expected = ((Get-Content -Raw $sidecar).Trim() -split '\s+')[0].ToLowerInvariant()
-   $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
-   if ($actual -ne $expected) { throw 'SHA-256 mismatch; do not use this archive.' }
-   "SHA-256 verified: $actual"
+   $installer = (Resolve-Path '.\DeskOmega-Setup-0.1.2.exe').Path
+   $expected = ((Get-Content -Raw "$installer.sha256").Trim() -split '\s+')[0].ToLowerInvariant()
+   $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
+   if ($actual -ne $expected) { throw 'SHA-256 mismatch; do not run this installer.' }
    ```
 
-   Replace `0.1.1` with the version you downloaded. A matching hash checks file integrity against the sidecar, but is not a publisher signature: if the archive and sidecar are both replaced, this check alone cannot detect it.
-3. Extract the ZIP to a stable directory. The archive includes `deskomega.exe`, `agent.exe`, `viewer.exe`, `system_service.exe`, `Install-DeskOmega.ps1`, reference templates, and the Markdown guides.
+   Replace `0.1.2` with the downloaded version. A sidecar is an integrity check, not a publisher signature.
+3. Double-click the setup executable and approve the Windows administrator prompt. Setup installs the app and service, adds the host firewall rule, creates a Start Menu shortcut, and opens DeskOmega. No archive extraction or separate downloads are needed.
 
-## Install or upgrade the service
+The native setup is self-contained. For developer/package validation only, `DeskOmega-Setup-<version>.exe --extract-only [destination]` validates and extracts the embedded payload under the current user's temporary directory (or the optional destination) without installing anything.
 
-Installing or removing the machine service requires an elevated PowerShell window. From the extracted package directory:
+## Use the app
 
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-.\Install-DeskOmega.ps1 -Action Install
-```
+The main window contains both workflows:
 
-The defaults configure `DeskOmegaSystemService` for automatic startup and restart recovery. To customize them:
+- **Allow someone to control this PC:** Start sharing, then provide the other person this PC's address, Connection ID, and one-time passcode. The address uses this PC's active LAN IPv4 route and UDP port 4433. Enable **Allow live input** only when keyboard and mouse control are intended. **Disconnect / Revoke** ends sharing and invalidates the session passcode.
+- **Control another PC:** enter that PC's address, Connection ID, and passcode, then select **Connect**. The remote screen opens in a separate viewer window. Use **Disconnect** to end the connection.
 
-```powershell
-.\Install-DeskOmega.ps1 -Action Install -StartupType demand -Recovery none
-```
+Both machines need to be reachable over the same LAN or a configured VPN. Direct connections across the public internet/NAT are not provided automatically; do not expose the port to untrusted networks. The agent uses certificate pinning, and the passcode is sent to its viewer child over stdin—not on a command line or in logs.
 
-The installer copies the four executables (`deskomega.exe`, `agent.exe`, `viewer.exe`, `system_service.exe`) to `%ProgramFiles%\DeskOmega`, and configuration reference templates and service audit output to `%ProgramData%\DeskOmega`. It restricts the ProgramData tree to SYSTEM and Administrators, preserves existing templates during upgrades, stops/restarts an already running service around binary replacement, and closes a running `DeskOmega.exe` before replacing its binaries. Pass `-Launch` to start `DeskOmega.exe` from the installed location after installation.
+The Windows service is for machine-level registration/control coordination; it does not launch an interactive host by itself. Start the GUI in the signed-in user's session. The GUI manages its host and viewer child processes, and closing the app ends those sessions.
 
-**The service is not the interactive agent.** It provides machine-level registration/control coordination. For normal use, start the installed app in the intended logged-in user's session:
+## Upgrade and uninstall
 
-```powershell
-& "$env:ProgramFiles\DeskOmega\deskomega.exe"
-```
+Run a newer setup executable and approve elevation to upgrade. Existing reference templates and per-user settings are preserved. Close DeskOmega before upgrading if setup reports that an application file is in use.
 
-DeskOmega.exe is the user-facing host/viewer window. It runs and supervises `agent.exe`, `viewer.exe`, and `system_service.exe` as managed child processes (all children are terminated when DeskOmega.exe exits):
-
-- **Host panel** — press Start to launch `agent.exe` with a fresh per-session passcode (stored as an Argon2id/DPAPI profile under `%LOCALAPPDATA%\DeskOmega\deskomega-session.bin`) and a pinned TLS certificate exported to `%LOCALAPPDATA%\DeskOmega\deskomega-host.der`. The panel shows the Connection ID (certificate SHA-256 fingerprint), endpoint, and Session passcode to share with the remote viewer, plus an `Allow live input` toggle. `Disconnect / Revoke` ends the session, stops the agent, and deletes the passcode profile and certificate.
-- **Viewer panel** — enter the remote address, the host's certificate file or fingerprint, and its session passcode, then press Connect. DeskOmega starts `viewer.exe --connect ... --control --password-stdin` (the passcode goes over stdin, never the command line) and shows the remote screen in the viewer's separate overlay window.
-
-You can also run `agent.exe` and `viewer.exe` directly from a terminal, following [Configuration](CONFIGURATION.md). The sample templates are documentation only; the applications do not parse them automatically.
-
-To perform an upgrade, extract the new package and run its installer against the existing installation. The installer stops a running DeskOmega.exe first (which also terminates its child agent/viewer); configuration templates and per-user identity/pairing data are preserved. Back up identity and pairing data before replacing a machine or Windows user profile.
-
-## Uninstall
-
-In an elevated PowerShell window, from the extracted package directory:
-
-```powershell
-.\Install-DeskOmega.ps1 -Action Uninstall
-```
-
-This stops/removes the service, closes a running `DeskOmega.exe`, and removes the four installed executables. By default, it retains `%ProgramData%\DeskOmega` configuration and logs and does not remove per-user identity/pairing state under `%LOCALAPPDATA%\DeskOmega`.
-
-To permanently delete the ProgramData configuration and service logs too, explicitly request the destructive purge:
-
-```powershell
-.\Install-DeskOmega.ps1 -Action Uninstall -PurgeData
-```
-
-Review and back up anything needed before using `-PurgeData`. Per-user data is still retained and must be removed separately if desired.
-
-## Run without installing the service
-
-For local development or evaluation, extract the ZIP and run the agent and viewer directly. The service is optional for standalone agent operation (`--no-service`); no administrator installation is necessary just to run those binaries. Keep the default loopback listener unless you have reviewed the exposure and firewall consequences.
-
-```powershell
-.\deskomega.exe --smoke    # verify the package's sibling binaries and passcode/process plumbing
-.\deskomega.exe            # GUI: host + viewer panels
-.\agent.exe --help
-.\viewer.exe --help
-.\system_service.exe --help
-```
-
-Follow the paired loopback walkthrough in [Configuration](CONFIGURATION.md). Do not use `--allow-unpaired` outside isolated development tests.
+To uninstall, open **Settings → Apps → Installed apps → DeskOmega → Uninstall**. The uninstaller stops and removes the service and firewall rule, removes the application files and Start Menu shortcut, and preserves per-user identity/settings and machine service data/logs. Per-user session profiles and certificates are invalidated when DeskOmega exits cleanly; do not delete data manually unless you have backed up anything you need.
 
 ## Troubleshooting
 
-- **Installer says Administrator is required:** open PowerShell using **Run as administrator**. Running the interactive agent/viewer/DeskOmega normally does not require elevation.
-- **DeskOmega reports `sibling binary not found: agent.exe` (or `viewer.exe`):** all four executables must sit in the same directory. Copy the complete extracted package or reinstall; running a lone `deskomega.exe` from elsewhere cannot find its children.
-- **DeskOmega reports "another agent is already running in this Windows session":** an `agent.exe` is already listening in this logon session (for example started manually). Stop it before pressing Start in DeskOmega.
-- **DeskOmega viewer says `Disconnected: ...`:** the detail box shows the viewer's own error (for example certificate pin mismatch, wrong passcode, or connection refused). The agent generates a new TLS certificate each time it starts, so copy the current Connection ID (or re-copy the exported `.der` file) after every Start/Regenerate.
-- **Viewer certificate mismatch:** confirm you are using the DER certificate or fingerprint from the currently running agent. The agent creates a new ephemeral TLS certificate on each start; re-export and distribute the new pin after restarting it. Never bypass pin verification.
-- **Viewer rejected as unpaired:** print the viewer identity with `viewer.exe --show-identity` and add that public key using `agent.exe --pair <64-hex-public-key>`. Check that both commands run as the same Windows account that will run the agent.
-- **Connection fails:** confirm the agent is running and listening on the address/port used by the viewer. The default is loopback only, so it is not reachable from another machine. For other interfaces, review Windows Firewall and network access explicitly.
-- **Service reports running but no agent is listed:** start the agent in the logged-in user's session. The service does not spawn it at user logon.
-- **Do not find the config file in use:** the installed `.example.txt` files are reference templates, not automatically loaded runtime configuration.
+- **Windows asks for administrator approval:** the setup installs a machine-wide app and Windows service. Approve the prompt only if the installer came from the expected DeskOmega release.
+- **The other PC cannot connect:** confirm the displayed address, port 4433, the current Connection ID and passcode, and that both computers are reachable on the same LAN/VPN. The firewall rule is limited to Private and Domain profiles; Public-network exposure is intentionally not enabled.
+- **Connection ID changed:** the agent uses a fresh ephemeral certificate when it starts. Share the currently displayed Connection ID each time a new sharing session starts.
+- **Wrong passcode or certificate:** re-enter the host's current one-time passcode and Connection ID. Never bypass certificate pinning.
+- **Viewer shows Disconnected:** read the status detail in the GUI; it reports the connection error and suggests checking reachability, authentication, and current host details.
+
+## Build the installer from source
+
+On Windows with Rust stable, run:
+
+```powershell
+cargo fmt --all -- --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --workspace --release
+./packaging/windows/Build-Release.ps1 -OutputDirectory "$PWD\dist"
+```
+
+The packaging script produces only `DeskOmega-Setup-<version>.exe` and its `.sha256` sidecar in `dist/`.

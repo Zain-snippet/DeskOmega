@@ -15,7 +15,7 @@ DeskOmega is an experimental prototype. It has **not** had an independent securi
 ## Trust boundaries and warnings
 
 - **TLS certificate is ephemeral per agent start:** The agent generates a fresh self-signed certificate each time it starts. Re-export and redistribute the new fingerprint/DER after every restart. Pinning an old certificate will fail.
-- **Checksums are not signatures:** The `.zip.sha256` sidecar detects accidental corruption. It does not authenticate the publisher independently of GitHub. If both archive and sidecar are replaced, a hash match proves nothing about provenance.
+- **Checksums are not signatures:** The setup `.exe.sha256` sidecar detects accidental corruption. It does not authenticate the publisher independently of GitHub. If both installer and sidecar are replaced, a hash match proves nothing about provenance.
 - **`--allow-unpaired` is insecure:** It accepts any viewer without password authentication. Use only for isolated development loops, never on networks you do not trust.
 - **Input injection changes the desktop:** `--allow-input` combined with a live grant routes keyboard/mouse input through Win32 `SendInput`. Do not enable it unless an authenticated, paired viewer is deliberately granted control.
 - **No printer driver:** The virtual-printer feature spools verified PrintJob redirections to a directory. It is not a Windows printer driver and does not install spooler components.
@@ -23,14 +23,13 @@ DeskOmega is an experimental prototype. It has **not** had an independent securi
 
 ## Recommended safe use
 
-1. Download from the [GitHub Releases](https://github.com/Zain-snippet/DeskOmega/releases) page.
-2. Verify the ZIP against its `.zip.sha256` sidecar before extracting.
-3. Run the agent loopback-only (`127.0.0.1:4433`) unless you have reviewed exposure.
-4. Pair the viewer identity (`agent.exe --pair <viewer-public-key>`) or configure an unattended profile (`agent.exe --set-password`).
-5. Do not pass `--allow-unpaired` outside isolated development.
-6. Keep `--allow-input` off unless you are actively testing a paired session.
-7. Back up `%LOCALAPPDATA%\DeskOmega` identity/pairing state if session continuity matters.
-8. Use `-PurgeData` only after backing up anything you need from `%ProgramData%\DeskOmega`.
+1. Download the single setup `.exe` from the [GitHub Releases](https://github.com/Zain-snippet/DeskOmega/releases) page and verify its `.exe.sha256` sidecar.
+2. Review and approve the Windows administrator prompt only for a trusted release; setup installs a machine-wide app and service.
+3. Keep active sharing restricted to trusted LAN/VPN peers. While sharing is on, the GUI listener binds UDP 4433 on available interfaces; the installer firewall rule is limited to Private and Domain profiles. Do not add a Public-profile or Internet-facing rule.
+4. Share the current Connection ID and one-time passcode through a trusted channel. The certificate is ephemeral and changes after the agent restarts.
+5. Enable keyboard/mouse input only when the remote person is expected to control the desktop. Input remains capability-grant gated.
+6. Never use `--allow-unpaired` outside isolated development.
+7. Back up `%LOCALAPPDATA%\DeskOmega` identity/pairing state if session continuity matters. Uninstall intentionally preserves per-user and machine service data.
 
 ## Vulnerability reporting
 

@@ -1,4 +1,4 @@
-# SCM configuration managed by Install-DeskOmega.ps1:
+# SCM configuration installed by DeskOmega Setup:
 #   --startup-type auto|demand|disabled
 #   --recovery restart|none
 # Defaults: auto start; restart after failures at 5s, 15s, and 60s (reset 24h).

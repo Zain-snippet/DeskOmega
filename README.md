@@ -8,25 +8,25 @@ DeskOmega is an independent Rust implementation; it is not affiliated with or co
 
 - A Windows x64 agent and viewer using QUIC, certificate pinning, Ed25519 device identities, pairing or optional unattended-password authentication, and capability-scoped session grants.
 - A Windows service component for machine-level agent registration and control-pipe coordination.
-- `DeskOmega.exe` — a unified Windows shell with Host (Allow Remote Access) and Viewer (Control Remote PC) panels that runs and supervises `agent.exe`, `viewer.exe`, and `system_service.exe` as child processes.
+- `DeskOmega.exe` — one unified host/viewer GUI that lets a user share their PC or connect to another PC from the same installation.
+- A self-contained Windows setup executable embeds the GUI, host agent, viewer, service helper, and reference templates. Users download one `.exe`; setup installs the helper binaries inside `%ProgramFiles%\DeskOmega`.
 - Protocol, IPC, capture/codec, input, audio, clipboard, file-transfer, chat, tunnel, relay, and printer-spool components, with unit/integration tests and fuzz targets.
-- A Windows release ZIP containing `deskomega.exe`, `agent.exe`, `viewer.exe`, `system_service.exe`, the installer, reference configuration templates, checksums, and the installation/configuration/security guides.
 
-The current release is **Windows x64 only**. The viewer/agent applications run in the interactive user session; installing the service does not itself launch an agent in that session. Launch the installed `DeskOmega.exe` (or run `agent.exe` and `viewer.exe` directly) in the intended logged-in user's session. The remote screen is displayed in the viewer's own overlay window, not embedded in the DeskOmega shell. See [Installation](docs/INSTALLATION.md) and [Configuration](docs/CONFIGURATION.md).
+The current build is **Windows x64 only**. The one-file setup installs DeskOmega and its helper components; the GUI runs in the interactive user's session and provides both host and viewer workflows. The remote screen is displayed in the viewer's own overlay window. See [Installation](docs/INSTALLATION.md) and [Configuration](docs/CONFIGURATION.md).
 
 ## Important limitations
 
 - This is an early-stage prototype. It has not had an independent security audit, code signing, or broad hardware/network deployment testing. Do not use it for unattended production access or expose it to untrusted networks.
-- The default agent listener is loopback-only (`127.0.0.1:4433`). Binding to another interface requires a deliberate firewall and network review.
+- When the user explicitly starts sharing, the GUI host listens on UDP port 4433 and reports its LAN IPv4 address. The installer permits `agent.exe` on Private and Domain firewall profiles only; do not expose the port to untrusted networks.
 - The agent requires a paired viewer or configured unattended-password profile by default. Input injection is off by default; the input sink is a dry-run logger unless explicitly enabled. Optional capabilities (audio, clipboard, file transfer, tunnel, and chat) are opt-in.
-- TLS certificate pinning and an agent Ed25519 key provide peer authentication only when the expected certificate/fingerprint and key are obtained over a trusted, independent channel. A checksum downloaded beside an archive is not a digital signature.
+- TLS certificate pinning and an agent Ed25519 key provide peer authentication only when the expected certificate/fingerprint and key are obtained over a trusted, independent channel. A checksum downloaded beside the installer is not a digital signature.
 - Two-machine, cross-network/NAT, and production service-recovery behavior have not been validated. The virtual-printer feature is spool-file redirection, not a Windows printer driver.
 
 Read [Security](SECURITY.md) before enabling input, unattended access, or optional capabilities.
 
 ## Get the release
 
-For the versioned Windows package, use the [GitHub Releases](https://github.com/Zain-snippet/DeskOmega/releases) page. Verify the downloaded ZIP against its `.sha256` sidecar before extracting. The sidecar detects accidental corruption; it does not authenticate the publisher independently of GitHub. Installation is an administrator-level operation; see [Installation](docs/INSTALLATION.md).
+For the versioned Windows installer, use the [GitHub Releases](https://github.com/Zain-snippet/DeskOmega/releases) page. Download the single `DeskOmega-Setup-<version>.exe` and optionally verify it against its `.exe.sha256` sidecar. The sidecar detects accidental corruption; it does not authenticate the publisher independently of GitHub. Setup requests administrator approval for machine-wide installation; see [Installation](docs/INSTALLATION.md).
 
 ## Build and test from source
 
@@ -45,7 +45,7 @@ The Windows package can be assembled with:
 ./packaging/windows/Build-Release.ps1 -OutputDirectory "$PWD\dist"
 ```
 
-A tag `vX.Y.Z` triggers the Windows release workflow. The tag must match the workspace version in `Cargo.toml` (currently `0.1.1`).
+A tag `vX.Y.Z` triggers the Windows release workflow. The tag must match the workspace version in `Cargo.toml` (currently `0.1.2`). The workflow publishes one self-contained setup `.exe` and its SHA-256 sidecar.
 
 ## Documentation
 

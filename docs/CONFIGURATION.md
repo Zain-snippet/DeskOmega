@@ -6,7 +6,7 @@ DeskOmega's interactive applications use **command-line arguments**, not automat
 
 - `agent.exe` — QUIC endpoint that accepts viewer connections, enforces pairing/password and capability grants, and hosts the session control pipe.
 - `viewer.exe` — Win32 overlay host and remote-control client. Runs the stealth overlay (`--connect`) or hosts global hotkeys alone.
-- `system_service.exe` — Machine-level SCM service skeleton for agent registration and control-pipe coordination. Installed with `Install-DeskOmega.ps1 --install`.
+- `system_service.exe` — Machine-level SCM service skeleton for agent registration and control-pipe coordination. Installed by the single-file Windows setup executable.
 - `deskomega.exe` — Unified single-app shell (Host + Viewer panels) that runs and supervises `agent.exe`, `viewer.exe`, and `system_service.exe` as managed child processes. See [DeskOmega.exe host/viewer flow](#deskomegaexe-hostviewer-flow) below.
 
 Each app supports `--help` and `--version`.
@@ -33,7 +33,7 @@ agent --unattended-status [--unattended <profile-file>]
 agent --verify-update <manifest> --artifact-dir <dir> --publisher <64-hex key>
 ```
 
-- Default listener: `127.0.0.1:4433` (loopback only). Do not change unless you have reviewed exposure and firewall rules.
+- The GUI host listens on `0.0.0.0:4433` so another LAN/VPN-connected PC can reach it. The GUI displays the active LAN IPv4 address to share. Setup permits inbound UDP 4433 for `agent.exe` on Private and Domain firewall profiles only; do not expose this port to untrusted networks.
 - Input injection: disabled by default. `--allow-input` routes authorized keyboard/mouse input through Win32 `SendInput`, gated by a live `SessionGrant`. `--dry-run-input` keeps the logger while still granting permission.
 - Capabilities (`--allow-audio`, `--allow-clipboard`, `--allow-file-transfer`, `--allow-tunnel`, `--allow-chat`) are opt-in and never implied by `--allow-input`.
 - Pairing: print the viewer identity with `viewer.exe --show-identity`, then add its public key with `agent.exe --pair <64-hex>`. Pairing keys are public and stored in `pairings.txt`.
@@ -65,7 +65,7 @@ viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)
 
 `deskomega.exe` is the user-facing GUI. It never bypasses the security crates; it orchestrates the same binaries and pipes documented above:
 
-- **Host panel (Allow Remote Access):** pressing **Start** generates (or reuses) a 12-character session passcode, writes it to the agent's Argon2id/DPAPI profile (`%LOCALAPPDATA%\DeskOmega\deskomega-session.bin`) by running `agent.exe --set-password --unattended <profile> --allow-input` with the passcode on stdin, and starts `agent.exe --listen 127.0.0.1:4433 --unattended <profile> --cert-out %LOCALAPPDATA%\DeskOmega\deskomega-host.der [--allow-input]`.
+- **Host panel (Allow Remote Access):** pressing **Start** generates (or reuses) a 12-character session passcode, writes it to the agent's Argon2id/DPAPI profile (`%LOCALAPPDATA%\DeskOmega\deskomega-session.bin`) by running `agent.exe --set-password --unattended <profile> --allow-input` with the passcode on stdin, and starts `agent.exe --listen 0.0.0.0:4433 --unattended <profile> --cert-out %LOCALAPPDATA%\DeskOmega\deskomega-host.der [--allow-input]`.
 - **Connection ID:** the SHA-256 fingerprint of the exported TLS certificate (`deskomega-host.der`). Copy it (or the `.der` file) together with the Session passcode and endpoint to the remote viewer. The certificate is regenerated every time the agent starts, so the Connection ID changes after Start/Regenerate.
 - **Host status:** `Stopped` (no agent), `Starting` (agent process alive, control pipe not yet answering), `Ready` (control pipe answers `status` with zero active sessions), `Connected` (at least one authenticated session), `Error` (with details shown below the buttons). The agent's control pipe (`ping`/`status`/`revoke`) is plain text over the ACL'd session pipe, not the service wire protocol.
 - **Allow live input:** restarts a running agent with or without `--allow-input`. The agent only grants keyboard/mouse capabilities when this is on, and the viewer only sends input when the agent-issued `SessionGrant` permits it.
@@ -76,7 +76,7 @@ viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)
 ## service-policy example
 
 ```
-# SCM configuration managed by Install-DeskOmega.ps1:
+# SCM configuration installed by DeskOmega Setup:
 #   --startup-type auto|demand|disabled
 #   --recovery restart|none
 # Defaults: auto start; restart after failures at 5s, 15s, and 60s (reset 24h).
@@ -86,7 +86,7 @@ viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)
 
 ## Example single-machine evaluation
 
-All commands run on the same Windows desktop; loopback addresses make them reachable only locally.
+This manual example runs both programs on one Windows desktop using loopback. The GUI host instead listens on LAN interfaces for a second PC.
 
 1. Start the agent:
    ```powershell
@@ -112,12 +112,4 @@ The virtual-printer feature spools verified `PrintJob` redirections to a directo
 
 ## Release packaging notes
 
-The release ZIP ships:
-- `deskomega.exe`, `agent.exe`, `viewer.exe`, `system_service.exe` built in release mode
-- `Install-DeskOmega.ps1` with `-Action Install | Uninstall`, `-PurgeData`, and `-Launch`
-- `config/*.example.txt` reference templates
-- `SHA256SUMS.txt` binary checksum manifest
-- `README.md`, `docs/INSTALLATION.md`, `docs/CONFIGURATION.md`, `docs/SECURITY.md`
-- `.zip.sha256` archive digest sidecar
-
-Do not distribute private identity keys, pairing state, unattended verifier material, passwords, or environment-specific certificates with the release ZIP.
+The release download is a single `DeskOmega-Setup-<version>.exe` plus its `.exe.sha256` sidecar. The setup embeds the release binaries and configuration reference templates; it does not embed private identity keys, pairing state, unattended verifier material, passwords, or environment-specific certificates.

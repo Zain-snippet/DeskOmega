@@ -24,6 +24,7 @@ members = [
     "apps/system_service",
     "apps/privileged_helper",
     "apps/deskomega",
+    "apps/setup",
     "tests/protocol_roundtrip",
     "tests/networking_loopback",
     "tests/overlay_smoke",
@@ -32,7 +33,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

@@ -50,7 +50,9 @@ const APP_TITLE: &str = "DeskOmega";
 #[cfg(windows)]
 const TIMER_ID_STATUS: u32 = 1;
 #[cfg(windows)]
-const STATUS_POLL_MS: u32 = 2000;
+const STATUS_POLL_MS: u32 = 1500;
+#[cfg(windows)]
+const WM_APP_STATUS: u32 = WM_APP + 1;
 
 #[cfg(windows)]
 mod id {
@@ -60,7 +62,8 @@ mod id {
     pub const HOST_COPY_PASSCODE: u32 = 103;
     pub const HOST_REGEN: u32 = 104;
     pub const HOST_COPY_ID: u32 = 105;
-    pub const HOST_REVOKE: u32 = 106;
+    pub const HOST_COPY_ADDR: u32 = 106;
+    pub const HOST_REVOKE: u32 = 107;
     pub const VIEWER_CONNECT: u32 = 200;
     pub const VIEWER_DISCONNECT: u32 = 201;
 }
@@ -68,9 +71,13 @@ mod id {
 #[cfg(windows)]
 use std::mem;
 #[cfg(windows)]
+use std::net::{Ipv4Addr, UdpSocket};
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::sync::{Arc, Mutex};
 #[cfg(windows)]
@@ -90,8 +97,8 @@ use security::{Capability, SessionGrant};
 #[cfg(windows)]
 use win32::{
     to_wide, AssignProcessToJobObject, CloseClipboard, CloseHandle, CreateJobObjectW,
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EmptyClipboard, EnumWindows, GetClassNameW,
-    GetExitCodeProcess, GetLastError, GetMessageW, GetModuleHandleW, GetStockObject,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EmptyClipboard, EnableWindow, EnumWindows,
+    GetClassNameW, GetExitCodeProcess, GetLastError, GetMessageW, GetModuleHandleW, GetStockObject,
     GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, GlobalAlloc, GlobalLock,
     GlobalUnlock, KillTimer, LoadCursorW, MessageBoxW, OpenClipboard, OpenProcess, PostMessageW,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetBkMode, SetClipboardData,
@@ -100,9 +107,9 @@ use win32::{
     CW_USEDEFAULT, ES_LEFT, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GMEM_MOVEABLE, GWLP_USERDATA,
     IDC_ARROW, JOB_OBJECT_BASIC_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     MB_ICONERROR, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SS_LEFT, STILL_ACTIVE,
-    SWP_NOACTIVATE, SWP_NOZORDER, TRANSPARENT, WHITE_BRUSH, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETTEXT, WM_TIMER, WS_BORDER, WS_CHILD,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SWP_NOACTIVATE, SWP_NOZORDER, TRANSPARENT, WHITE_BRUSH, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETTEXT, WM_TIMER, WS_BORDER,
+    WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 /// Window class registered by `viewer.exe` for its overlay window.
@@ -110,7 +117,9 @@ use win32::{
 const VIEWER_OVERLAY_CLASS: &str = "DeskOmegaViewerOverlayWindow";
 
 #[cfg(windows)]
-const AGENT_LISTEN: &str = "127.0.0.1:4433";
+const AGENT_LISTEN: &str = "0.0.0.0:4433";
+#[cfg(windows)]
+const AGENT_PORT: u16 = 4433;
 #[cfg(windows)]
 const AGENT_CONTROL_SUFFIX: &str = "control";
 #[cfg(windows)]
@@ -219,6 +228,66 @@ fn cert_path() -> Result<PathBuf, String> {
 #[cfg(windows)]
 fn agent_log_path() -> Option<PathBuf> {
     data_dir().ok().map(|d| d.join("deskomega-agent.log"))
+}
+
+/// Show the LAN address selected by Windows' primary IPv4 route. The UDP
+/// connect only asks the OS for route selection; it sends no packet.
+#[cfg(windows)]
+fn host_address_text() -> String {
+    let address = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|socket| {
+            socket.connect((Ipv4Addr::new(8, 8, 8, 8), 80))?;
+            socket.local_addr()
+        })
+        .ok()
+        .and_then(|address| match address.ip() {
+            std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+            _ => None,
+        })
+        .or_else(ip_table_ipv4);
+    match address {
+        Some(ip) => format!("{ip}:{AGENT_PORT}"),
+        None => "No network connection".to_string(),
+    }
+}
+
+/// Fallback for LANs without a default Internet route: enumerate the local
+/// IPv4 interfaces and skip loopback, link-local, multicast, and unspecified
+/// addresses.
+#[cfg(windows)]
+fn ip_table_ipv4() -> Option<Ipv4Addr> {
+    unsafe {
+        let mut size = 0u32;
+        if win32::GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) != 122 || size < 4 {
+            return None;
+        }
+        let mut bytes = vec![0u8; size as usize];
+        if win32::GetIpAddrTable(bytes.as_mut_ptr() as *mut win32::c_void, &mut size, 0) != 0 {
+            return None;
+        }
+        let count = u32::from_ne_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
+        if bytes.len() < 4 + count.saturating_mul(24) {
+            return None;
+        }
+        for row in 0..count {
+            let offset = 4 + row * 24;
+            let ip = Ipv4Addr::new(
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            );
+            if !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && ip != Ipv4Addr::BROADCAST
+            {
+                return Some(ip);
+            }
+        }
+    }
+    None
 }
 
 /// Run a short-lived command with `input` on stdin and capture its output.
@@ -759,7 +828,7 @@ impl ViewerStatus {
 
 /// What the viewer's stderr stream has told us about the current session.
 #[cfg(windows)]
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ViewerProbe {
     connected: bool,
     last_error: Option<String>,
@@ -788,6 +857,7 @@ struct AppState {
     viewer_target: Mutex<String>,
     viewer_error: Mutex<Option<String>>,
     viewer_probe: Arc<Mutex<ViewerProbe>>,
+    poll_in_flight: Arc<AtomicBool>,
     // Control window handles (owned by the main window).
     main_hwnd: win32::HWND,
     host_id_edit: win32::HWND,
@@ -801,6 +871,7 @@ struct AppState {
     viewer_creds_edit: win32::HWND,
     viewer_state_edit: win32::HWND,
     viewer_detail_edit: win32::HWND,
+    viewer_disconnect_button: win32::HWND,
 }
 
 #[cfg(windows)]
@@ -809,9 +880,9 @@ impl AppState {
         Ok(Self {
             proc: ProcessManager::new()?,
             host_owned: false,
-            connection_id: Mutex::new("Not running".to_string()),
+            connection_id: Mutex::new("Not sharing yet".to_string()),
             passcode: Mutex::new(session_passcode()),
-            endpoint: Mutex::new(AGENT_LISTEN.to_string()),
+            endpoint: Mutex::new(host_address_text()),
             host_agent_pid: Mutex::new(None),
             host_status: Mutex::new(HostStatus::Stopped),
             host_error: Mutex::new(None),
@@ -822,6 +893,7 @@ impl AppState {
             viewer_target: Mutex::new(String::new()),
             viewer_error: Mutex::new(None),
             viewer_probe: Arc::new(Mutex::new(ViewerProbe::default())),
+            poll_in_flight: Arc::new(AtomicBool::new(false)),
             main_hwnd,
             host_id_edit: 0,
             host_ep_edit: 0,
@@ -834,6 +906,7 @@ impl AppState {
             viewer_creds_edit: 0,
             viewer_state_edit: 0,
             viewer_detail_edit: 0,
+            viewer_disconnect_button: 0,
         })
     }
 }
@@ -1116,20 +1189,35 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     let lw = panel_w - 20;
     let mut cy = y_top + 30;
 
-    create_label(hwnd, lx, cy, lw, 18, "Connection ID (TLS cert SHA-256):");
+    create_label(
+        hwnd,
+        lx,
+        cy,
+        lw,
+        18,
+        "Connection ID (share this with the other person):",
+    );
     cy += 20;
     st.host_id_edit = create_edit(hwnd, lx, cy, lw - 70, 22, "", true, 0);
     set_edit_text(st.host_id_edit, &st.connection_id.lock().unwrap());
     create_button(hwnd, lx + lw - 64, cy, 64, 22, "Copy", id::HOST_COPY_ID);
     cy += 34;
 
-    create_label(hwnd, lx, cy, lw, 18, "Endpoint (loopback):");
+    create_label(
+        hwnd,
+        lx,
+        cy,
+        lw,
+        18,
+        "This PC's address (share with the other person):",
+    );
     cy += 20;
-    st.host_ep_edit = create_edit(hwnd, lx, cy, lw, 22, "", true, 0);
+    st.host_ep_edit = create_edit(hwnd, lx, cy, lw - 70, 22, "", true, 0);
     set_edit_text(st.host_ep_edit, &st.endpoint.lock().unwrap());
+    create_button(hwnd, lx + lw - 64, cy, 64, 22, "Copy", id::HOST_COPY_ADDR);
     cy += 34;
 
-    create_label(hwnd, lx, cy, lw, 18, "Session passcode:");
+    create_label(hwnd, lx, cy, lw, 18, "One-time passcode:");
     cy += 20;
     st.host_pass_edit = create_edit(hwnd, lx, cy, lw - 164, 22, "", true, 0);
     set_edit_text(st.host_pass_edit, &st.passcode.lock().unwrap());
@@ -1145,7 +1233,7 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     create_button(hwnd, lx + lw - 90, cy, 90, 22, "Regenerate", id::HOST_REGEN);
     cy += 34;
 
-    create_label(hwnd, lx, cy, lw, 18, "Agent status:");
+    create_label(hwnd, lx, cy, lw, 18, "Sharing status:");
     cy += 20;
     st.host_status_edit = create_edit(hwnd, lx, cy, lw - 144, 22, "", true, 0);
     set_edit_text(st.host_status_edit, HostStatus::Stopped.as_str());
@@ -1159,12 +1247,12 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
         cy,
         lw,
         22,
-        "Allow live input (--allow-input)",
+        "Allow the other person to use keyboard and mouse",
         id::HOST_ALLOW_INPUT,
     );
     cy += 30;
 
-    create_label(hwnd, lx, cy, lw, 18, "Service support:");
+    create_label(hwnd, lx, cy, lw, 18, "Background service:");
     cy += 20;
     st.host_svc_edit = create_edit(hwnd, lx, cy, lw, 22, "", true, 0);
     set_edit_text(st.host_svc_edit, &st.service_status.lock().unwrap());
@@ -1189,9 +1277,16 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     let rw = panel_w - 20;
     let mut cy2 = y_top + 30;
 
-    create_label(hwnd, rx, cy2, rw, 18, "Remote address (ip:port):");
+    create_label(
+        hwnd,
+        rx,
+        cy2,
+        rw,
+        18,
+        "Other PC's address (for example 192.168.1.25:4433):",
+    );
     cy2 += 20;
-    st.viewer_addr_edit = create_edit(hwnd, rx, cy2, rw, 22, "127.0.0.1:4433", false, 0);
+    st.viewer_addr_edit = create_edit(hwnd, rx, cy2, rw, 22, "", false, 0);
     cy2 += 34;
 
     create_label(
@@ -1200,26 +1295,19 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
         cy2,
         rw,
         18,
-        "Host certificate (.der file) or SHA-256 fingerprint:",
+        "Their Connection ID (64-character fingerprint):",
     );
     cy2 += 20;
     st.viewer_pin_edit = create_edit(hwnd, rx, cy2, rw, 22, "", false, 0);
     cy2 += 34;
 
-    create_label(
-        hwnd,
-        rx,
-        cy2,
-        rw,
-        18,
-        "Session passcode (sent to viewer over stdin):",
-    );
+    create_label(hwnd, rx, cy2, rw, 18, "Their one-time passcode:");
     cy2 += 20;
     st.viewer_creds_edit = create_password_edit(hwnd, rx, cy2, rw, 22, 0);
     cy2 += 34;
 
     create_button(hwnd, rx, cy2, 90, 32, "Connect", id::VIEWER_CONNECT);
-    create_button(
+    st.viewer_disconnect_button = create_button(
         hwnd,
         rx + 100,
         cy2,
@@ -1239,7 +1327,7 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     st.viewer_detail_edit = create_multiline_edit(hwnd, rx, cy2, rw, 120, "");
     set_edit_text(
         st.viewer_detail_edit,
-        "Copy the Connection ID (certificate fingerprint) and Session passcode from the host panel into these fields, then press Connect. The remote screen opens in a separate viewer overlay window.",
+        "Enter the other PC's address, Connection ID and one-time passcode, then select Connect. The remote screen opens in its own window. Both PCs must be reachable on the same network or through a VPN.",
     );
 
     // Reflect current status immediately.
@@ -1247,156 +1335,242 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
 }
 
 #[cfg(windows)]
-fn refresh_status(st: &mut AppState) {
-    // Service support via the ACL'd service pipe.
-    let active = service_is_active();
-    *st.service_status.lock().unwrap() = if active {
+struct StatusProbe {
+    service_active: bool,
+    agent_pid: Option<u32>,
+    agent_alive: bool,
+    agent_status: Option<Result<AgentControlStatus, String>>,
+    connection_id: Option<String>,
+    agent_exit_reason: Option<String>,
+    viewer_pid: Option<u32>,
+    viewer_alive: bool,
+    viewer_probe: ViewerProbe,
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    match open_process(pid) {
+        Ok(handle) => {
+            let mut code = 0u32;
+            let alive =
+                unsafe { GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE };
+            unsafe { CloseHandle(handle) };
+            alive
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn collect_status_probe(
+    agent_pid: Option<u32>,
+    viewer_pid: Option<u32>,
+    viewer_probe: Arc<Mutex<ViewerProbe>>,
+) -> StatusProbe {
+    let service_active = service_is_active();
+    let agent_alive = agent_pid.is_some_and(process_alive);
+    let agent_status = if agent_alive {
+        Some(agent_control_status())
+    } else {
+        None
+    };
+    let connection_id = if agent_alive { cert_pin_hex() } else { None };
+    let agent_exit_reason = if agent_pid.is_some() && !agent_alive {
+        agent_log_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| last_line_of(&text))
+            .filter(|line| line.starts_with("agent:"))
+    } else {
+        None
+    };
+    StatusProbe {
+        service_active,
+        agent_pid,
+        agent_alive,
+        agent_status,
+        connection_id,
+        agent_exit_reason,
+        viewer_pid,
+        viewer_alive: viewer_pid.is_some_and(process_alive),
+        viewer_probe: viewer_probe
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone(),
+    }
+}
+
+#[cfg(windows)]
+fn apply_status_probe(st: &mut AppState, probe: StatusProbe) {
+    *st.service_status.lock().unwrap() = if probe.service_active {
         "Active".to_string()
     } else {
         "Not installed".to_string()
     };
 
-    // --- Host: liveness, control pipe, and actual remote session count ---
-    let agent_pid = *st.host_agent_pid.lock().unwrap();
-    let mut host_status = HostStatus::Stopped;
-    let mut connection_id = "Not running".to_string();
-    match agent_pid {
-        Some(pid) if st.proc.process_alive_by_pid(pid) => match agent_control_status() {
-            Ok(control) => {
-                host_status = if control.active_sessions > 0 {
-                    HostStatus::Connected
-                } else {
-                    HostStatus::Ready
-                };
-                connection_id = cert_pin_hex().unwrap_or_else(|| "Starting…".to_string());
-                // Control pipe answered correctly: no configuration error.
-                *st.host_error.lock().unwrap() = None;
-            }
-            Err(e) => {
-                host_status = HostStatus::Starting;
-                // A reachable control pipe that replies with something we do
-                // not understand (e.g. mismatched agent version) is an error,
-                // not a forever-"Starting" state.
-                if e.starts_with("unexpected agent status") || e.starts_with("agent status missing")
-                {
-                    *st.host_error.lock().unwrap() = Some(e);
+    if *st.host_agent_pid.lock().unwrap() == probe.agent_pid {
+        if probe.agent_alive {
+            match probe.agent_status {
+                Some(Ok(control)) => {
+                    *st.host_status.lock().unwrap() = if control.active_sessions > 0 {
+                        HostStatus::Connected
+                    } else {
+                        HostStatus::Ready
+                    };
+                    *st.connection_id.lock().unwrap() = probe
+                        .connection_id
+                        .unwrap_or_else(|| "Starting…".to_string());
+                    *st.host_error.lock().unwrap() = None;
                 }
+                Some(Err(error)) => {
+                    *st.host_status.lock().unwrap() = HostStatus::Starting;
+                    if error.starts_with("unexpected agent status")
+                        || error.starts_with("agent status missing")
+                    {
+                        *st.host_error.lock().unwrap() = Some(error);
+                    }
+                }
+                None => {}
             }
-        },
-        Some(pid) => {
-            // The child exited without us stopping it: report why.
+        } else if let Some(pid) = probe.agent_pid {
             *st.host_agent_pid.lock().unwrap() = None;
             st.proc.forget_pid(pid);
-            let reason = agent_log_path()
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|text| last_line_of(&text))
-                .filter(|line| line.starts_with("agent:"));
+            let reason = probe
+                .agent_exit_reason
+                .map(|line| truncate_chars(&line, 140));
             *st.host_error.lock().unwrap() = Some(match reason {
-                Some(line) => format!("agent.exe exited: {}", truncate_chars(&line, 140)),
+                Some(line) => format!("agent.exe exited: {line}"),
                 None => "agent.exe exited unexpectedly".to_string(),
             });
-            host_status = HostStatus::Stopped;
+            *st.host_status.lock().unwrap() = HostStatus::Stopped;
+            *st.connection_id.lock().unwrap() = "Not sharing yet".to_string();
         }
-        None => {}
     }
-    *st.host_status.lock().unwrap() = host_status;
-    *st.connection_id.lock().unwrap() = connection_id.clone();
 
-    // --- Viewer: child liveness + stderr-derived session state ---
-    let viewer_pid = *st.viewer_pid.lock().unwrap();
-    let mut viewer_status = *st.viewer_status.lock().unwrap();
-    match viewer_pid {
-        Some(pid) if st.proc.process_alive_by_pid(pid) => {
-            let connected = st.viewer_probe.lock().unwrap().connected;
-            viewer_status = if connected {
-                ViewerStatus::Connected
+    if *st.viewer_pid.lock().unwrap() == probe.viewer_pid {
+        *st.viewer_probe.lock().unwrap() = probe.viewer_probe;
+        if let Some(pid) = probe.viewer_pid {
+            if probe.viewer_alive {
+                *st.viewer_status.lock().unwrap() = if st.viewer_probe.lock().unwrap().connected {
+                    ViewerStatus::Connected
+                } else {
+                    ViewerStatus::Connecting
+                };
             } else {
-                ViewerStatus::Connecting
-            };
-        }
-        Some(pid) => {
-            *st.viewer_pid.lock().unwrap() = None;
-            st.proc.forget_pid(pid);
-            viewer_status = ViewerStatus::Disconnected;
-        }
-        None => {
-            if viewer_status == ViewerStatus::Connecting {
-                viewer_status = ViewerStatus::Disconnected;
+                *st.viewer_pid.lock().unwrap() = None;
+                st.proc.forget_pid(pid);
+                *st.viewer_status.lock().unwrap() = ViewerStatus::Disconnected;
             }
+        } else if *st.viewer_status.lock().unwrap() == ViewerStatus::Connecting {
+            *st.viewer_status.lock().unwrap() = ViewerStatus::Disconnected;
         }
     }
-    *st.viewer_status.lock().unwrap() = viewer_status;
+    render_status(st);
+}
 
+#[cfg(windows)]
+fn request_status_probe(hwnd: win32::HWND) {
+    let Some((in_flight, agent_pid, viewer_pid, viewer_probe)) = with_state(hwnd, |st| {
+        (
+            Arc::clone(&st.poll_in_flight),
+            *st.host_agent_pid.lock().unwrap(),
+            *st.viewer_pid.lock().unwrap(),
+            Arc::clone(&st.viewer_probe),
+        )
+    }) else {
+        return;
+    };
+    if in_flight.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let probe = collect_status_probe(agent_pid, viewer_pid, viewer_probe);
+        let ptr = Box::into_raw(Box::new(probe));
+        if unsafe { PostMessageW(hwnd, WM_APP_STATUS, 0, ptr as isize) } == 0 {
+            drop(unsafe { Box::from_raw(ptr) });
+            in_flight.store(false, Ordering::SeqCst);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn refresh_status(st: &mut AppState) {
+    render_status(st);
+}
+
+#[cfg(windows)]
+fn render_status(st: &mut AppState) {
+    *st.endpoint.lock().unwrap() = host_address_text();
+    let host_status = *st.host_status.lock().unwrap();
+    let connection_id = st.connection_id.lock().unwrap().clone();
     let host_error = st.host_error.lock().unwrap().clone();
+    let viewer_status = *st.viewer_status.lock().unwrap();
     let host_status_text = if host_error.is_some() {
         "Error".to_string()
     } else {
         host_status.as_str().to_string()
     };
-
+    let endpoint = st.endpoint.lock().unwrap().clone();
     let host_detail = match (host_status, host_error) {
-        (_, Some(e)) => format!("Agent error: {e}"),
-        (HostStatus::Stopped, None) => {
-            "Host is stopped. Press Start to accept a remote session.".to_string()
-        }
-        (HostStatus::Starting, None) => {
-            "Starting agent.exe and waiting for its control pipe…".to_string()
-        }
+        (_, Some(error)) => format!("Agent error: {error}"),
+        (HostStatus::Stopped, None) => "Sharing is off. Select Start to let someone connect to this PC.".to_string(),
+        (HostStatus::Starting, None) => "Starting the host and preparing a secure connection…".to_string(),
         (HostStatus::Ready, None) => format!(
-            "Ready for a remote session on {}. Share the Connection ID (certificate fingerprint) and Session passcode with the remote viewer. Enable 'Allow live input' to permit keyboard/mouse control.",
-            st.endpoint.lock().unwrap()
+            "Ready to share at {endpoint}. Give the other person this address, your Connection ID and one-time passcode. Enable live input only if you want to allow their keyboard and mouse."
         ),
         (HostStatus::Connected, None) => format!(
-            "Remote session active on {}. Press 'Disconnect / Revoke' to end the session and invalidate the passcode.",
-            st.endpoint.lock().unwrap()
+            "Someone is connected at {endpoint}. Select Disconnect / Revoke to end the session and invalidate the passcode."
         ),
     };
-    let viewer_detail = {
+    let (probe_connected, probe_error, probe_last_line) = {
         let probe = st.viewer_probe.lock().unwrap();
-        let probe_connected = probe.connected;
-        let probe_error = probe.last_error.clone();
-        let probe_last_line = probe.last_line.clone();
-        drop(probe);
-        let error = probe_error.or_else(|| st.viewer_error.lock().unwrap().clone());
-        let target = st.viewer_target.lock().unwrap().clone();
-        match viewer_status {
-            ViewerStatus::Idle => "Not connected. Enter the host's address, certificate fingerprint and passcode, then press Connect.".to_string(),
-            ViewerStatus::Connecting => format!(
-                "Connecting to {target} — waiting for the remote agent to authenticate this viewer…"
-            ),
-            ViewerStatus::Connected => format!(
-                "Connected to {target}. The remote screen is shown in the separate viewer overlay window (hotkeys: Ctrl+Alt+O opacity preset, Ctrl+Alt+T click-through, Ctrl+Alt+H hide/show)."
-            ),
-            ViewerStatus::Disconnected => match error {
-                Some(e) => format!("Disconnected: {e}"),
-                None if probe_connected => "Disconnected.".to_string(),
-                // The viewer exited without a recognized error line: show its
-                // last diagnostic so failures are never silent.
-                None if !probe_last_line.is_empty() => {
-                    format!("Disconnected. Viewer exited; last output: {probe_last_line}")
-                }
-                None => "Disconnected.".to_string(),
-            },
-        }
+        (
+            probe.connected,
+            probe.last_error.clone(),
+            probe.last_line.clone(),
+        )
     };
-
-    let viewer_status_text = if viewer_status == ViewerStatus::Idle {
-        "Idle".to_string()
-    } else if viewer_status == ViewerStatus::Connecting {
-        "Connecting".to_string()
-    } else if viewer_status == ViewerStatus::Connected {
-        "Connected".to_string()
-    } else {
-        "Disconnected".to_string()
+    let error = probe_error.or_else(|| st.viewer_error.lock().unwrap().clone());
+    let target = st.viewer_target.lock().unwrap().clone();
+    let viewer_detail = match viewer_status {
+        ViewerStatus::Idle => "Not connected. Enter the other PC's address, Connection ID and passcode, then select Connect.".to_string(),
+        ViewerStatus::Connecting => format!("Connecting to {target} — waiting for the host to authenticate this connection…"),
+        ViewerStatus::Connected => format!("Connected to {target}. The remote screen is shown in its separate viewer window."),
+        ViewerStatus::Disconnected => match error {
+            Some(error) => friendly_viewer_error(&error),
+            None if probe_connected => "Disconnected from the other PC.".to_string(),
+            None if !probe_last_line.is_empty() => format!("Disconnected. Last status: {probe_last_line}"),
+            None => "Disconnected. Check the address, Connection ID and passcode, then try again.".to_string(),
+        },
     };
-
-    // Write text to controls (only changed controls repaint).
     set_edit_text_if_changed(st.host_id_edit, &connection_id);
+    set_edit_text_if_changed(st.host_ep_edit, &endpoint);
     set_edit_text_if_changed(st.host_status_edit, &host_status_text);
     set_edit_text_if_changed(st.host_svc_edit, &st.service_status.lock().unwrap());
     set_edit_text_if_changed(st.host_detail_edit, &host_detail);
-    set_edit_text_if_changed(st.viewer_state_edit, &viewer_status_text);
+    set_edit_text_if_changed(st.viewer_state_edit, viewer_status.as_str());
     set_edit_text_if_changed(st.viewer_detail_edit, &viewer_detail);
+    unsafe {
+        EnableWindow(
+            st.viewer_disconnect_button,
+            i32::from(viewer_status != ViewerStatus::Idle),
+        );
+    }
+}
+
+#[cfg(windows)]
+fn friendly_viewer_error(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    let hint = if lower.contains("certificate") || lower.contains("fingerprint") {
+        "Check that you entered the current Connection ID from the other PC."
+    } else if lower.contains("password") || lower.contains("authentication") {
+        "Check the one-time passcode and try again."
+    } else if lower.contains("refused") || lower.contains("timed out") || lower.contains("connect")
+    {
+        "Check the address and make sure both PCs can reach each other on the same network or VPN."
+    } else {
+        "Check the other PC's address and sharing status, then try again."
+    };
+    format!("Disconnected: {} {hint}", truncate_chars(error, 140))
 }
 
 /// SHA-256 fingerprint (hex) of the managed agent's exported TLS certificate,
@@ -1525,7 +1699,7 @@ fn revoke_host(hwnd: win32::HWND) {
         }
         *st.host_status.lock().unwrap() = HostStatus::Stopped;
         *st.host_error.lock().unwrap() = None;
-        *st.connection_id.lock().unwrap() = "Not running".to_string();
+        *st.connection_id.lock().unwrap() = "Not sharing yet".to_string();
         st.host_owned = false;
     });
     clear_host_password();
@@ -1547,7 +1721,7 @@ fn stop_host(hwnd: win32::HWND) {
         }
         *st.host_status.lock().unwrap() = HostStatus::Stopped;
         *st.host_error.lock().unwrap() = None;
-        *st.connection_id.lock().unwrap() = "Not running".to_string();
+        *st.connection_id.lock().unwrap() = "Not sharing yet".to_string();
     });
 }
 
@@ -1658,9 +1832,10 @@ unsafe extern "system" fn wndproc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
             build_ui(hwnd, unsafe { &mut *state });
             SetTimer(hwnd, TIMER_ID_STATUS, STATUS_POLL_MS, None);
-            // Auto-start host mode (agent) on launch.
-            start_agent(hwnd);
+            // Keep sharing off until the user explicitly selects Start.
             with_state_mut(hwnd, refresh_status);
+            request_status_probe(hwnd);
+            request_status_probe(hwnd);
             0
         }
         WM_DESTROY => {
@@ -1686,7 +1861,18 @@ unsafe extern "system" fn wndproc(
         }
         WM_TIMER => {
             if wparam as u32 == TIMER_ID_STATUS {
-                let _ = with_state_mut(hwnd, refresh_status);
+                request_status_probe(hwnd);
+            }
+            0
+        }
+        WM_APP_STATUS => {
+            let ptr = lparam as *mut StatusProbe;
+            if !ptr.is_null() {
+                let probe = *Box::from_raw(ptr);
+                with_state_mut(hwnd, |st| {
+                    st.poll_in_flight.store(false, Ordering::SeqCst);
+                    apply_status_probe(st, probe);
+                });
             }
             0
         }
@@ -1696,14 +1882,17 @@ unsafe extern "system" fn wndproc(
                 id::HOST_START => {
                     start_agent(hwnd);
                     with_state_mut(hwnd, refresh_status);
+                    request_status_probe(hwnd);
                 }
                 id::HOST_STOP => {
                     stop_host(hwnd);
                     with_state_mut(hwnd, refresh_status);
+                    request_status_probe(hwnd);
                 }
                 id::HOST_REVOKE => {
                     revoke_host(hwnd);
                     with_state_mut(hwnd, refresh_status);
+                    request_status_probe(hwnd);
                 }
                 id::HOST_ALLOW_INPUT => {
                     let checked = SendMessageW(lparam as win32::HWND, BM_GETCHECK, 0, 0) != 0;
@@ -1724,6 +1913,7 @@ unsafe extern "system" fn wndproc(
                         }
                     });
                     with_state_mut(hwnd, refresh_status);
+                    request_status_probe(hwnd);
                 }
                 id::HOST_COPY_ID => {
                     if let Some(cid) =
@@ -1731,6 +1921,15 @@ unsafe extern "system" fn wndproc(
                     {
                         if cid.len() == 64 {
                             copy_to_clipboard(hwnd, &cid);
+                        }
+                    }
+                }
+                id::HOST_COPY_ADDR => {
+                    if let Some(address) =
+                        with_state(hwnd, |st| st.endpoint.lock().unwrap().clone())
+                    {
+                        if address != "No network connection" {
+                            copy_to_clipboard(hwnd, &address);
                         }
                     }
                 }
@@ -1759,6 +1958,7 @@ unsafe extern "system" fn wndproc(
                     if running {
                         start_agent(hwnd);
                         with_state_mut(hwnd, refresh_status);
+                        request_status_probe(hwnd);
                     }
                 }
                 id::VIEWER_CONNECT => {
@@ -1770,6 +1970,7 @@ unsafe extern "system" fn wndproc(
                     // Credentials are intentionally not logged or persisted.
                     spawn_viewer(hwnd, &addr, &pin, &creds);
                     with_state_mut(hwnd, refresh_status);
+                    request_status_probe(hwnd);
                 }
                 id::VIEWER_DISCONNECT => {
                     with_state_mut(hwnd, |st| {
@@ -1782,6 +1983,7 @@ unsafe extern "system" fn wndproc(
                         st.viewer_probe = Arc::new(Mutex::new(ViewerProbe::default()));
                     });
                     with_state_mut(hwnd, refresh_status);
+                    request_status_probe(hwnd);
                 }
                 _ => {}
             }

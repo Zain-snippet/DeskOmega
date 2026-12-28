@@ -115,6 +115,7 @@ extern "system" {
     ) -> i32;
     pub fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut u32) -> u32;
     pub fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+    pub fn EnableWindow(hwnd: HWND, b_enable: i32) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -122,6 +123,11 @@ extern "system" {
     pub fn GetStockObject(fn_object: i32) -> HBRUSH;
     pub fn SetBkMode(hdc: isize, i_bk_mode: i32) -> i32;
     pub fn SetTextColor(hdc: isize, cr_color: u32) -> u32;
+}
+
+#[link(name = "iphlpapi")]
+extern "system" {
+    pub fn GetIpAddrTable(p_ip_addr_table: *mut c_void, pdw_size: *mut u32, b_order: i32) -> u32;
 }
 
 // ---------------------------------------------------------------------------
@@ -205,7 +211,6 @@ pub const CW_USEDEFAULT: i32 = i32::MIN; // 0x8000_0000
 
 pub const SWP_NOZORDER: u32 = 0x0004;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
-
 pub const GMEM_MOVEABLE: u32 = 0x0002;
 pub const CF_UNICODETEXT: u32 = 13;
 
