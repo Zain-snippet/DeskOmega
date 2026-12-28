@@ -39,7 +39,7 @@ use security::unattended::{self, Argon2Params, UNATTENDED_PROTOCOL_VERSION};
 use security::{
     create_client_proof, parse_hex_key, store, verify_server_proof, Capability, SessionGrant,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -120,9 +120,67 @@ const INPUT_CAP_MOUSE: u16 = 1 << 2;
 static INPUT_ALLOWED: AtomicU16 = AtomicU16::new(0);
 /// Monotonic sequence shared by every input message in this viewer session.
 static INPUT_SEQ: AtomicU64 = AtomicU64::new(1);
-static INPUT_TX: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Message>>>> =
-    OnceLock::new();
+static INPUT_TX: OnceLock<Mutex<Option<Arc<InputQueue>>>> = OnceLock::new();
 static HELD_KEYS: OnceLock<Mutex<BTreeSet<u16>>> = OnceLock::new();
+
+/// Bounded-latency input queue shared between the window procedure and the
+/// async input sender task.
+///
+/// Mouse moves are high-frequency and only the latest position matters, so a
+/// pending move at the back of the queue is replaced by newer moves instead of
+/// forming an unbounded backlog. Every replacement carries a newer sequence
+/// number, so the agent's strict sequence check still sees strictly increasing
+/// values. Keyboard, button, wheel and focus-release messages are never
+/// coalesced or dropped and retain their order relative to moves.
+struct InputQueue {
+    queue: Mutex<VecDeque<Message>>,
+    notify: tokio::sync::Notify,
+}
+
+impl InputQueue {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn push(&self, msg: Message) {
+        {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(msg, Message::MouseMove { .. }) {
+                if let Some(back) = queue.back_mut() {
+                    if matches!(back, Message::MouseMove { .. }) {
+                        *back = msg;
+                        drop(queue);
+                        self.notify.notify_one();
+                        return;
+                    }
+                }
+            }
+            queue.push_back(msg);
+        }
+        self.notify.notify_one();
+    }
+
+    async fn recv(&self) -> Option<Message> {
+        loop {
+            {
+                let mut queue = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(msg) = queue.pop_front() {
+                    return Some(msg);
+                }
+            }
+            self.notify.notified().await;
+        }
+    }
+}
 
 fn held_keys() -> MutexGuard<'static, BTreeSet<u16>> {
     HELD_KEYS
@@ -135,7 +193,7 @@ fn next_input_seq() -> u64 {
     INPUT_SEQ.fetch_add(1, Ordering::SeqCst)
 }
 
-fn input_tx_slot() -> MutexGuard<'static, Option<tokio::sync::mpsc::UnboundedSender<Message>>> {
+fn input_tx_slot() -> MutexGuard<'static, Option<Arc<InputQueue>>> {
     INPUT_TX
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -157,10 +215,8 @@ fn clear_held_keys_local() {
 /// Push an input protocol message to the dedicated input sender task.
 fn push_input_message(msg: Message) {
     let guard = input_tx_slot();
-    if let Some(tx) = guard.as_ref() {
-        if tx.send(msg).is_err() {
-            eprintln!("[viewer] input queue closed; dropping input");
-        }
+    if let Some(queue) = guard.as_ref() {
+        queue.push(msg);
     }
 }
 
@@ -310,8 +366,8 @@ unsafe fn handle_input_message(
 struct InputSessionGuard;
 
 impl InputSessionGuard {
-    fn install(tx: tokio::sync::mpsc::UnboundedSender<Message>) -> Self {
-        *input_tx_slot() = Some(tx);
+    fn install(queue: Arc<InputQueue>) -> Self {
+        *input_tx_slot() = Some(queue);
         Self
     }
 }
@@ -1155,8 +1211,8 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     } else {
         0
     };
-    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
-    let _input_guard = InputSessionGuard::install(input_tx);
+    let input_queue = Arc::new(InputQueue::new());
+    let _input_guard = InputSessionGuard::install(input_queue.clone());
     input_set_allowed(initial_input);
     eprintln!(
         "[viewer] input capture: {} (agent_granted=0x{:02X} local_allowed=0x{:02X})",
@@ -1172,7 +1228,7 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     );
     let input_conn = conn.clone();
     let _input_task = tokio::spawn(async move {
-        while let Some(msg) = input_rx.recv().await {
+        while let Some(msg) = input_queue.recv().await {
             match request(&input_conn, epoch, &msg).await {
                 Ok((_, Message::Heartbeat { .. })) => {}
                 Ok((_, Message::Goodbye { reason })) => {
@@ -3302,6 +3358,51 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn input_queue_coalesces_only_trailing_mouse_moves_and_keeps_order() {
+        let queue = InputQueue::new();
+        queue.push(Message::MouseMove { seq: 1, x: 1, y: 1 });
+        queue.push(Message::MouseMove { seq: 2, x: 2, y: 2 });
+        {
+            let q = queue.queue.lock().unwrap();
+            assert_eq!(q.len(), 1);
+            assert!(matches!(
+                q.front(),
+                Some(Message::MouseMove { seq: 2, x: 2, y: 2 })
+            ));
+        }
+        queue.push(Message::MouseButton {
+            seq: 3,
+            button: 0,
+            down: true,
+        });
+        queue.push(Message::MouseMove { seq: 4, x: 4, y: 4 });
+        queue.push(Message::MouseMove { seq: 5, x: 5, y: 5 });
+        queue.push(Message::KeyEvent {
+            seq: 6,
+            scan_code: 30,
+            key_down: true,
+        });
+        queue.push(Message::KeyEvent {
+            seq: 7,
+            scan_code: 30,
+            key_down: false,
+        });
+        let q = queue.queue.lock().unwrap();
+        let seqs: Vec<u64> = q
+            .iter()
+            .map(|m| match m {
+                Message::MouseMove { seq, .. }
+                | Message::MouseButton { seq, .. }
+                | Message::KeyEvent { seq, .. } => *seq,
+                other => panic!("unexpected message {other:?}"),
+            })
+            .collect();
+        // The trailing move 4 was replaced by move 5, while move 2 (queued
+        // before the button) and every button/key event remain in order.
+        assert_eq!(seqs, vec![2, 3, 5, 6, 7]);
     }
 
     #[test]
