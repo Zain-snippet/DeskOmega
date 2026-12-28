@@ -12,7 +12,7 @@ $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 if (-not $SkipBuild) {
     Push-Location $repoRoot
     try {
-        & cargo build --release -p agent -p viewer -p system_service
+        & cargo build --release -p agent -p viewer -p system_service -p deskomega
         if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed with exit code $LASTEXITCODE." }
     } finally {
         Pop-Location
@@ -27,7 +27,7 @@ if ($tagName -and $tagName.StartsWith('v') -and $tagName.Substring(1) -ne $versi
     throw "Release tag '$tagName' does not match workspace version '$version'."
 }
 $releaseDirectory = Join-Path $repoRoot 'target\release'
-$binaryNames = @('agent.exe', 'viewer.exe', 'system_service.exe')
+$binaryNames = @('deskomega.exe', 'agent.exe', 'viewer.exe', 'system_service.exe')
 foreach ($name in $binaryNames) {
     if (-not (Test-Path -LiteralPath (Join-Path $releaseDirectory $name) -PathType Leaf)) {
         throw "Release binary missing: $(Join-Path $releaseDirectory $name)"
