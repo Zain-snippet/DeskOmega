@@ -8,10 +8,11 @@ DeskOmega is an independent Rust implementation; it is not affiliated with or co
 
 - A Windows x64 agent and viewer using QUIC, certificate pinning, Ed25519 device identities, pairing or optional unattended-password authentication, and capability-scoped session grants.
 - A Windows service component for machine-level agent registration and control-pipe coordination.
+- `DeskOmega.exe` — a unified Windows shell with Host (Allow Remote Access) and Viewer (Control Remote PC) panels that runs and supervises `agent.exe`, `viewer.exe`, and `system_service.exe` as child processes.
 - Protocol, IPC, capture/codec, input, audio, clipboard, file-transfer, chat, tunnel, relay, and printer-spool components, with unit/integration tests and fuzz targets.
-- A Windows release ZIP containing `agent.exe`, `viewer.exe`, `system_service.exe`, the installer, reference configuration templates, checksums, and the installation/configuration/security guides.
+- A Windows release ZIP containing `deskomega.exe`, `agent.exe`, `viewer.exe`, `system_service.exe`, the installer, reference configuration templates, checksums, and the installation/configuration/security guides.
 
-The current release is **Windows x64 only**. The viewer/agent applications run in the interactive user session; installing the service does not itself launch an agent in that session. See [Installation](docs/INSTALLATION.md) and [Configuration](docs/CONFIGURATION.md).
+The current release is **Windows x64 only**. The viewer/agent applications run in the interactive user session; installing the service does not itself launch an agent in that session. Launch the installed `DeskOmega.exe` (or run `agent.exe` and `viewer.exe` directly) in the intended logged-in user's session. The remote screen is displayed in the viewer's own overlay window, not embedded in the DeskOmega shell. See [Installation](docs/INSTALLATION.md) and [Configuration](docs/CONFIGURATION.md).
 
 ## Important limitations
 
@@ -44,7 +45,7 @@ The Windows package can be assembled with:
 ./packaging/windows/Build-Release.ps1 -OutputDirectory "$PWD\dist"
 ```
 
-A tag `vX.Y.Z` triggers the Windows release workflow. The tag must match the workspace version in `Cargo.toml` (currently `0.1.0`).
+A tag `vX.Y.Z` triggers the Windows release workflow. The tag must match the workspace version in `Cargo.toml` (currently `0.1.1`).
 
 ## Documentation
 

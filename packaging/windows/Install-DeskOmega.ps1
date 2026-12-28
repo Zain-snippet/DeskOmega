@@ -9,13 +9,15 @@ param(
     [string] $StartupType = 'auto',
     [ValidateSet('restart', 'none')]
     [string] $Recovery = 'restart',
-    [switch] $PurgeData
+    [switch] $PurgeData,
+    [switch] $Launch
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $serviceName = 'DeskOmegaSystemService'
-$binaryNames = @('agent.exe', 'viewer.exe', 'system_service.exe')
+$deskOmegaProcessName = 'DeskOmega'
+$binaryNames = @('deskomega.exe', 'agent.exe', 'viewer.exe', 'system_service.exe')
 
 function Assert-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -48,6 +50,38 @@ function Test-ServiceInstalled {
     return ($LASTEXITCODE -eq 0)
 }
 
+function Stop-RunningDeskOmega {
+    # DeskOmega.exe keeps agent.exe/viewer.exe in a Job Object, so closing it
+    # also terminates its children. Ask the main window to close first so it
+    # revokes the host session and clears its temporary passcode profile; fall
+    # back to forced termination if it does not exit promptly.
+    $processes = @(Get-Process -Name $deskOmegaProcessName -ErrorAction SilentlyContinue)
+    if ($processes.Count -eq 0) { return }
+
+    Write-Host 'Stopping running DeskOmega...'
+    foreach ($proc in $processes) {
+        if ($proc.MainWindowHandle -ne 0) { [void]$proc.CloseMainWindow() }
+    }
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline) {
+        if (@(Get-Process -Name $deskOmegaProcessName -ErrorAction SilentlyContinue).Count -eq 0) {
+            return
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    foreach ($proc in @(Get-Process -Name $deskOmegaProcessName -ErrorAction SilentlyContinue)) {
+        try {
+            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+        } catch {
+            throw "Could not stop running DeskOmega.exe (PID $($proc.Id)): $($_.Exception.Message). Close DeskOmega manually and re-run this script."
+        }
+    }
+    Start-Sleep -Milliseconds 300
+    if (@(Get-Process -Name $deskOmegaProcessName -ErrorAction SilentlyContinue).Count -gt 0) {
+        throw 'DeskOmega.exe is still running. Close DeskOmega manually and re-run this script.'
+    }
+}
+
 function Set-PrivateDataAcl {
     param([string] $Path)
     # Apply the protected ACL to existing children too, not just the data root;
@@ -72,6 +106,10 @@ if ($Action -eq 'Uninstall') {
             if ($isRunning) { Invoke-ServiceTool -Arguments @('--stop') }
             Invoke-ServiceTool -Arguments @('--uninstall')
         }
+    }
+
+    if ($PSCmdlet.ShouldProcess('DeskOmega.exe', 'Stop running DeskOmega so its binaries can be removed')) {
+        Stop-RunningDeskOmega
     }
 
     if ($PSCmdlet.ShouldProcess($InstallDirectory, 'Remove DeskOmega application binaries')) {
@@ -111,6 +149,12 @@ foreach ($name in $binaryNames) {
 $configSource = Join-Path $PackageDirectory 'config'
 if (-not (Test-Path -LiteralPath $configSource -PathType Container)) {
     throw "Package configuration directory missing: $configSource"
+}
+
+# Stop a running DeskOmega first: its Job Object kills agent.exe/viewer.exe,
+# and its binaries cannot be replaced while it is running.
+if ($PSCmdlet.ShouldProcess('DeskOmega.exe', 'Stop running DeskOmega before upgrading installed files')) {
+    Stop-RunningDeskOmega
 }
 
 $wasRunning = $false
@@ -157,4 +201,16 @@ if ($PSCmdlet.ShouldProcess($InstallDirectory, 'Install or upgrade DeskOmega bin
 }
 
 Write-Host "DeskOmega installed in $InstallDirectory. Mutable config and service logs: $DataDirectory"
+$deskOmegaExe = Join-Path $InstallDirectory 'deskomega.exe'
+Write-Host "Launch the app with: `"$deskOmegaExe`" (or re-run this installer with -Launch)."
 Write-Host "To uninstall while retaining data: .\Install-DeskOmega.ps1 -Action Uninstall"
+
+if ($Launch) {
+    if ($PSCmdlet.ShouldProcess($deskOmegaExe, 'Launch DeskOmega')) {
+        if (-not (Test-Path -LiteralPath $deskOmegaExe -PathType Leaf)) {
+            throw "DeskOmega executable not found after install: $deskOmegaExe"
+        }
+        Start-Process -FilePath $deskOmegaExe -WorkingDirectory $InstallDirectory | Out-Null
+        Write-Host "Launched $deskOmegaExe"
+    }
+}

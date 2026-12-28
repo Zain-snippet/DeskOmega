@@ -3,15 +3,23 @@
 //! One user-facing Windows application that plays both UltraViewer roles:
 //!
 //! * **Host / "Allow Remote Access"** — runs `agent.exe` in the background,
-//!   shows this machine's connection ID and session credentials, exposes an
-//!   `--allow-input` toggle and a disconnect/revoke button.
+//!   shows this machine's connection ID (TLS certificate SHA-256 fingerprint),
+//!   endpoint and session passcode, exposes an `--allow-input` toggle and a
+//!   Disconnect / Revoke button that invalidates the passcode.
 //! * **Viewer / "Control Remote PC"** — connects to a remote agent by
-//!   spawning/managing `viewer.exe` with the target address and credentials.
+//!   spawning/managing `viewer.exe` with the target address, certificate pin
+//!   and passcode (the passcode is written to the child's stdin, never placed
+//!   on the command line or logged).
 //!
 //! `viewer.exe`, `agent.exe` and `system_service.exe` remain separate managed
 //! child processes; DeskOmega.exe only orchestrates them. All child processes
 //! are placed in a Job Object with `KILL_ON_JOB_CLOSE` so exiting
 //! DeskOmega.exe can never leave orphans.
+//!
+//! The remote screen is shown by `viewer.exe` in its own overlay window (the
+//! overlay is the control surface: it captures keyboard/mouse for the remote
+//! session and implements the opacity / click-through / hide hotkeys). That
+//! window is intentionally separate from this shell rather than embedded.
 //!
 //! The GUI is raw Win32 (light-themed, minimalist, two side-by-side panels)
 //! with no external GUI crate, matching the rest of the codebase's raw-FFI
@@ -51,6 +59,8 @@ mod id {
     pub const HOST_ALLOW_INPUT: u32 = 102;
     pub const HOST_COPY_PASSCODE: u32 = 103;
     pub const HOST_REGEN: u32 = 104;
+    pub const HOST_COPY_ID: u32 = 105;
+    pub const HOST_REVOKE: u32 = 106;
     pub const VIEWER_CONNECT: u32 = 200;
     pub const VIEWER_DISCONNECT: u32 = 201;
 }
@@ -58,9 +68,11 @@ mod id {
 #[cfg(windows)]
 use std::mem;
 #[cfg(windows)]
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 #[cfg(windows)]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -73,24 +85,29 @@ use ipc::{service_pipe_name, session_pipe_name, PipeConnection};
 #[cfg(windows)]
 use protocol::Permissions;
 #[cfg(windows)]
-use security::{Capability, DeviceIdentity, SessionGrant};
+use security::{Capability, SessionGrant};
 
 #[cfg(windows)]
 use win32::{
     to_wide, AssignProcessToJobObject, CloseClipboard, CloseHandle, CreateJobObjectW,
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EmptyClipboard, GetExitCodeProcess,
-    GetLastError, GetMessageW, GetModuleHandleW, GetStockObject, GetWindowLongPtrW, GetWindowTextW,
-    GlobalAlloc, GlobalLock, GlobalUnlock, InvalidateRect, KillTimer, LoadCursorW, MessageBoxW,
-    OpenClipboard, OpenProcess, PostQuitMessage, RegisterClassExW, SendMessageW, SetBkMode,
-    SetClipboardData, SetInformationJobObject, SetTextColor, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, TranslateMessage, UpdateWindow, BS_CHECKBOX, BS_GROUPBOX, BS_LEFTTEXT,
-    BS_PUSHBUTTON, CF_UNICODETEXT, CW_USEDEFAULT, ES_LEFT, ES_READONLY, GMEM_MOVEABLE,
-    GWLP_USERDATA, IDC_ARROW, JOB_OBJECT_BASIC_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, MB_ICONERROR, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, SS_LEFT, STILL_ACTIVE, SWP_NOACTIVATE, SWP_NOZORDER, TRANSPARENT,
-    WHITE_BRUSH, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETTEXT,
-    WM_TIMER, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EmptyClipboard, EnumWindows, GetClassNameW,
+    GetExitCodeProcess, GetLastError, GetMessageW, GetModuleHandleW, GetStockObject,
+    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, GlobalAlloc, GlobalLock,
+    GlobalUnlock, KillTimer, LoadCursorW, MessageBoxW, OpenClipboard, OpenProcess, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetBkMode, SetClipboardData,
+    SetInformationJobObject, SetTextColor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    TranslateMessage, BS_CHECKBOX, BS_GROUPBOX, BS_LEFTTEXT, BS_PUSHBUTTON, CF_UNICODETEXT,
+    CW_USEDEFAULT, ES_LEFT, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GMEM_MOVEABLE, GWLP_USERDATA,
+    IDC_ARROW, JOB_OBJECT_BASIC_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    MB_ICONERROR, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SS_LEFT, STILL_ACTIVE,
+    SWP_NOACTIVATE, SWP_NOZORDER, TRANSPARENT, WHITE_BRUSH, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETTEXT, WM_TIMER, WS_BORDER, WS_CHILD,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
+
+/// Window class registered by `viewer.exe` for its overlay window.
+#[cfg(windows)]
+const VIEWER_OVERLAY_CLASS: &str = "DeskOmegaViewerOverlayWindow";
 
 #[cfg(windows)]
 const AGENT_LISTEN: &str = "127.0.0.1:4433";
@@ -102,7 +119,7 @@ const SERVICE_PIPE_SUFFIX: &str = "service";
 const BM_GETCHECK: u32 = 0x00F0;
 
 // ---------------------------------------------------------------------------
-// Credential generation (Windows only)
+// Credential generation / small helpers (Windows only)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -135,25 +152,141 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-/// Machine-scoped connection ID shown to the user so a remote viewer can
-/// address this host. Derived from a freshly generated device identity
-/// (never persisted by this shell).
-#[cfg(windows)]
-fn connection_id() -> String {
-    let identity = DeviceIdentity::generate();
-    hex_encode(&identity.public_key()[..16])
-}
-
 /// One-time session passcode shown in the host panel (copy + regenerate).
-/// Never written to disk or logs.
+/// Written only to the Argon2id-protected unattended profile (via the agent's
+/// stdin `--set-password` mode); never written to logs or passed as an
+/// argument. Never hardcoded.
 #[cfg(windows)]
 fn session_passcode() -> String {
     const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut b = [0u8; 6];
+    const LEN: usize = 12;
+    let mut b = [0u8; LEN];
     random_bytes(&mut b);
     b.iter()
         .map(|x| CHARS[*x as usize % CHARS.len()] as char)
         .collect()
+}
+
+/// Truncate to at most `max` characters (never splits a UTF-8 code point) and
+/// append an ellipsis when shortened.
+#[cfg(windows)]
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Last non-empty line of a text blob.
+#[cfg(windows)]
+fn last_line_of(text: &str) -> Option<String> {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+// ---------------------------------------------------------------------------
+// Per-user data locations for the DeskOmega-managed host session
+// ---------------------------------------------------------------------------
+// A dedicated Argon2id profile (separate from any user-managed
+// `unattended.bin`) and the pinned TLS certificate exported by our managed
+// agent. Both live under `%LOCALAPPDATA%\DeskOmega\`.
+
+#[cfg(windows)]
+fn data_dir() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "LOCALAPPDATA is not set".to_string())?;
+    let dir = PathBuf::from(base).join("DeskOmega");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn unattended_path() -> Result<PathBuf, String> {
+    Ok(data_dir()?.join("deskomega-session.bin"))
+}
+
+#[cfg(windows)]
+fn cert_path() -> Result<PathBuf, String> {
+    Ok(data_dir()?.join("deskomega-host.der"))
+}
+
+#[cfg(windows)]
+fn agent_log_path() -> Option<PathBuf> {
+    data_dir().ok().map(|d| d.join("deskomega-agent.log"))
+}
+
+/// Run a short-lived command with `input` on stdin and capture its output.
+/// Used whenever a passcode must reach a child process without ever appearing
+/// in the command line or in logs.
+#[cfg(windows)]
+fn run_with_stdin(mut cmd: Command, input: &[u8]) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+        let _ = stdin.flush();
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("wait failed: {e}"))
+}
+
+/// Store the host session passcode in the agent's Argon2id/DPAPI profile by
+/// running `agent.exe --set-password --unattended <profile>` and writing the
+/// passcode to its stdin.
+#[cfg(windows)]
+fn configure_host_password(agent_exe: &str, profile: &Path, passcode: &str) -> Result<(), String> {
+    let mut cmd = Command::new(agent_exe);
+    cmd.arg("--set-password")
+        .arg("--unattended")
+        .arg(profile)
+        .arg("--allow-input");
+    let output = run_with_stdin(cmd, format!("{passcode}\n").as_bytes())
+        .map_err(|e| format!("host passcode setup failed: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail =
+        last_line_of(&stderr).unwrap_or_else(|| format!("exit code {:?}", output.status.code()));
+    Err(format!(
+        "host passcode setup failed: {}",
+        truncate_chars(&detail, 140)
+    ))
+}
+
+/// Remove the host session profile (and record the clearance in the agent's
+/// audit log when the agent binary is available). Falls back to deleting the
+/// file directly.
+#[cfg(windows)]
+fn clear_host_password() {
+    let Ok(profile) = unattended_path() else {
+        return;
+    };
+    if !profile.exists() {
+        return;
+    }
+    if let Ok(exe) = locate_sibling("agent.exe") {
+        let mut cmd = Command::new(exe);
+        cmd.arg("--clear-password")
+            .arg("--unattended")
+            .arg(&profile);
+        if let Ok(output) = run_with_stdin(cmd, b"") {
+            if output.status.success() {
+                return;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&profile);
 }
 
 // ---------------------------------------------------------------------------
@@ -203,22 +336,90 @@ impl ProcessManager {
         })
     }
 
-    fn spawn(&self, mut cmd: Command) -> Result<u32, String> {
-        let child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn failed: {e}"))?;
+    /// Register a freshly spawned child with the Job Object and remember it
+    /// for explicit stopping.
+    fn finish_spawn(&self, child: std::process::Child) -> Result<u32, String> {
         let pid = child.id();
-
         if let Ok(handle) = open_process(pid) {
             let _ = unsafe { AssignProcessToJobObject(self.job, handle) };
             let _ = unsafe { CloseHandle(handle) };
         }
-
         self.children.lock().unwrap().push(Some(child));
         Ok(pid)
+    }
+
+    /// Spawn with all standard streams detached.
+    fn spawn(&self, mut cmd: Command) -> Result<u32, String> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        self.finish_spawn(child)
+    }
+
+    /// Spawn with stderr redirected to a log file (used for the managed agent
+    /// so an unexpected exit can be explained in the UI).
+    fn spawn_logged(&self, mut cmd: Command, log_path: Option<&Path>) -> Result<u32, String> {
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        match log_path.and_then(|p| std::fs::File::create(p).ok()) {
+            Some(file) => {
+                cmd.stderr(Stdio::from(file));
+            }
+            None => {
+                cmd.stderr(Stdio::null());
+            }
+        }
+        let child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        self.finish_spawn(child)
+    }
+
+    /// Spawn `viewer.exe` with a passcode written to stdin and its stderr
+    /// streamed into `probe` so the shell can report real connection state and
+    /// failure reasons.
+    fn spawn_viewer(
+        &self,
+        mut cmd: Command,
+        stdin_data: &[u8],
+        probe: Arc<Mutex<ViewerProbe>>,
+    ) -> Result<u32, String> {
+        use std::io::{BufRead, Write};
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(stdin_data);
+            let _ = stdin.flush();
+            // Dropping `stdin` closes the pipe (EOF).
+        }
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let reader = std::io::BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let mut p = probe
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if trimmed.contains("SessionGrant issued by agent") {
+                        p.connected = true;
+                    }
+                    if let Some(rest) =
+                        trimmed.strip_prefix("[viewer] view session ended with error: ")
+                    {
+                        p.last_error = Some(truncate_chars(rest, 180));
+                    } else if let Some(rest) = trimmed.strip_prefix("viewer: ") {
+                        if p.last_error.is_none() {
+                            p.last_error = Some(truncate_chars(rest, 180));
+                        }
+                    }
+                    p.last_line = truncate_chars(trimmed, 180);
+                }
+            });
+        }
+        self.finish_spawn(child)
     }
 
     fn stop_all(&self) {
@@ -226,6 +427,7 @@ impl ProcessManager {
         for slot in children.iter_mut() {
             if let Some(mut child) = slot.take() {
                 let _ = child.kill();
+                let _ = child.wait();
             }
         }
     }
@@ -238,6 +440,57 @@ impl ProcessManager {
         {
             if let Some(mut child) = children.get_mut(pos).and_then(|s| s.take()) {
                 let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Ask the child to close its top-level window of `class` (WM_CLOSE) and
+    /// wait briefly for a clean exit, falling back to `kill()`.
+    ///
+    /// Used for `viewer.exe`: killing it outright would skip its QUIC
+    /// CONNECTION_CLOSE, leaving the remote agent to report an active session
+    /// until its 30 s idle timeout. A graceful window close lets the viewer
+    /// send CONNECTION_CLOSE immediately.
+    fn stop_by_pid_gracefully(&self, pid: u32, class: &str) {
+        let mut children = self.children.lock().unwrap();
+        let Some(pos) = children
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|c| c.id() == pid))
+        else {
+            return;
+        };
+        close_windows_for_pid(pid, class);
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        loop {
+            let exited = match children[pos].as_mut() {
+                Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+                None => true,
+            };
+            if exited {
+                children[pos] = None;
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if let Some(mut child) = children[pos].take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Reap a child that already exited on its own.
+    fn forget_pid(&self, pid: u32) {
+        let mut children = self.children.lock().unwrap();
+        if let Some(pos) = children
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|c| c.id() == pid))
+        {
+            if let Some(mut child) = children.get_mut(pos).and_then(|s| s.take()) {
+                let _ = child.wait();
             }
         }
     }
@@ -260,6 +513,42 @@ impl ProcessManager {
 impl Drop for ProcessManager {
     fn drop(&mut self) {
         self.stop_all();
+        unsafe {
+            CloseHandle(self.job);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct CloseWindowsCtx {
+    pid: u32,
+    class: Vec<u16>,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn close_window_cb(hwnd: win32::HWND, lparam: isize) -> i32 {
+    let ctx = &*(lparam as *const CloseWindowsCtx);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == ctx.pid {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 && buf[..len as usize] == ctx.class[..] {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    1
+}
+
+/// Post WM_CLOSE to every top-level window of `pid` whose class matches.
+#[cfg(windows)]
+fn close_windows_for_pid(pid: u32, class: &str) {
+    let ctx = CloseWindowsCtx {
+        pid,
+        class: class.encode_utf16().collect(),
+    };
+    unsafe {
+        EnumWindows(close_window_cb, &ctx as *const CloseWindowsCtx as isize);
     }
 }
 
@@ -344,23 +633,54 @@ fn service_is_active() -> bool {
     resp.status == WireStatus::Ok
 }
 
-/// Query the agent control pipe (PING) to tell whether the managed agent is
-/// actually servicing requests (not just a live process).
+/// Send one plain-text command over the agent's ACL'd control pipe
+/// (`ping` -> `pong`, `status` -> `agent: ok ...`, `revoke`, `release`).
+#[cfg(windows)]
+fn agent_control_cmd(cmd: &str) -> Result<String, String> {
+    let name = session_pipe_name(AGENT_CONTROL_SUFFIX).map_err(|e| e.to_string())?;
+    let mut conn = PipeConnection::connect(&name, 800)
+        .map_err(|e| format!("agent control pipe unavailable: {e}"))?;
+    conn.write_message(cmd.as_bytes())
+        .map_err(|e| format!("agent control write failed: {e}"))?;
+    let response = conn
+        .read_message()
+        .map_err(|e| format!("agent control read failed: {e}"))?;
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+#[cfg(windows)]
+struct AgentControlStatus {
+    active_sessions: usize,
+}
+
+/// Parse the agent control pipe's `status` reply:
+/// `agent: ok revoked_generation=0 release_generation=0 active_sessions=0`.
+#[cfg(windows)]
+fn agent_control_status() -> Result<AgentControlStatus, String> {
+    parse_agent_status(&agent_control_cmd("status")?)
+}
+
+#[cfg(windows)]
+fn parse_agent_status(response: &str) -> Result<AgentControlStatus, String> {
+    let trimmed = response.trim();
+    if !trimmed.starts_with("agent: ok") {
+        return Err(format!("unexpected agent status: {trimmed}"));
+    }
+    let active_sessions = trimmed
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("active_sessions="))
+        .and_then(|v| v.parse::<usize>().ok())
+        .ok_or_else(|| format!("agent status missing active_sessions: {trimmed}"))?;
+    Ok(AgentControlStatus { active_sessions })
+}
+
+/// True only when the managed agent answers `ping` with `pong`.
 #[cfg(windows)]
 fn agent_control_ok() -> bool {
-    let Ok(name) = session_pipe_name(AGENT_CONTROL_SUFFIX) else {
-        return false;
-    };
-    let Ok(mut conn) = PipeConnection::connect(&name, 800) else {
-        return false;
-    };
-    let Ok(()) = send_request(&mut conn, op::PING, 1, b"") else {
-        return false;
-    };
-    let Ok(resp) = recv_response(&mut conn) else {
-        return false;
-    };
-    resp.status == WireStatus::Ok
+    matches!(
+        agent_control_cmd("ping").as_deref().map(str::trim),
+        Ok("pong")
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -437,18 +757,37 @@ impl ViewerStatus {
     }
 }
 
+/// What the viewer's stderr stream has told us about the current session.
+#[cfg(windows)]
+#[derive(Default)]
+struct ViewerProbe {
+    connected: bool,
+    last_error: Option<String>,
+    last_line: String,
+}
+
 #[cfg(windows)]
 struct AppState {
     proc: ProcessManager,
-    connection_id: String,
+    /// True once this shell has written the session passcode profile / started
+    /// the host agent, i.e. the session files on disk belong to this instance
+    /// and must be cleared on exit. Stays false when another agent already
+    /// owned the session so a second DeskOmega instance never deletes the
+    /// running instance's files.
+    host_owned: bool,
+    connection_id: Mutex<String>,
     passcode: Mutex<String>,
     endpoint: Mutex<String>,
     host_agent_pid: Mutex<Option<u32>>,
     host_status: Mutex<HostStatus>,
+    host_error: Mutex<Option<String>>,
     service_status: Mutex<String>,
     allow_input: Mutex<bool>,
     viewer_pid: Mutex<Option<u32>>,
     viewer_status: Mutex<ViewerStatus>,
+    viewer_target: Mutex<String>,
+    viewer_error: Mutex<Option<String>>,
+    viewer_probe: Arc<Mutex<ViewerProbe>>,
     // Control window handles (owned by the main window).
     main_hwnd: win32::HWND,
     host_id_edit: win32::HWND,
@@ -456,10 +795,12 @@ struct AppState {
     host_pass_edit: win32::HWND,
     host_status_edit: win32::HWND,
     host_svc_edit: win32::HWND,
+    host_detail_edit: win32::HWND,
     viewer_addr_edit: win32::HWND,
+    viewer_pin_edit: win32::HWND,
     viewer_creds_edit: win32::HWND,
-    viewer_relay_edit: win32::HWND,
     viewer_state_edit: win32::HWND,
+    viewer_detail_edit: win32::HWND,
 }
 
 #[cfg(windows)]
@@ -467,25 +808,32 @@ impl AppState {
     fn new(main_hwnd: win32::HWND) -> Result<Self, String> {
         Ok(Self {
             proc: ProcessManager::new()?,
-            connection_id: connection_id(),
+            host_owned: false,
+            connection_id: Mutex::new("Not running".to_string()),
             passcode: Mutex::new(session_passcode()),
             endpoint: Mutex::new(AGENT_LISTEN.to_string()),
             host_agent_pid: Mutex::new(None),
             host_status: Mutex::new(HostStatus::Stopped),
+            host_error: Mutex::new(None),
             service_status: Mutex::new("Checking…".to_string()),
             allow_input: Mutex::new(false),
             viewer_pid: Mutex::new(None),
             viewer_status: Mutex::new(ViewerStatus::Idle),
+            viewer_target: Mutex::new(String::new()),
+            viewer_error: Mutex::new(None),
+            viewer_probe: Arc::new(Mutex::new(ViewerProbe::default())),
             main_hwnd,
             host_id_edit: 0,
             host_ep_edit: 0,
             host_pass_edit: 0,
             host_status_edit: 0,
             host_svc_edit: 0,
+            host_detail_edit: 0,
             viewer_addr_edit: 0,
+            viewer_pin_edit: 0,
             viewer_creds_edit: 0,
-            viewer_relay_edit: 0,
             viewer_state_edit: 0,
+            viewer_detail_edit: 0,
         })
     }
 }
@@ -501,12 +849,39 @@ fn set_edit_text(hwnd: win32::HWND, text: &str) {
     }
 }
 
+/// Update an edit control only when the text actually changed, so the
+/// periodic refresh does not disturb selection or repaint needlessly.
+#[cfg(windows)]
+fn set_edit_text_if_changed(hwnd: win32::HWND, text: &str) {
+    if get_edit_text(hwnd) != text {
+        set_edit_text(hwnd, text);
+    }
+}
+
 #[cfg(windows)]
 fn get_edit_text(hwnd: win32::HWND) -> String {
     unsafe {
-        let mut buf = [0u16; 512];
+        let mut buf = [0u16; 2048];
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+}
+
+#[cfg(windows)]
+fn copy_to_clipboard(hwnd: win32::HWND, text: &str) {
+    let wide = to_wide(text);
+    unsafe {
+        if OpenClipboard(hwnd) != 0 {
+            EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, (wide.len() * 2) as isize);
+            if hmem != 0 {
+                let ptr = GlobalLock(hmem) as *mut u16;
+                core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                GlobalUnlock(hmem);
+                SetClipboardData(CF_UNICODETEXT, hmem);
+            }
+            CloseClipboard();
+        }
     }
 }
 
@@ -594,26 +969,22 @@ fn create_checkbox(
 }
 
 #[cfg(windows)]
-fn create_edit(
+fn create_edit_with_style(
     hwnd_parent: win32::HWND,
     x: i32,
     y: i32,
     w: i32,
     h: i32,
     text: &str,
-    readonly: bool,
+    extra_style: u32,
     ctrl_id: u32,
 ) -> win32::HWND {
     unsafe {
-        let mut style = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT;
-        if readonly {
-            style |= ES_READONLY;
-        }
         CreateWindowExW(
             0,
             to_wide("EDIT").as_ptr(),
             to_wide(text).as_ptr(),
-            style,
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT | extra_style,
             x,
             y,
             w,
@@ -624,6 +995,45 @@ fn create_edit(
             core::ptr::null_mut(),
         )
     }
+}
+
+#[cfg(windows)]
+fn create_edit(
+    hwnd_parent: win32::HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+    readonly: bool,
+    ctrl_id: u32,
+) -> win32::HWND {
+    let style = if readonly { ES_READONLY } else { 0 };
+    create_edit_with_style(hwnd_parent, x, y, w, h, text, style, ctrl_id)
+}
+
+#[cfg(windows)]
+fn create_password_edit(
+    hwnd_parent: win32::HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    ctrl_id: u32,
+) -> win32::HWND {
+    create_edit_with_style(hwnd_parent, x, y, w, h, "", ES_PASSWORD, ctrl_id)
+}
+
+#[cfg(windows)]
+fn create_multiline_edit(
+    hwnd_parent: win32::HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+) -> win32::HWND {
+    create_edit_with_style(hwnd_parent, x, y, w, h, text, ES_MULTILINE | ES_READONLY, 0)
 }
 
 #[cfg(windows)]
@@ -684,7 +1094,7 @@ where
 #[cfg(windows)]
 fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     st.main_hwnd = hwnd;
-    let (w, h) = (920, 560);
+    let (w, h) = (920, 600);
     unsafe {
         SetWindowPos(hwnd, 0, 100, 100, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -702,86 +1112,68 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
         panel_h,
         "Allow Remote Access (Host)",
     );
+    let lx = 40;
+    let lw = panel_w - 20;
     let mut cy = y_top + 30;
 
-    create_label(hwnd, 40, cy, panel_w, 20, "Connection ID:");
-    cy += 22;
-    st.host_id_edit = create_edit(hwnd, 40, cy, panel_w - 60, 24, "", true, 0);
-    set_edit_text(st.host_id_edit, &st.connection_id);
+    create_label(hwnd, lx, cy, lw, 18, "Connection ID (TLS cert SHA-256):");
+    cy += 20;
+    st.host_id_edit = create_edit(hwnd, lx, cy, lw - 70, 22, "", true, 0);
+    set_edit_text(st.host_id_edit, &st.connection_id.lock().unwrap());
+    create_button(hwnd, lx + lw - 64, cy, 64, 22, "Copy", id::HOST_COPY_ID);
     cy += 34;
 
-    create_label(hwnd, 40, cy, panel_w, 20, "Endpoint (loopback):");
-    cy += 22;
-    st.host_ep_edit = create_edit(hwnd, 40, cy, panel_w - 60, 24, "", true, 0);
+    create_label(hwnd, lx, cy, lw, 18, "Endpoint (loopback):");
+    cy += 20;
+    st.host_ep_edit = create_edit(hwnd, lx, cy, lw, 22, "", true, 0);
     set_edit_text(st.host_ep_edit, &st.endpoint.lock().unwrap());
     cy += 34;
 
-    create_label(hwnd, 40, cy, panel_w, 20, "Session passcode:");
-    cy += 22;
-    st.host_pass_edit = create_edit(hwnd, 40, cy, panel_w - 150, 24, "", true, 0);
+    create_label(hwnd, lx, cy, lw, 18, "Session passcode:");
+    cy += 20;
+    st.host_pass_edit = create_edit(hwnd, lx, cy, lw - 164, 22, "", true, 0);
     set_edit_text(st.host_pass_edit, &st.passcode.lock().unwrap());
     create_button(
         hwnd,
-        40 + panel_w - 130,
+        lx + lw - 158,
         cy,
-        60,
-        24,
+        62,
+        22,
         "Copy",
         id::HOST_COPY_PASSCODE,
     );
-    create_button(
-        hwnd,
-        40 + panel_w - 60,
-        cy,
-        50,
-        24,
-        "Regenerate",
-        id::HOST_REGEN,
-    );
+    create_button(hwnd, lx + lw - 90, cy, 90, 22, "Regenerate", id::HOST_REGEN);
     cy += 34;
 
-    create_label(hwnd, 40, cy, panel_w, 20, "Agent status:");
-    cy += 22;
-    st.host_status_edit = create_edit(hwnd, 40, cy, panel_w - 120, 24, "", true, 0);
+    create_label(hwnd, lx, cy, lw, 18, "Agent status:");
+    cy += 20;
+    st.host_status_edit = create_edit(hwnd, lx, cy, lw - 144, 22, "", true, 0);
     set_edit_text(st.host_status_edit, HostStatus::Stopped.as_str());
-    create_button(
-        hwnd,
-        40 + panel_w - 100,
-        cy,
-        50,
-        24,
-        "Start",
-        id::HOST_START,
-    );
-    create_button(hwnd, 40 + panel_w - 40, cy, 50, 24, "Stop", id::HOST_STOP);
-    cy += 34;
+    create_button(hwnd, lx + lw - 138, cy, 68, 22, "Start", id::HOST_START);
+    create_button(hwnd, lx + lw - 64, cy, 64, 22, "Stop", id::HOST_STOP);
+    cy += 32;
 
     create_checkbox(
         hwnd,
-        40,
+        lx,
         cy,
-        panel_w,
-        24,
+        lw,
+        22,
         "Allow live input (--allow-input)",
         id::HOST_ALLOW_INPUT,
     );
+    cy += 30;
+
+    create_label(hwnd, lx, cy, lw, 18, "Service support:");
+    cy += 20;
+    st.host_svc_edit = create_edit(hwnd, lx, cy, lw, 22, "", true, 0);
+    set_edit_text(st.host_svc_edit, &st.service_status.lock().unwrap());
     cy += 34;
 
-    create_label(hwnd, 40, cy, panel_w, 20, "Service support:");
-    cy += 22;
-    st.host_svc_edit = create_edit(hwnd, 40, cy, panel_w - 60, 24, "", true, 0);
-    set_edit_text(st.host_svc_edit, &st.service_status.lock().unwrap());
-    cy += 40;
+    create_button(hwnd, lx, cy, lw, 32, "Disconnect / Revoke", id::HOST_REVOKE);
+    cy += 42;
 
-    create_button(
-        hwnd,
-        40,
-        cy,
-        panel_w - 60,
-        32,
-        "Disconnect / Revoke",
-        id::HOST_STOP,
-    );
+    st.host_detail_edit = create_multiline_edit(hwnd, lx, cy, lw, 82, "");
 
     // ----- Right panel: Viewer / "Control Remote PC" -----
     let x2 = 20 + panel_w + 20;
@@ -793,36 +1185,43 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
         panel_h,
         "Control Remote PC (Viewer)",
     );
+    let rx = x2 + 20;
+    let rw = panel_w - 20;
     let mut cy2 = y_top + 30;
 
-    create_label(hwnd, x2 + 20, cy2, panel_w, 20, "Remote address (ip:port):");
-    cy2 += 22;
-    st.viewer_addr_edit = create_edit(
+    create_label(hwnd, rx, cy2, rw, 18, "Remote address (ip:port):");
+    cy2 += 20;
+    st.viewer_addr_edit = create_edit(hwnd, rx, cy2, rw, 22, "127.0.0.1:4433", false, 0);
+    cy2 += 34;
+
+    create_label(
         hwnd,
-        x2 + 20,
+        rx,
         cy2,
-        panel_w - 60,
-        24,
-        "127.0.0.1:4433",
-        false,
-        0,
+        rw,
+        18,
+        "Host certificate (.der file) or SHA-256 fingerprint:",
     );
+    cy2 += 20;
+    st.viewer_pin_edit = create_edit(hwnd, rx, cy2, rw, 22, "", false, 0);
     cy2 += 34;
 
-    create_label(hwnd, x2 + 20, cy2, panel_w, 20, "Passcode / credentials:");
-    cy2 += 22;
-    st.viewer_creds_edit = create_edit(hwnd, x2 + 20, cy2, panel_w - 60, 24, "", false, 0);
+    create_label(
+        hwnd,
+        rx,
+        cy2,
+        rw,
+        18,
+        "Session passcode (sent to viewer over stdin):",
+    );
+    cy2 += 20;
+    st.viewer_creds_edit = create_password_edit(hwnd, rx, cy2, rw, 22, 0);
     cy2 += 34;
 
-    create_label(hwnd, x2 + 20, cy2, panel_w, 20, "Relay address (optional):");
-    cy2 += 22;
-    st.viewer_relay_edit = create_edit(hwnd, x2 + 20, cy2, panel_w - 60, 24, "", false, 0);
-    cy2 += 34;
-
-    create_button(hwnd, x2 + 20, cy2, 80, 32, "Connect", id::VIEWER_CONNECT);
+    create_button(hwnd, rx, cy2, 90, 32, "Connect", id::VIEWER_CONNECT);
     create_button(
         hwnd,
-        x2 + 20 + 90,
+        rx + 100,
         cy2,
         90,
         32,
@@ -831,10 +1230,20 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     );
     cy2 += 44;
 
-    create_label(hwnd, x2 + 20, cy2, panel_w, 20, "Connection state:");
-    cy2 += 22;
-    st.viewer_state_edit = create_edit(hwnd, x2 + 20, cy2, panel_w - 60, 24, "Idle", true, 0);
+    create_label(hwnd, rx, cy2, rw, 18, "Connection state:");
+    cy2 += 20;
+    st.viewer_state_edit = create_edit(hwnd, rx, cy2, rw, 22, "Idle", true, 0);
     set_edit_text(st.viewer_state_edit, ViewerStatus::Idle.as_str());
+    cy2 += 34;
+
+    st.viewer_detail_edit = create_multiline_edit(hwnd, rx, cy2, rw, 120, "");
+    set_edit_text(
+        st.viewer_detail_edit,
+        "Copy the Connection ID (certificate fingerprint) and Session passcode from the host panel into these fields, then press Connect. The remote screen opens in a separate viewer overlay window.",
+    );
+
+    // Reflect current status immediately.
+    refresh_status(st);
 }
 
 #[cfg(windows)]
@@ -844,90 +1253,248 @@ fn refresh_status(st: &mut AppState) {
     *st.service_status.lock().unwrap() = if active {
         "Active".to_string()
     } else {
-        "Not Installed".to_string()
+        "Not installed".to_string()
     };
 
-    // Host agent liveness + control-pipe responsiveness.
-    let agent_alive = st
-        .host_agent_pid
-        .lock()
-        .unwrap()
-        .is_some_and(|pid| st.proc.process_alive_by_pid(pid));
-    let host_status = if !agent_alive {
-        HostStatus::Stopped
-    } else if agent_control_ok() {
-        HostStatus::Ready
-    } else {
-        HostStatus::Starting
-    };
+    // --- Host: liveness, control pipe, and actual remote session count ---
+    let agent_pid = *st.host_agent_pid.lock().unwrap();
+    let mut host_status = HostStatus::Stopped;
+    let mut connection_id = "Not running".to_string();
+    match agent_pid {
+        Some(pid) if st.proc.process_alive_by_pid(pid) => match agent_control_status() {
+            Ok(control) => {
+                host_status = if control.active_sessions > 0 {
+                    HostStatus::Connected
+                } else {
+                    HostStatus::Ready
+                };
+                connection_id = cert_pin_hex().unwrap_or_else(|| "Starting…".to_string());
+                // Control pipe answered correctly: no configuration error.
+                *st.host_error.lock().unwrap() = None;
+            }
+            Err(e) => {
+                host_status = HostStatus::Starting;
+                // A reachable control pipe that replies with something we do
+                // not understand (e.g. mismatched agent version) is an error,
+                // not a forever-"Starting" state.
+                if e.starts_with("unexpected agent status") || e.starts_with("agent status missing")
+                {
+                    *st.host_error.lock().unwrap() = Some(e);
+                }
+            }
+        },
+        Some(pid) => {
+            // The child exited without us stopping it: report why.
+            *st.host_agent_pid.lock().unwrap() = None;
+            st.proc.forget_pid(pid);
+            let reason = agent_log_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|text| last_line_of(&text))
+                .filter(|line| line.starts_with("agent:"));
+            *st.host_error.lock().unwrap() = Some(match reason {
+                Some(line) => format!("agent.exe exited: {}", truncate_chars(&line, 140)),
+                None => "agent.exe exited unexpectedly".to_string(),
+            });
+            host_status = HostStatus::Stopped;
+        }
+        None => {}
+    }
     *st.host_status.lock().unwrap() = host_status;
+    *st.connection_id.lock().unwrap() = connection_id.clone();
 
-    // Viewer liveness.
-    let viewer_alive = st
-        .viewer_pid
-        .lock()
-        .unwrap()
-        .is_some_and(|pid| st.proc.process_alive_by_pid(pid));
-    if viewer_alive {
-        *st.viewer_status.lock().unwrap() = ViewerStatus::Connected;
-        *st.host_status.lock().unwrap() = HostStatus::Connected;
-    } else if *st.viewer_status.lock().unwrap() == ViewerStatus::Connecting {
-        *st.viewer_status.lock().unwrap() = ViewerStatus::Disconnected;
+    // --- Viewer: child liveness + stderr-derived session state ---
+    let viewer_pid = *st.viewer_pid.lock().unwrap();
+    let mut viewer_status = *st.viewer_status.lock().unwrap();
+    match viewer_pid {
+        Some(pid) if st.proc.process_alive_by_pid(pid) => {
+            let connected = st.viewer_probe.lock().unwrap().connected;
+            viewer_status = if connected {
+                ViewerStatus::Connected
+            } else {
+                ViewerStatus::Connecting
+            };
+        }
+        Some(pid) => {
+            *st.viewer_pid.lock().unwrap() = None;
+            st.proc.forget_pid(pid);
+            viewer_status = ViewerStatus::Disconnected;
+        }
+        None => {
+            if viewer_status == ViewerStatus::Connecting {
+                viewer_status = ViewerStatus::Disconnected;
+            }
+        }
     }
+    *st.viewer_status.lock().unwrap() = viewer_status;
 
-    // Write text to controls.
-    unsafe {
-        set_edit_text(st.host_status_edit, st.host_status.lock().unwrap().as_str());
-        set_edit_text(st.host_svc_edit, &st.service_status.lock().unwrap());
-        set_edit_text(
-            st.viewer_state_edit,
-            st.viewer_status.lock().unwrap().as_str(),
-        );
-        InvalidateRect(st.main_hwnd, core::ptr::null_mut(), 0);
-        UpdateWindow(st.main_hwnd);
+    let host_error = st.host_error.lock().unwrap().clone();
+    let host_status_text = if host_error.is_some() {
+        "Error".to_string()
+    } else {
+        host_status.as_str().to_string()
+    };
+
+    let host_detail = match (host_status, host_error) {
+        (_, Some(e)) => format!("Agent error: {e}"),
+        (HostStatus::Stopped, None) => {
+            "Host is stopped. Press Start to accept a remote session.".to_string()
+        }
+        (HostStatus::Starting, None) => {
+            "Starting agent.exe and waiting for its control pipe…".to_string()
+        }
+        (HostStatus::Ready, None) => format!(
+            "Ready for a remote session on {}. Share the Connection ID (certificate fingerprint) and Session passcode with the remote viewer. Enable 'Allow live input' to permit keyboard/mouse control.",
+            st.endpoint.lock().unwrap()
+        ),
+        (HostStatus::Connected, None) => format!(
+            "Remote session active on {}. Press 'Disconnect / Revoke' to end the session and invalidate the passcode.",
+            st.endpoint.lock().unwrap()
+        ),
+    };
+    let viewer_detail = {
+        let probe = st.viewer_probe.lock().unwrap();
+        let probe_connected = probe.connected;
+        let probe_error = probe.last_error.clone();
+        let probe_last_line = probe.last_line.clone();
+        drop(probe);
+        let error = probe_error.or_else(|| st.viewer_error.lock().unwrap().clone());
+        let target = st.viewer_target.lock().unwrap().clone();
+        match viewer_status {
+            ViewerStatus::Idle => "Not connected. Enter the host's address, certificate fingerprint and passcode, then press Connect.".to_string(),
+            ViewerStatus::Connecting => format!(
+                "Connecting to {target} — waiting for the remote agent to authenticate this viewer…"
+            ),
+            ViewerStatus::Connected => format!(
+                "Connected to {target}. The remote screen is shown in the separate viewer overlay window (hotkeys: Ctrl+Alt+O opacity preset, Ctrl+Alt+T click-through, Ctrl+Alt+H hide/show)."
+            ),
+            ViewerStatus::Disconnected => match error {
+                Some(e) => format!("Disconnected: {e}"),
+                None if probe_connected => "Disconnected.".to_string(),
+                // The viewer exited without a recognized error line: show its
+                // last diagnostic so failures are never silent.
+                None if !probe_last_line.is_empty() => {
+                    format!("Disconnected. Viewer exited; last output: {probe_last_line}")
+                }
+                None => "Disconnected.".to_string(),
+            },
+        }
+    };
+
+    let viewer_status_text = if viewer_status == ViewerStatus::Idle {
+        "Idle".to_string()
+    } else if viewer_status == ViewerStatus::Connecting {
+        "Connecting".to_string()
+    } else if viewer_status == ViewerStatus::Connected {
+        "Connected".to_string()
+    } else {
+        "Disconnected".to_string()
+    };
+
+    // Write text to controls (only changed controls repaint).
+    set_edit_text_if_changed(st.host_id_edit, &connection_id);
+    set_edit_text_if_changed(st.host_status_edit, &host_status_text);
+    set_edit_text_if_changed(st.host_svc_edit, &st.service_status.lock().unwrap());
+    set_edit_text_if_changed(st.host_detail_edit, &host_detail);
+    set_edit_text_if_changed(st.viewer_state_edit, &viewer_status_text);
+    set_edit_text_if_changed(st.viewer_detail_edit, &viewer_detail);
+}
+
+/// SHA-256 fingerprint (hex) of the managed agent's exported TLS certificate,
+/// or None if the agent has not written it yet.
+#[cfg(windows)]
+fn cert_pin_hex() -> Option<String> {
+    let bytes = std::fs::read(cert_path().ok()?).ok()?;
+    if bytes.is_empty() {
+        return None;
     }
+    let digest = security::update::sha256_bytes(&bytes);
+    Some(hex_encode(&digest))
 }
 
 // ---------------------------------------------------------------------------
 // Process control actions (Windows only)
 // ---------------------------------------------------------------------------
 
-/// Core agent spawning (no re-borrow of AppState). Callers must already hold
-/// `&mut AppState` when they need to mutate other fields first.
+/// Core agent spawning. Writes the current session passcode into a dedicated
+/// Argon2id profile (via stdin), then starts `agent.exe` with unattended login
+/// enabled and exports its pinned TLS certificate for the viewer.
 #[cfg(windows)]
 fn start_agent_inner(st: &mut AppState) {
+    *st.host_error.lock().unwrap() = None;
     let allow_input = *st.allow_input.lock().unwrap();
     let grant = match local_grant(allow_input) {
         Some(g) => g,
         None => {
             *st.host_status.lock().unwrap() = HostStatus::Stopped;
+            *st.host_error.lock().unwrap() = Some("could not create a local session grant".into());
             return;
         }
     };
     // Defense: never run a host without at least screen_view.
     if !grant.has_permission(Capability::ScreenView) {
         *st.host_status.lock().unwrap() = HostStatus::Stopped;
+        *st.host_error.lock().unwrap() = Some("local session grant lacks screen_view".into());
         return;
     }
-    match locate_sibling("agent.exe") {
-        Ok(exe) => {
-            let mut cmd = Command::new(exe);
-            cmd.arg("--listen").arg(AGENT_LISTEN);
-            if allow_input {
-                cmd.arg("--allow-input");
-            }
-            match st.proc.spawn(cmd) {
-                Ok(pid) => {
-                    *st.host_agent_pid.lock().unwrap() = Some(pid);
-                    *st.host_status.lock().unwrap() = HostStatus::Starting;
-                }
-                Err(e) => {
-                    *st.host_status.lock().unwrap() = HostStatus::Stopped;
-                    eprintln!("deskomega: failed to start agent: {e}");
-                }
-            }
+    let exe = match locate_sibling("agent.exe") {
+        Ok(e) => e,
+        Err(e) => {
+            *st.host_status.lock().unwrap() = HostStatus::Stopped;
+            *st.host_error.lock().unwrap() = Some(e);
+            return;
         }
-        Err(e) => eprintln!("deskomega: {e}"),
+    };
+    if agent_control_ok() {
+        *st.host_status.lock().unwrap() = HostStatus::Stopped;
+        *st.host_error.lock().unwrap() =
+            Some("another agent is already running in this Windows session".into());
+        return;
+    }
+    let profile = match unattended_path() {
+        Ok(p) => p,
+        Err(e) => {
+            *st.host_status.lock().unwrap() = HostStatus::Stopped;
+            *st.host_error.lock().unwrap() = Some(e);
+            return;
+        }
+    };
+    let cert = match cert_path() {
+        Ok(p) => p,
+        Err(e) => {
+            *st.host_status.lock().unwrap() = HostStatus::Stopped;
+            *st.host_error.lock().unwrap() = Some(e);
+            return;
+        }
+    };
+    let passcode = st.passcode.lock().unwrap().clone();
+    if let Err(e) = configure_host_password(&exe, &profile, &passcode) {
+        *st.host_status.lock().unwrap() = HostStatus::Stopped;
+        *st.host_error.lock().unwrap() = Some(e);
+        return;
+    }
+    // The profile has been (re)written by this instance: we now own the
+    // session files and must clear them when DeskOmega exits.
+    st.host_owned = true;
+    let _ = std::fs::remove_file(&cert);
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--listen").arg(AGENT_LISTEN);
+    cmd.arg("--unattended").arg(&profile);
+    cmd.arg("--cert-out").arg(&cert);
+    if allow_input {
+        cmd.arg("--allow-input");
+    }
+    let log_path = agent_log_path();
+    match st.proc.spawn_logged(cmd, log_path.as_deref()) {
+        Ok(pid) => {
+            *st.host_agent_pid.lock().unwrap() = Some(pid);
+            *st.host_status.lock().unwrap() = HostStatus::Starting;
+            *st.connection_id.lock().unwrap() = "Starting…".to_string();
+        }
+        Err(e) => {
+            *st.host_status.lock().unwrap() = HostStatus::Stopped;
+            *st.host_error.lock().unwrap() = Some(format!("failed to start agent.exe: {e}"));
+        }
     }
 }
 
@@ -941,39 +1508,125 @@ fn start_agent(hwnd: win32::HWND) {
     });
 }
 
+/// Stop the managed agent and invalidate access: revoke input over the
+/// control pipe, stop the agent, delete the Argon2id profile and exported
+/// certificate, and rotate the session passcode.
 #[cfg(windows)]
-fn spawn_viewer(hwnd: win32::HWND, addr: &str, _creds: &str) {
+fn revoke_host(hwnd: win32::HWND) {
+    // Never touch session files that belong to another instance's agent.
+    let owned = with_state(hwnd, |st| st.host_owned).unwrap_or(false);
+    if !owned {
+        return;
+    }
+    let _ = agent_control_cmd("revoke");
     with_state_mut(hwnd, |st| {
-        if let Some(pid) = st.viewer_pid.lock().unwrap().take() {
+        if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
             st.proc.stop_by_pid(pid);
         }
-        *st.viewer_status.lock().unwrap() = ViewerStatus::Connecting;
+        *st.host_status.lock().unwrap() = HostStatus::Stopped;
+        *st.host_error.lock().unwrap() = None;
+        *st.connection_id.lock().unwrap() = "Not running".to_string();
+        st.host_owned = false;
     });
-    match locate_sibling("viewer.exe") {
-        Ok(exe) => {
-            let mut cmd = Command::new(exe);
-            cmd.arg("--connect").arg(addr);
-            // Credentials are supplied through the pinned-certificate / pairing
-            // flow, never placed on the command line and never logged.
-            match with_state_mut(hwnd, |st| st.proc.spawn(cmd)) {
-                Some(Ok(pid)) => {
-                    with_state_mut(hwnd, |st| *st.viewer_pid.lock().unwrap() = Some(pid));
-                }
-                Some(Err(e)) => {
-                    with_state_mut(hwnd, |st| {
-                        *st.viewer_status.lock().unwrap() = ViewerStatus::Disconnected
-                    });
-                    eprintln!("deskomega: failed to start viewer: {e}");
-                }
-                None => {
-                    with_state_mut(hwnd, |st| {
-                        *st.viewer_status.lock().unwrap() = ViewerStatus::Disconnected
-                    });
-                    eprintln!("deskomega: failed to start viewer: state unavailable");
-                }
-            }
+    clear_host_password();
+    if let Ok(cert) = cert_path() {
+        let _ = std::fs::remove_file(cert);
+    }
+    let new_pass = session_passcode();
+    with_state_mut(hwnd, |st| {
+        *st.passcode.lock().unwrap() = new_pass.clone();
+        set_edit_text(st.host_pass_edit, &new_pass);
+    });
+}
+
+#[cfg(windows)]
+fn stop_host(hwnd: win32::HWND) {
+    with_state_mut(hwnd, |st| {
+        if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
+            st.proc.stop_by_pid(pid);
         }
-        Err(e) => eprintln!("deskomega: {e}"),
+        *st.host_status.lock().unwrap() = HostStatus::Stopped;
+        *st.host_error.lock().unwrap() = None;
+        *st.connection_id.lock().unwrap() = "Not running".to_string();
+    });
+}
+
+#[cfg(windows)]
+fn spawn_viewer(hwnd: win32::HWND, addr: &str, pin_input: &str, passcode: &str) {
+    let addr = addr.trim().to_string();
+    let pin_input = pin_input.trim().to_string();
+
+    // Stop any previous viewer and reset the session probe.
+    with_state_mut(hwnd, |st| {
+        if let Some(pid) = st.viewer_pid.lock().unwrap().take() {
+            st.proc.stop_by_pid_gracefully(pid, VIEWER_OVERLAY_CLASS);
+        }
+        *st.viewer_status.lock().unwrap() = ViewerStatus::Idle;
+        *st.viewer_error.lock().unwrap() = None;
+        *st.viewer_target.lock().unwrap() = addr.clone();
+        st.viewer_probe = Arc::new(Mutex::new(ViewerProbe::default()));
+    });
+
+    let fail = |hwnd: win32::HWND, msg: String| {
+        with_state_mut(hwnd, |st| {
+            *st.viewer_status.lock().unwrap() = ViewerStatus::Disconnected;
+            *st.viewer_error.lock().unwrap() = Some(msg);
+        });
+    };
+
+    if addr.is_empty() {
+        fail(hwnd, "remote address is required (ip:port)".into());
+        return;
+    }
+    if pin_input.is_empty() {
+        fail(
+            hwnd,
+            "host certificate file or SHA-256 fingerprint is required".into(),
+        );
+        return;
+    }
+    let exe = match locate_sibling("viewer.exe") {
+        Ok(e) => e,
+        Err(e) => {
+            fail(hwnd, e);
+            return;
+        }
+    };
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("--connect").arg(&addr);
+    if pin_input.len() == 64 && pin_input.bytes().all(|b| b.is_ascii_hexdigit()) {
+        cmd.arg("--fingerprint").arg(pin_input.to_ascii_lowercase());
+    } else {
+        cmd.arg("--cert").arg(&pin_input);
+    }
+    // Keyboard/mouse are only sent when the agent-issued SessionGrant allows
+    // them, so requesting control never bypasses the agent's permission gate.
+    cmd.arg("--control");
+
+    // The passcode is supplied on stdin only (never on the command line).
+    let password = passcode.trim();
+    let stdin_data = if password.is_empty() {
+        Vec::new()
+    } else {
+        cmd.arg("--password-stdin");
+        format!("{password}\n").into_bytes()
+    };
+
+    let probe = with_state(hwnd, |st| Arc::clone(&st.viewer_probe))
+        .unwrap_or_else(|| Arc::new(Mutex::new(ViewerProbe::default())));
+    let spawned = with_state_mut(hwnd, |st| {
+        st.proc.spawn_viewer(cmd, &stdin_data, Arc::clone(&probe))
+    });
+    match spawned {
+        Some(Ok(pid)) => {
+            with_state_mut(hwnd, |st| {
+                *st.viewer_pid.lock().unwrap() = Some(pid);
+                *st.viewer_status.lock().unwrap() = ViewerStatus::Connecting;
+            });
+        }
+        Some(Err(e)) => fail(hwnd, format!("failed to start viewer.exe: {e}")),
+        None => fail(hwnd, "internal state unavailable".into()),
     }
 }
 
@@ -1007,13 +1660,26 @@ unsafe extern "system" fn wndproc(
             SetTimer(hwnd, TIMER_ID_STATUS, STATUS_POLL_MS, None);
             // Auto-start host mode (agent) on launch.
             start_agent(hwnd);
+            with_state_mut(hwnd, refresh_status);
             0
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_ID_STATUS);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
             if !ptr.is_null() {
-                let _ = Box::from_raw(ptr);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                // Dropping AppState stops every child (viewer + agent) through
+                // ProcessManager, and closing the Job Object guarantees it.
+                let state = Box::from_raw(ptr);
+                let owned = state.host_owned;
+                drop(state);
+                if owned {
+                    // Do not leave this session's host access usable after exit.
+                    clear_host_password();
+                    if let Ok(cert) = cert_path() {
+                        let _ = std::fs::remove_file(cert);
+                    }
+                }
             }
             PostQuitMessage(0);
             0
@@ -1029,44 +1695,50 @@ unsafe extern "system" fn wndproc(
             match cmd_id {
                 id::HOST_START => {
                     start_agent(hwnd);
+                    with_state_mut(hwnd, refresh_status);
                 }
                 id::HOST_STOP => {
-                    with_state_mut(hwnd, |st| {
-                        if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
-                            st.proc.stop_by_pid(pid);
-                        }
-                        *st.host_status.lock().unwrap() = HostStatus::Stopped;
-                    });
+                    stop_host(hwnd);
+                    with_state_mut(hwnd, refresh_status);
+                }
+                id::HOST_REVOKE => {
+                    revoke_host(hwnd);
+                    with_state_mut(hwnd, refresh_status);
                 }
                 id::HOST_ALLOW_INPUT => {
                     let checked = SendMessageW(lparam as win32::HWND, BM_GETCHECK, 0, 0) != 0;
                     with_state_mut(hwnd, |st| {
-                        *st.allow_input.lock().unwrap() = checked;
-                        if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
-                            st.proc.stop_by_pid(pid);
+                        let changed = {
+                            let mut allow = st.allow_input.lock().unwrap();
+                            let changed = *allow != checked;
+                            *allow = checked;
+                            changed
+                        };
+                        // Restart a running agent so the new input policy takes
+                        // effect (the grant is issued per session).
+                        if changed && st.host_agent_pid.lock().unwrap().is_some() {
+                            if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
+                                st.proc.stop_by_pid(pid);
+                            }
+                            start_agent_inner(st);
                         }
-                        *st.host_status.lock().unwrap() = HostStatus::Starting;
-                        start_agent_inner(st);
                     });
+                    with_state_mut(hwnd, refresh_status);
+                }
+                id::HOST_COPY_ID => {
+                    if let Some(cid) =
+                        with_state(hwnd, |st| st.connection_id.lock().unwrap().clone())
+                    {
+                        if cid.len() == 64 {
+                            copy_to_clipboard(hwnd, &cid);
+                        }
+                    }
                 }
                 id::HOST_COPY_PASSCODE => {
                     if let Some(passcode) =
                         with_state(hwnd, |st| st.passcode.lock().unwrap().clone())
                     {
-                        let wide = to_wide(&passcode);
-                        unsafe {
-                            if OpenClipboard(hwnd) != 0 {
-                                EmptyClipboard();
-                                let hmem = GlobalAlloc(GMEM_MOVEABLE, (wide.len() * 2) as isize);
-                                if hmem != 0 {
-                                    let ptr = GlobalLock(hmem) as *mut u16;
-                                    core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                                    GlobalUnlock(hmem);
-                                    SetClipboardData(CF_UNICODETEXT, hmem);
-                                }
-                                CloseClipboard();
-                            }
-                        }
+                        copy_to_clipboard(hwnd, &passcode);
                     }
                 }
                 id::HOST_REGEN => {
@@ -1075,23 +1747,41 @@ unsafe extern "system" fn wndproc(
                         *st.passcode.lock().unwrap() = new_pass.clone();
                         set_edit_text(st.host_pass_edit, &new_pass);
                     });
+                    // A running agent loaded the previous profile at startup;
+                    // restart it with the new passcode now.
+                    let running = with_state(hwnd, |st| {
+                        st.host_agent_pid
+                            .lock()
+                            .unwrap()
+                            .is_some_and(|pid| st.proc.process_alive_by_pid(pid))
+                    })
+                    .unwrap_or(false);
+                    if running {
+                        start_agent(hwnd);
+                        with_state_mut(hwnd, refresh_status);
+                    }
                 }
                 id::VIEWER_CONNECT => {
                     let addr =
                         get_edit_text(with_state(hwnd, |st| st.viewer_addr_edit).unwrap_or(0));
+                    let pin = get_edit_text(with_state(hwnd, |st| st.viewer_pin_edit).unwrap_or(0));
                     let creds =
                         get_edit_text(with_state(hwnd, |st| st.viewer_creds_edit).unwrap_or(0));
                     // Credentials are intentionally not logged or persisted.
-                    let _ = creds;
-                    spawn_viewer(hwnd, &addr, &creds);
+                    spawn_viewer(hwnd, &addr, &pin, &creds);
+                    with_state_mut(hwnd, refresh_status);
                 }
                 id::VIEWER_DISCONNECT => {
                     with_state_mut(hwnd, |st| {
                         if let Some(pid) = st.viewer_pid.lock().unwrap().take() {
-                            st.proc.stop_by_pid(pid);
+                            st.proc.stop_by_pid_gracefully(pid, VIEWER_OVERLAY_CLASS);
                         }
-                        *st.viewer_status.lock().unwrap() = ViewerStatus::Disconnected;
+                        *st.viewer_status.lock().unwrap() = ViewerStatus::Idle;
+                        *st.viewer_error.lock().unwrap() = None;
+                        *st.viewer_target.lock().unwrap() = String::new();
+                        st.viewer_probe = Arc::new(Mutex::new(ViewerProbe::default()));
                     });
+                    with_state_mut(hwnd, refresh_status);
                 }
                 _ => {}
             }
@@ -1161,7 +1851,7 @@ fn main() {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             920,
-            560,
+            600,
             0,
             core::ptr::null_mut(),
             hinst,
@@ -1214,17 +1904,64 @@ fn run_smoke_test() {
         }
     }
 
-    // 2. Generate connection ID + session credential.
-    let cid = connection_id();
+    // 2. Generate a session passcode (never printed).
     let pass = session_passcode();
-    if cid.is_empty() || pass.is_empty() {
-        failures.push("empty connection id or passcode".to_string());
+    if pass.len() != 12 {
+        failures.push("session passcode has unexpected length".to_string());
     } else {
-        println!("[smoke] connection id: {cid}");
-        println!("[smoke] session passcode: {pass}");
+        println!("[smoke] generated session passcode ({} chars)", pass.len());
     }
 
-    // 3. Start + stop a managed child (agent.exe) without orphans.
+    // 3. Round-trip the Argon2id profile via stdin password setup, using a
+    //    temporary profile so no real host state is touched.
+    match locate_sibling("agent.exe") {
+        Ok(exe) => {
+            let temp_profile =
+                std::env::temp_dir().join(format!("deskomega-smoke-{}.bin", std::process::id()));
+            match configure_host_password(&exe, &temp_profile, &pass) {
+                Ok(()) => {
+                    if temp_profile.is_file() {
+                        println!("[smoke] passcode profile created via stdin");
+                    } else {
+                        failures.push("passcode profile not written".to_string());
+                    }
+                    // Clear it again through the agent's --clear-password mode.
+                    let mut cmd = Command::new(&exe);
+                    cmd.arg("--clear-password")
+                        .arg("--unattended")
+                        .arg(&temp_profile);
+                    match run_with_stdin(cmd, b"") {
+                        Ok(out) if out.status.success() => {
+                            if temp_profile.exists() {
+                                failures.push("passcode profile still present after clear".into());
+                            } else {
+                                println!("[smoke] passcode profile cleared");
+                            }
+                        }
+                        Ok(out) => failures.push(format!(
+                            "clear-password failed with exit code {:?}",
+                            out.status.code()
+                        )),
+                        Err(e) => failures.push(format!("clear-password: {e}")),
+                    }
+                    let _ = std::fs::remove_file(&temp_profile);
+                }
+                Err(e) => failures.push(e),
+            }
+        }
+        Err(e) => failures.push(format!("locate agent.exe: {e}")),
+    }
+
+    // 4. Parse the agent control-pipe status line.
+    match parse_agent_status(
+        "agent: ok revoked_generation=0 release_generation=0 active_sessions=2",
+    ) {
+        Ok(s) if s.active_sessions == 2 => println!("[smoke] control status parse ok"),
+        Ok(_) => failures.push("control status parse returned wrong session count".to_string()),
+        Err(e) => failures.push(e),
+    }
+
+    // 5. Start + stop a managed child (agent.exe) without orphans.
     match ProcessManager::new() {
         Ok(proc) => {
             match locate_sibling("agent.exe") {
@@ -1290,12 +2027,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connection_id_and_passcode_are_non_empty() {
-        let cid = connection_id();
+    fn session_passcode_uses_safe_alphabet_and_length() {
         let pass = session_passcode();
-        assert!(!cid.is_empty());
-        assert_eq!(pass.len(), 6);
-        assert!(!pass.is_empty());
+        assert_eq!(pass.len(), 12);
+        assert!(pass
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+        assert_ne!(pass, session_passcode());
+    }
+
+    #[test]
+    fn agent_status_parser_reads_active_sessions() {
+        let status = parse_agent_status(
+            "agent: ok revoked_generation=1 release_generation=2 active_sessions=3\n",
+        )
+        .unwrap();
+        assert_eq!(status.active_sessions, 3);
+        assert!(parse_agent_status("unknown command: x").is_err());
+        assert!(parse_agent_status("agent: ok revoked_generation=0").is_err());
     }
 
     #[test]

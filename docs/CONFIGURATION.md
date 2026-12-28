@@ -7,7 +7,7 @@ DeskOmega's interactive applications use **command-line arguments**, not automat
 - `agent.exe` — QUIC endpoint that accepts viewer connections, enforces pairing/password and capability grants, and hosts the session control pipe.
 - `viewer.exe` — Win32 overlay host and remote-control client. Runs the stealth overlay (`--connect`) or hosts global hotkeys alone.
 - `system_service.exe` — Machine-level SCM service skeleton for agent registration and control-pipe coordination. Installed with `Install-DeskOmega.ps1 --install`.
-- `DeskOmega.exe` (if built) — Unified single-app shell that manages `agent.exe`, `viewer.exe`, and `system_service.exe` internally (see the package README or the DeskOmega release notes).
+- `deskomega.exe` — Unified single-app shell (Host + Viewer panels) that runs and supervises `agent.exe`, `viewer.exe`, and `system_service.exe` as managed child processes. See [DeskOmega.exe host/viewer flow](#deskomegaexe-hostviewer-flow) below.
 
 Each app supports `--help` and `--version`.
 
@@ -61,6 +61,18 @@ viewer --connect <ip:port> (--cert <der-file> | --fingerprint <sha256hex>)
 - Optional capabilities on the viewer require the corresponding agent grant: `--control` (input), `--audio-mic` (audio), `--clipboard-sync`, `--send-file`/`--receive-dir` (file transfer), `--chat` (chat), `--tunnel-listen`/`--tunnel-target`/`--tunnel-remote` (TCP tunnel), `--printer-dir` (spool redirection).
 - Hotkeys while the viewer overlay is interactive: `Ctrl+Alt+Up/Down` opacity ±15, `Ctrl+Alt+O` preset toggle, `Ctrl+Alt+T` click-through toggle, `Ctrl+Alt+H` hide/show.
 
+## DeskOmega.exe host/viewer flow
+
+`deskomega.exe` is the user-facing GUI. It never bypasses the security crates; it orchestrates the same binaries and pipes documented above:
+
+- **Host panel (Allow Remote Access):** pressing **Start** generates (or reuses) a 12-character session passcode, writes it to the agent's Argon2id/DPAPI profile (`%LOCALAPPDATA%\DeskOmega\deskomega-session.bin`) by running `agent.exe --set-password --unattended <profile> --allow-input` with the passcode on stdin, and starts `agent.exe --listen 127.0.0.1:4433 --unattended <profile> --cert-out %LOCALAPPDATA%\DeskOmega\deskomega-host.der [--allow-input]`.
+- **Connection ID:** the SHA-256 fingerprint of the exported TLS certificate (`deskomega-host.der`). Copy it (or the `.der` file) together with the Session passcode and endpoint to the remote viewer. The certificate is regenerated every time the agent starts, so the Connection ID changes after Start/Regenerate.
+- **Host status:** `Stopped` (no agent), `Starting` (agent process alive, control pipe not yet answering), `Ready` (control pipe answers `status` with zero active sessions), `Connected` (at least one authenticated session), `Error` (with details shown below the buttons). The agent's control pipe (`ping`/`status`/`revoke`) is plain text over the ACL'd session pipe, not the service wire protocol.
+- **Allow live input:** restarts a running agent with or without `--allow-input`. The agent only grants keyboard/mouse capabilities when this is on, and the viewer only sends input when the agent-issued `SessionGrant` permits it.
+- **Disconnect / Revoke:** sends `revoke` over the control pipe, stops the agent, deletes the passcode profile and exported certificate, and rotates the displayed passcode. The old passcode is no longer usable. Closing DeskOmega.exe also stops all children (Job Object `KILL_ON_JOB_CLOSE`) and clears these session files.
+- **Viewer panel (Control Remote PC):** **Connect** spawns `viewer.exe --connect <addr> --cert <der-file>|--fingerprint <sha256hex> --control [--password-stdin]`, writing the passcode to the viewer's stdin (never the command line or logs). The remote screen is shown in the viewer's own overlay window, which also handles the opacity/click-through/hide hotkeys; it is intentionally separate from the DeskOmega shell window. Connection state is derived from the viewer process and its log stream: `Connecting` until the agent issues a `SessionGrant`, then `Connected`; failures and unexpected exits are shown as `Disconnected` with the viewer's error message.
+- **Errors:** missing sibling executables, passcode setup failures, an already-running agent, and unexpected child exits are displayed in the status and detail boxes instead of failing silently.
+
 ## service-policy example
 
 ```
@@ -101,8 +113,8 @@ The virtual-printer feature spools verified `PrintJob` redirections to a directo
 ## Release packaging notes
 
 The release ZIP ships:
-- `agent.exe`, `viewer.exe`, `system_service.exe` built in release mode
-- `Install-DeskOmega.ps1` with `-Action Install | Uninstall` and `-PurgeData`
+- `deskomega.exe`, `agent.exe`, `viewer.exe`, `system_service.exe` built in release mode
+- `Install-DeskOmega.ps1` with `-Action Install | Uninstall`, `-PurgeData`, and `-Launch`
 - `config/*.example.txt` reference templates
 - `SHA256SUMS.txt` binary checksum manifest
 - `README.md`, `docs/INSTALLATION.md`, `docs/CONFIGURATION.md`, `docs/SECURITY.md`

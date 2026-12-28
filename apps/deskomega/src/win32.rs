@@ -108,6 +108,13 @@ extern "system" {
     pub fn SetClipboardData(u_format: u32, h_mem: HANDLE) -> HANDLE;
     pub fn CloseClipboard() -> i32;
     pub fn GetDlgItem(hwnd: HWND, n_id_dlg_item: i32) -> HWND;
+    pub fn PostMessageW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> i32;
+    pub fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(HWND, isize) -> i32,
+        l_param: isize,
+    ) -> i32;
+    pub fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut u32) -> u32;
+    pub fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -167,6 +174,7 @@ extern "system" {
 
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
@@ -179,6 +187,8 @@ pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_BORDER: u32 = 0x0080_0000;
 pub const ES_LEFT: u32 = 0x0000_0000;
+pub const ES_MULTILINE: u32 = 0x0000_0004;
+pub const ES_PASSWORD: u32 = 0x0000_0020;
 pub const ES_READONLY: u32 = 0x0000_0800;
 pub const SS_LEFT: u32 = 0x0000_0000;
 pub const BS_PUSHBUTTON: u32 = 0x0000_0000;

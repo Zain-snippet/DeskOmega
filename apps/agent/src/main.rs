@@ -24,8 +24,9 @@
 //!   sink for safe testing.
 //! * An ACL'd session-scoped control pipe (`\\.\pipe\deskomega-<session>-control`,
 //!   DACL: SYSTEM + Administrators + current user only) answers `ping` -> `pong`,
-//!   `status` -> `agent: ok ...`, `revoke` -> revoke input on all sessions, and
-//!   `release` -> release held keys on all sessions without closing them.
+//!   `status` -> `agent: ok ... active_sessions=<n>`, `revoke` -> revoke input on
+//!   all sessions, and `release` -> release held keys on all sessions without
+//!   closing them.
 //!   Sessions poll a shared revocation generation via `tokio::sync::Notify`
 //!   and a `ReleaseKeys` pulse; input is dropped as soon as revocation lands.
 
@@ -55,7 +56,7 @@ use security::{
 use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use telemetry::audit::AuditLog;
@@ -69,6 +70,19 @@ struct ControlSignals {
     notify: tokio::sync::Notify,
     release_generation: AtomicU64,
     release_notify: tokio::sync::Notify,
+    active_sessions: AtomicUsize,
+}
+
+/// Decrements the active-session counter when an authenticated session ends
+/// (normal completion, client disconnect, or task cancellation).
+struct ActiveSessionGuard {
+    signals: Arc<ControlSignals>,
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        self.signals.active_sessions.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl ControlSignals {
@@ -78,7 +92,20 @@ impl ControlSignals {
             notify: tokio::sync::Notify::new(),
             release_generation: AtomicU64::new(0),
             release_notify: tokio::sync::Notify::new(),
+            active_sessions: AtomicUsize::new(0),
         }
+    }
+
+    /// Counts an authenticated session until the returned guard is dropped.
+    fn track_session(self: &Arc<Self>) -> ActiveSessionGuard {
+        self.active_sessions.fetch_add(1, Ordering::SeqCst);
+        ActiveSessionGuard {
+            signals: Arc::clone(self),
+        }
+    }
+
+    fn active_sessions(&self) -> usize {
+        self.active_sessions.load(Ordering::SeqCst)
     }
 
     fn generation(&self) -> u64 {
@@ -1164,6 +1191,9 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
             return;
         }
     };
+    // Track the authenticated session until this handler returns (or its task
+    // is cancelled), so the control pipe can report accurate active sessions.
+    let _session_guard = policy.signals.track_session();
     let epoch = grant.session_epoch();
     {
         let perms_s = format!("0x{:02X}", grant.permissions().bits());
@@ -2391,9 +2421,10 @@ fn spawn_control_pipe(signals: Arc<ControlSignals>) -> Result<std::thread::JoinH
             let response: Vec<u8> = match text.trim() {
                 "ping" => b"pong".to_vec(),
                 "status" => format!(
-                    "agent: ok revoked_generation={} release_generation={}",
+                    "agent: ok revoked_generation={} release_generation={} active_sessions={}",
                     signals.generation(),
-                    signals.release_generation()
+                    signals.release_generation(),
+                    signals.active_sessions()
                 )
                 .into_bytes(),
                 "revoke" => {
@@ -3888,6 +3919,18 @@ mod tests {
         );
         // Release pulses never affect input revocation state.
         assert_eq!(signals.generation(), 0);
+    }
+
+    #[test]
+    fn active_session_guards_track_and_release_sessions() {
+        let signals = Arc::new(ControlSignals::new());
+        assert_eq!(signals.active_sessions(), 0);
+        {
+            let _first = signals.track_session();
+            let _second = signals.track_session();
+            assert_eq!(signals.active_sessions(), 2);
+        }
+        assert_eq!(signals.active_sessions(), 0);
     }
 
     #[test]

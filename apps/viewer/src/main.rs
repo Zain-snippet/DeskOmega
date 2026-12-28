@@ -31,7 +31,7 @@ use overlay_win32::{
     apply_overlay_styles, check_wda_supported, current_capture_affinity, current_opacity,
     current_os_build, default_hotkeys, is_click_through, register_hotkeys, set_click_through,
     set_opacity, step_opacity, toggle_visibility, unregister_hotkeys, Hwnd, OverlayConfig,
-    OPACITY_STEP, OS_BUILD_WDA_EXCLUDEFROMCAPTURE,
+    OverlayError, OPACITY_STEP, OS_BUILD_WDA_EXCLUDEFROMCAPTURE,
 };
 use protocol::{decode_video_datagram, Message, Permissions, PROTOCOL_VERSION};
 use security::unattended::{self, Argon2Params, UNATTENDED_PROTOCOL_VERSION};
@@ -596,6 +596,27 @@ fn print_banner(hwnd: Hwnd, hotkeys_registered: bool) {
     println!("[viewer] press Ctrl+C in this console to exit");
 }
 
+/// Apply overlay styles for a viewer window. Windows intermittently refuses to
+/// mark a freshly created window topmost (observed right after another overlay
+/// window was destroyed). Always-on-top is cosmetic, so degrade to a normal
+/// z-order window instead of aborting the whole session.
+fn apply_viewer_overlay_styles(hwnd: Hwnd, config: &OverlayConfig) -> Result<(), OverlayError> {
+    match apply_overlay_styles(hwnd, config) {
+        Ok(()) => Ok(()),
+        Err(e) if config.topmost && e.context == "verify WS_EX_TOPMOST" => {
+            eprintln!(
+                "[viewer] warning: window could not be kept always-on-top ({e}); continuing as a normal window"
+            );
+            let fallback = OverlayConfig {
+                topmost: false,
+                ..config.clone()
+            };
+            apply_overlay_styles(hwnd, &fallback)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn run_overlay() -> i32 {
     let _ = telemetry::init_tracing("info");
     window::register_window_class(CLASS_NAME, overlay_wndproc).expect("register window class");
@@ -603,7 +624,7 @@ fn run_overlay() -> i32 {
         .expect("create overlay window");
 
     let config = OverlayConfig::default();
-    if let Err(e) = apply_overlay_styles(hwnd, &config) {
+    if let Err(e) = apply_viewer_overlay_styles(hwnd, &config) {
         eprintln!("[viewer] failed to apply overlay styles: {e}");
         window::destroy_window(hwnd);
         window::unregister_window_class(CLASS_NAME);
@@ -2532,7 +2553,7 @@ fn run_connect(cfg: ClientConfig) -> i32 {
         initial_alpha: 255,
         ..OverlayConfig::default()
     };
-    if let Err(e) = apply_overlay_styles(hwnd, &overlay_cfg) {
+    if let Err(e) = apply_viewer_overlay_styles(hwnd, &overlay_cfg) {
         eprintln!("[viewer] failed to apply overlay styles: {e}");
         window::destroy_window(hwnd);
         window::unregister_window_class(CLASS_NAME);
@@ -2566,13 +2587,18 @@ fn run_connect(cfg: ClientConfig) -> i32 {
         "[viewer] connected-viewer mode: target_frames={:?} timeout_ms={} bmp={:?}",
         cfg.target_frames, cfg.timeout_ms, cfg.bmp
     );
-    unsafe {
-        SetTimer(
-            hwnd as *mut c_void,
-            TIMER_TIMEOUT_ID,
-            cfg.timeout_ms.min(u32::MAX as u64) as u32,
-            None,
-        );
+    // The timeout only guards automated `--frames N` runs. An interactive
+    // session has no completion target and must stay connected until the peer
+    // disconnects or the user closes the overlay.
+    if cfg.target_frames.is_some() {
+        unsafe {
+            SetTimer(
+                hwnd as *mut c_void,
+                TIMER_TIMEOUT_ID,
+                cfg.timeout_ms.min(u32::MAX as u64) as u32,
+                None,
+            );
+        }
     }
 
     let worker_cfg = cfg.clone();
