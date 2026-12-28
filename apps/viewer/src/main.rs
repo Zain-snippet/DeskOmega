@@ -490,6 +490,11 @@ unsafe fn paint_overlay(hwnd: Hwnd) -> Lresult {
                 let dx = (cw - dw) / 2;
                 let dy = (ch - dh) / 2;
                 let bmi = BitmapInfoHeader::top_down_bgra(fw, fh);
+                // Use smooth halftone scaling when the window is resized away
+                // from the remote screen's native resolution so text stays
+                // legible instead of dropping pixels.
+                SetStretchBltMode(hdc, HALFTONE);
+                SetBrushOrgEx(hdc, 0, 0, core::ptr::null_mut());
                 StretchDIBits(
                     hdc,
                     dx,
@@ -3306,6 +3311,11 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ClientConfig>, String> {
 }
 
 fn main() {
+    // Render at physical pixels so Windows display scaling does not blur the
+    // remote desktop or shrink the initial window below native HD size.
+    unsafe {
+        SetProcessDPIAware();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         Some("--smoke") => run_smoke(),

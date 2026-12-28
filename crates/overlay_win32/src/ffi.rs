@@ -81,6 +81,8 @@ pub const WM_APP: u32 = 0x8000;
 pub const DIB_RGB_COLORS: u32 = 0;
 pub const SRCCOPY: u32 = 0x00CC_0020;
 pub const BLACKNESS: u32 = 0x0000_0042;
+/// `SetStretchBltMode` value for halftone (smooth downscaling).
+pub const HALFTONE: i32 = 4;
 
 pub type Hdc = *mut c_void;
 
@@ -338,6 +340,7 @@ extern "system" {
     pub fn DispatchMessageW(lp_msg: *const Msg) -> Lresult;
     pub fn PostQuitMessage(n_exit_code: i32);
     pub fn GetSystemMetrics(n_index: i32) -> i32;
+    pub fn SetProcessDPIAware() -> i32;
     pub fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut WinRect) -> i32;
     pub fn LoadCursorW(hinstance: Hmodule, lp_cursor_name: *const u16) -> Hcursor;
     pub fn BeginPaint(hwnd: *mut c_void, lp_paint: *mut PaintStruct) -> Hdc;
@@ -356,6 +359,9 @@ extern "system" {
 
 #[link(name = "gdi32")]
 extern "system" {
+    /// `SetStretchBltMode` mode for high-quality scaled blits.
+    pub fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
+    pub fn SetBrushOrgEx(hdc: Hdc, x: i32, y: i32, lppt: *mut Point) -> i32;
     pub fn PatBlt(hdc: Hdc, x: i32, y: i32, width: i32, height: i32, rop: u32) -> i32;
     pub fn StretchDIBits(
         hdc: Hdc,

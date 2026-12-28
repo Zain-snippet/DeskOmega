@@ -2805,7 +2805,8 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
         control_pipe: true,
         codec: None,
         fps: 30,
-        bitrate_bps: 4_000_000,
+        // HD-friendly default; override with --bitrate when needed.
+        bitrate_bps: 12_000_000,
         no_video: false,
         cert_out: None,
         allow_audio: false,
@@ -3282,8 +3283,9 @@ fn print_help() {
     println!("  agent --help       Show this help");
     println!("  agent --version    Show version");
     println!();
-    println!("Defaults: --listen 127.0.0.1:4433, input sink is a dry-run logger, grant is");
-    println!("screen_view only for 30 minutes. Pass --allow-input to grant keyboard/mouse");
+    println!("Defaults: --listen 127.0.0.1:4433, video is native primary-display resolution");
+    println!("at 30 fps / 12 Mbps CBR (override with --fps / --bitrate), input sink is a dry-run");
+    println!("logger, grant is screen_view only for 30 minutes. Pass --allow-input to grant keyboard/mouse");
     println!("and route authorized input to Win32 SendInput; add --dry-run-input to keep the");
     println!("dry-run logger while still granting input permission (for safe testing).");
     println!("Authentication: the agent requires viewers to be paired (see --pair) or to");

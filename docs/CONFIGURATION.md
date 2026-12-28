@@ -34,6 +34,7 @@ agent --verify-update <manifest> --artifact-dir <dir> --publisher <64-hex key>
 ```
 
 - The GUI host listens on `0.0.0.0:4433` only after **Start** so another LAN/VPN-connected PC can reach it. The GUI displays the active LAN IPv4 address, 6-character Connection ID, and 6-character passcode. Setup permits inbound UDP 4433 for `agent.exe` on all Windows firewall profiles so home Wi-Fi marked Public works; do not expose this port to untrusted networks or the internet.
+- Live video captures the primary display at its native resolution (for example 1920x1080) and defaults to 30 fps at 12 Mbps CBR for HD desktop clarity; override with `--fps` / `--bitrate`. The connected viewer is a normal resizable/minimizable window rendered at physical pixels (DPI-aware) with smooth halftone scaling.
 - Input injection: disabled by default. `--allow-input` routes authorized keyboard/mouse input through Win32 `SendInput`, gated by a live `SessionGrant`. `--dry-run-input` keeps the logger while still granting permission.
 - Capabilities (`--allow-audio`, `--allow-clipboard`, `--allow-file-transfer`, `--allow-tunnel`, `--allow-chat`) are opt-in and never implied by `--allow-input`.
 - Pairing: print the viewer identity with `viewer.exe --show-identity`, then add its public key with `agent.exe --pair <64-hex>`. Pairing keys are public and stored in `pairings.txt`.

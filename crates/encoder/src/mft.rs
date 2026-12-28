@@ -303,7 +303,8 @@ impl Default for MftEncoderOptions {
     fn default() -> Self {
         Self {
             fps: 30,
-            bitrate_bps: 4_000_000,
+            // 12 Mbps CBR keeps 1080p desktop text sharp over LAN/VPN.
+            bitrate_bps: 12_000_000,
             prefer_hardware: true,
         }
     }
