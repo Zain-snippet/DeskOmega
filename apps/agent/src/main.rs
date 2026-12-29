@@ -14,9 +14,16 @@
 //!       `InputReset`) -> **every action** goes through `SessionGrant::require`
 //!       inside `InputDispatcher` before the sink is invoked.
 //!     - the ACL'd control pipe can `revoke` input for every active session:
-//!       held keys are released immediately, clients receive
-//!       `PermissionUpdate{permissions: 0}`, further input is rejected, and
-//!       screen viewing continues.
+//!       held keys are released immediately, clients receive a `PermissionUpdate`
+//!       with input bits removed, further input is rejected, and screen viewing
+//!       continues.
+//!     - live permission toggles (`allow input|clipboard|files on|off`) narrow
+//!       or restore capabilities within the immutable issued grant without
+//!       closing the session; the client receives `PermissionUpdate` with the
+//!       effective subset and disabled features are rejected non-fatally.
+//!     - `--live-mask <hex>` sets the initial live mask intersected with each
+//!       issued grant (used by the GUI so unchecked features start disabled but
+//!       can be enabled live later within the same grant ceiling).
 //!
 //!   By default the input sink is a dry-run logger. Pass `--allow-input` to use
 //!   the real Win32 `SendInput` sink (still fully grant-gated); add
@@ -24,11 +31,12 @@
 //!   sink for safe testing.
 //! * An ACL'd session-scoped control pipe (`\\.\pipe\deskomega-<session>-control`,
 //!   DACL: SYSTEM + Administrators + current user only) answers `ping` -> `pong`,
-//!   `status` -> `agent: ok ... active_sessions=<n>`, `revoke` -> revoke input on
-//!   all sessions, and `release` -> release held keys on all sessions without
-//!   closing them.
-//!   Sessions poll a shared revocation generation via `tokio::sync::Notify`
-//!   and a `ReleaseKeys` pulse; input is dropped as soon as revocation lands.
+//!   `status` -> `agent: ok ... active_sessions=<n> mask=0x<hex>`, `revoke` ->
+//!   revoke input on all sessions, `release` -> release held keys on all
+//!   sessions without closing them, and `allow <input|clipboard|files> <on|off>`
+//!   -> update the live permission mask for all active sessions.
+//!   Sessions poll a shared revocation generation and permission generation via
+//!   `tokio::sync::Notify`; changes apply to existing sessions immediately.
 
 mod audio_plane;
 
@@ -56,7 +64,7 @@ use security::{
 use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use telemetry::audit::AuditLog;
@@ -68,6 +76,13 @@ use zeroize::Zeroizing;
 struct ControlSignals {
     revoked_generation: AtomicU64,
     notify: tokio::sync::Notify,
+    /// Live upper-bound mask applied on top of every issued grant. The CLI
+    /// policy still defines the immutable grant ceiling; this mask lets the
+    /// host narrow (and later restore) input/clipboard/file access for active
+    /// sessions without reconnecting.
+    live_permissions: AtomicU16,
+    permissions_generation: AtomicU64,
+    permissions_notify: tokio::sync::Notify,
     release_generation: AtomicU64,
     release_notify: tokio::sync::Notify,
     active_sessions: AtomicUsize,
@@ -90,9 +105,77 @@ impl ControlSignals {
         Self {
             revoked_generation: AtomicU64::new(0),
             notify: tokio::sync::Notify::new(),
+            live_permissions: AtomicU16::new(Permissions::KNOWN_BITS),
+            permissions_generation: AtomicU64::new(0),
+            permissions_notify: tokio::sync::Notify::new(),
             release_generation: AtomicU64::new(0),
             release_notify: tokio::sync::Notify::new(),
             active_sessions: AtomicUsize::new(0),
+        }
+    }
+
+    fn with_live_mask(mask: u16) -> Self {
+        let signals = Self::new();
+        signals
+            .live_permissions
+            .store(mask & Permissions::KNOWN_BITS, Ordering::SeqCst);
+        signals
+    }
+
+    fn live_permissions(&self) -> u16 {
+        self.live_permissions.load(Ordering::SeqCst)
+    }
+
+    /// Effective permissions for a session: the issued grant intersected with
+    /// the host's live permission mask (never wider than the grant).
+    fn session_permissions(&self, grant: &SessionGrant) -> Permissions {
+        Permissions::from_bits(grant.permissions().bits() & self.live_permissions())
+    }
+
+    fn live_allows(&self, grant: &SessionGrant, capability: security::Capability) -> bool {
+        grant.has_permission(capability)
+            && self.live_permissions() & capability.bit() == capability.bit()
+    }
+
+    fn permissions_generation(&self) -> u64 {
+        self.permissions_generation.load(Ordering::SeqCst)
+    }
+
+    /// Toggle one feature group in the live mask, notify sessions, and return
+    /// the new generation + full mask.
+    fn set_live_feature(&self, bits: u16, enabled: bool) -> (u64, u16) {
+        let next = self
+            .live_permissions
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(if enabled {
+                    current | bits
+                } else {
+                    current & !bits
+                })
+            })
+            .map(|previous| {
+                if enabled {
+                    previous | bits
+                } else {
+                    previous & !bits
+                }
+            })
+            .unwrap_or_else(|current| current);
+        let generation = self.permissions_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.permissions_notify.notify_waiters();
+        (generation, next)
+    }
+
+    async fn permissions_changed_since(&self, seen: u64) {
+        loop {
+            if self.permissions_generation() != seen {
+                return;
+            }
+            let notified = self.permissions_notify.notified();
+            if self.permissions_generation() != seen {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -250,15 +333,7 @@ impl InputSink for AgentSink {
                 );
                 Ok(())
             }
-            AgentSink::Live(sink) => {
-                let result = sink.key_scan(scan_code, key_down);
-                if result.is_ok() {
-                    eprintln!(
-                        "[agent] live key input scan=0x{scan_code:02X} down={key_down} (SendInput accepted)"
-                    );
-                }
-                result
-            }
+            AgentSink::Live(sink) => sink.key_scan(scan_code, key_down),
         }
     }
 
@@ -268,13 +343,9 @@ impl InputSink for AgentSink {
                 eprintln!("[agent] authorized mouse move x={x} y={y} (dry-run)");
                 Ok(())
             }
-            AgentSink::Live(sink) => {
-                let result = sink.mouse_move_absolute(x, y);
-                if result.is_ok() {
-                    eprintln!("[agent] live mouse move x={x} y={y} (SendInput accepted)");
-                }
-                result
-            }
+            // High-frequency path: never log per move; the dispatcher already
+            // authorized it and the Win32 sink reports errors via Result.
+            AgentSink::Live(sink) => sink.mouse_move_absolute(x, y),
         }
     }
 
@@ -284,15 +355,7 @@ impl InputSink for AgentSink {
                 eprintln!("[agent] authorized mouse button={button} down={down} (dry-run)");
                 Ok(())
             }
-            AgentSink::Live(sink) => {
-                let result = sink.mouse_button(button, down);
-                if result.is_ok() {
-                    eprintln!(
-                        "[agent] live mouse button={button} down={down} (SendInput accepted)"
-                    );
-                }
-                result
-            }
+            AgentSink::Live(sink) => sink.mouse_button(button, down),
         }
     }
 
@@ -302,13 +365,7 @@ impl InputSink for AgentSink {
                 eprintln!("[agent] authorized mouse wheel delta_y={delta_y} (dry-run)");
                 Ok(())
             }
-            AgentSink::Live(sink) => {
-                let result = sink.mouse_wheel(delta_y);
-                if result.is_ok() {
-                    eprintln!("[agent] live mouse wheel delta_y={delta_y} (SendInput accepted)");
-                }
-                result
-            }
+            AgentSink::Live(sink) => sink.mouse_wheel(delta_y),
         }
     }
 
@@ -321,16 +378,7 @@ impl InputSink for AgentSink {
                 );
                 Ok(())
             }
-            AgentSink::Live(sink) => {
-                let result = sink.clipboard_text(text);
-                if result.is_ok() {
-                    eprintln!(
-                        "[agent] live clipboard text (SendInput accepted, len={})",
-                        text.len()
-                    );
-                }
-                result
-            }
+            AgentSink::Live(sink) => sink.clipboard_text(text),
         }
     }
 }
@@ -399,12 +447,16 @@ async fn send_file_to_viewer(
     conn: &Connection,
     epoch: u64,
     grant: &SessionGrant,
+    signals: &ControlSignals,
     audit: &AuditLog,
     transfer_id: u32,
     path: &std::path::Path,
 ) -> Result<String, String> {
     if let Err(e) = grant.require(unix_ms(), epoch, security::Capability::FileTransfer) {
         return Err(format!("grant no longer permits file transfer: {e}"));
+    }
+    if !signals.live_allows(grant, security::Capability::FileTransfer) {
+        return Err("file transfer is disabled by host policy".into());
     }
     let mut sender = FileSender::open(path, MAX_CHUNK_SIZE as u32)
         .map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
@@ -428,6 +480,13 @@ async fn send_file_to_viewer(
     .await?;
     expect_file_result(reply, transfer_id, "outbound file offer")?;
     for index in 0..manifest.chunk_count {
+        if !signals.live_allows(grant, security::Capability::FileTransfer)
+            || grant
+                .require(unix_ms(), epoch, security::Capability::FileTransfer)
+                .is_err()
+        {
+            return Err("file transfer disabled by host policy mid-transfer".into());
+        }
         let data = sender
             .read_chunk(index)
             .map_err(|e| format!("read chunk {index}: {e}"))?;
@@ -976,6 +1035,7 @@ async fn run_printer_worker(
     conn: Connection,
     epoch: u64,
     grant: SessionGrant,
+    signals: Arc<ControlSignals>,
     spool_dir: PathBuf,
     audit: Arc<AuditLog>,
     stop: Arc<AtomicBool>,
@@ -1002,6 +1062,9 @@ async fn run_printer_worker(
             );
             break;
         }
+        if !signals.live_allows(&grant, security::Capability::FileTransfer) {
+            continue;
+        }
         let files = match virtual_printer::list_pending_spool_files(&spool_dir) {
             Ok(f) => f,
             Err(e) => {
@@ -1011,6 +1074,9 @@ async fn run_printer_worker(
         };
         for path in files {
             if stop.load(Ordering::Relaxed) || conn.close_reason().is_some() {
+                break;
+            }
+            if !signals.live_allows(&grant, security::Capability::FileTransfer) {
                 break;
             }
             let key = path.to_string_lossy().to_string();
@@ -1203,8 +1269,9 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     // is cancelled), so the control pipe can report accurate active sessions.
     let _session_guard = policy.signals.track_session();
     let epoch = grant.session_epoch();
+    let mut session_permissions = policy.signals.session_permissions(&grant);
     {
-        let perms_s = format!("0x{:02X}", grant.permissions().bits());
+        let perms_s = format!("0x{:02X}", session_permissions.bits());
         let epoch_s = epoch.to_string();
         let remote_s = remote.to_string();
         let expires_s = grant.expires_at_ms().to_string();
@@ -1219,6 +1286,23 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 ("expires_at_ms", expires_s.as_str()),
             ],
         );
+    }
+    // Inform the viewer of the host's current live mask immediately; the
+    // issued grant stays the immutable ceiling, while PermissionUpdate carries
+    // the currently effective subset.
+    if let Err(e) = networking::send_message(
+        &conn,
+        epoch,
+        &Message::PermissionUpdate {
+            permissions: session_permissions,
+            expires_at_ms: grant.expires_at_ms(),
+        },
+    )
+    .await
+    {
+        eprintln!("[agent] failed to send initial permission state: {e}");
+        conn.close(quinn::VarInt::from_u32(1), b"permission-update-failed");
+        return;
     }
     if !policy.send_chat.is_empty() {
         if grant.has_permission(security::Capability::Chat) {
@@ -1284,6 +1368,7 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
         if grant.has_permission(security::Capability::ClipboardInput) {
             let conn2 = conn.clone();
             let grant2 = grant.clone();
+            let signals2 = policy.signals.clone();
             let audit2 = policy.audit.clone();
             let monitor = clipboard_monitor.clone();
             let echo = clipboard_echo.clone();
@@ -1301,6 +1386,15 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                     if !grant2.is_valid(unix_ms()) {
                         eprintln!("[agent] clipboard sync stopped: grant expired");
                         break;
+                    }
+                    if !signals2.live_allows(&grant2, security::Capability::ClipboardInput) {
+                        // Track the current clipboard as the baseline while the
+                        // host has disabled clipboard sync so re-enabling does
+                        // not replay a stale change.
+                        if let Ok(mut m) = monitor.lock() {
+                            let _ = m.poll();
+                        }
+                        continue;
                     }
                     let seq = clipboard::clipboard_sequence_number();
                     let changed = monitor
@@ -1412,6 +1506,7 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
         if grant.has_permission(security::Capability::FileTransfer) {
             let f_conn = conn.clone();
             let f_grant = grant.clone();
+            let f_signals = policy.signals.clone();
             let f_audit = policy.audit.clone();
             let files = policy.send_files.clone();
             Some(tokio::spawn(async move {
@@ -1420,8 +1515,16 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                         Ok(v) => v,
                         Err(_) => break,
                     };
-                    match send_file_to_viewer(&f_conn, epoch, &f_grant, &f_audit, transfer_id, path)
-                        .await
+                    match send_file_to_viewer(
+                        &f_conn,
+                        epoch,
+                        &f_grant,
+                        &f_signals,
+                        &f_audit,
+                        transfer_id,
+                        path,
+                    )
+                    .await
                     {
                         Ok(summary) => eprintln!("[agent] outbound file {summary}"),
                         Err(e) => {
@@ -1649,10 +1752,14 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
             );
             let p_conn = conn.clone();
             let p_grant = grant.clone();
+            let p_signals = policy.signals.clone();
             let p_audit = policy.audit.clone();
             let p_stop = printer_stop.clone();
             Some(tokio::spawn(async move {
-                run_printer_worker(p_conn, epoch, p_grant, spool_dir, p_audit, p_stop).await;
+                run_printer_worker(
+                    p_conn, epoch, p_grant, p_signals, spool_dir, p_audit, p_stop,
+                )
+                .await;
             }))
         } else {
             None
@@ -1663,6 +1770,7 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
 
     let mut input_revoked = false;
     let mut seen_revocation = issued_generation;
+    let mut seen_permissions = policy.signals.permissions_generation();
     let mut seen_release = policy.signals.release_generation();
     let mut file_receiver: Option<TransferReceiver> = None;
     let mut file_transfer_id: Option<u32> = None;
@@ -1676,11 +1784,13 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 >,
             ),
             Revoked,
+            PermissionsChanged,
             ReleaseKeys,
         }
         let event = tokio::select! {
             r = networking::accept_message(&conn) => ControlEvent::Message(r),
             _ = policy.signals.changed_since(seen_revocation), if !input_revoked => ControlEvent::Revoked,
+            _ = policy.signals.permissions_changed_since(seen_permissions) => ControlEvent::PermissionsChanged,
             _ = policy.signals.released_since(seen_release) => ControlEvent::ReleaseKeys,
         };
         let (mut send, _recv, frame_epoch, msg) = match event {
@@ -1707,17 +1817,77 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                         ],
                     );
                 }
+                let remaining = Permissions::from_bits(
+                    policy.signals.session_permissions(&grant).bits()
+                        & !(Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT),
+                );
                 if let Err(e) = networking::send_message(
                     &conn,
                     epoch,
                     &Message::PermissionUpdate {
-                        permissions: Permissions::from_bits(0),
+                        permissions: remaining,
                         expires_at_ms: now,
                     },
                 )
                 .await
                 {
                     eprintln!("[agent] failed to notify client of input revocation: {e}");
+                }
+                continue;
+            }
+            ControlEvent::PermissionsChanged => {
+                seen_permissions = policy.signals.permissions_generation();
+                let next = policy.signals.session_permissions(&grant);
+                let removed = session_permissions.bits() & !next.bits();
+                session_permissions = next;
+                let released =
+                    if removed & (Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT) != 0 {
+                        let held = dispatcher.held_keys();
+                        dispatcher.release_held_keys();
+                        if held.is_empty() {
+                            String::new()
+                        } else {
+                            eprintln!(
+                                "[agent] live permission update released {} held key(s) {:?}",
+                                held.len(),
+                                held
+                            );
+                            held.len().to_string()
+                        }
+                    } else {
+                        String::new()
+                    };
+                if removed & Permissions::FILE_TRANSFER != 0 {
+                    if let Some(rx) = file_receiver.take() {
+                        rx.abort();
+                    }
+                    file_transfer_id = None;
+                }
+                let perms_s = format!("0x{:02X}", session_permissions.bits());
+                let epoch_s = epoch.to_string();
+                policy.audit.record(
+                    "permission.updated",
+                    &[
+                        ("device_id", client_device_id.as_str()),
+                        ("session_epoch", epoch_s.as_str()),
+                        ("permissions", perms_s.as_str()),
+                        ("released_keys", released.as_str()),
+                    ],
+                );
+                eprintln!(
+                    "[agent] live permissions updated for session (epoch={epoch}): permissions={perms_s}"
+                );
+                if let Err(e) = networking::send_message(
+                    &conn,
+                    epoch,
+                    &Message::PermissionUpdate {
+                        permissions: session_permissions,
+                        expires_at_ms: grant.expires_at_ms(),
+                    },
+                )
+                .await
+                {
+                    eprintln!("[agent] failed to notify client of permission update: {e}");
                 }
                 continue;
             }
@@ -1817,81 +1987,120 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
             Message::ClipboardText { ref text } => {
                 let text_len = text.len().to_string();
                 let epoch_s = grant.session_epoch().to_string();
-                match dispatcher.dispatch_clipboard_text(&grant, now, frame_epoch, text) {
-                    Ok(()) => {
-                        // The live sink already wrote the clipboard inside
-                        // dispatch_clipboard_text; the dry-run sink did not.
-                        let mut applied = true;
-                        let mut apply_error = String::new();
-                        if !policy.allow_live_input {
-                            if let Err(e) = write_local_clipboard(text) {
-                                applied = false;
-                                apply_error = e;
-                            }
-                        }
-                        if applied && policy.clipboard_sync {
-                            if let Ok(mut m) = clipboard_monitor.lock() {
-                                let _ = m.observe(clipboard::clipboard_sequence_number());
-                            }
-                            if let Ok(mut guard) = clipboard_echo.lock() {
-                                guard.record(text);
-                            }
-                        }
-                        if applied {
-                            policy.audit.record(
-                                "clipboard.received",
-                                &[
-                                    ("session_epoch", epoch_s.as_str()),
-                                    ("text_len", text_len.as_str()),
-                                    ("granted", "true"),
-                                    ("applied", "true"),
-                                ],
-                            );
-                            eprintln!(
-                                "[agent] clipboard received from viewer (text_len={} bytes; applied=true)",
-                                text.len()
-                            );
-                            reply = Message::Heartbeat { seq: 0 };
-                            close = false;
-                        } else {
-                            // Authorized but the local desktop clipboard could
-                            // not be updated (e.g. persistently held open by
-                            // another process). Report a non-zero ack so the
-                            // peer can audit it, but do not tear down the
-                            // remote session over a local clipboard failure.
+                if !policy
+                    .signals
+                    .live_allows(&grant, security::Capability::ClipboardInput)
+                {
+                    match grant.require(now, frame_epoch, security::Capability::ClipboardInput) {
+                        Ok(()) => {
                             policy.audit.record(
                                 "clipboard.rejected",
                                 &[
                                     ("session_epoch", epoch_s.as_str()),
                                     ("text_len", text_len.as_str()),
-                                    ("granted", "true"),
-                                    ("applied", "false"),
-                                    ("reason", apply_error.as_str()),
+                                    ("granted", "false"),
+                                    ("reason", "host_disabled"),
                                 ],
                             );
-                            eprintln!(
-                                "[agent] clipboard local apply failed (session continues): {apply_error}"
-                            );
+                            eprintln!("[agent] clipboard rejected: disabled by host policy");
                             reply = Message::Heartbeat { seq: 1 };
                             close = false;
                         }
+                        Err(e) => {
+                            let reason = e.to_string();
+                            policy.audit.record(
+                                "clipboard.rejected",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("text_len", text_len.as_str()),
+                                    ("granted", "false"),
+                                    ("reason", reason.as_str()),
+                                ],
+                            );
+                            eprintln!("[agent] clipboard rejected (type {}): {e}", msg.type_code());
+                            reply = Message::Goodbye {
+                                reason: goodbye_reason_security(&e),
+                            };
+                            close = true;
+                        }
                     }
-                    Err(e) => {
-                        let reason = e.to_string();
-                        policy.audit.record(
-                            "clipboard.rejected",
-                            &[
-                                ("session_epoch", epoch_s.as_str()),
-                                ("text_len", text_len.as_str()),
-                                ("granted", "false"),
-                                ("reason", reason.as_str()),
-                            ],
-                        );
-                        eprintln!("[agent] clipboard rejected (type {}): {e}", msg.type_code());
-                        reply = Message::Goodbye {
-                            reason: goodbye_reason(&e),
-                        };
-                        close = true;
+                } else {
+                    match dispatcher.dispatch_clipboard_text(&grant, now, frame_epoch, text) {
+                        Ok(()) => {
+                            // The live sink already wrote the clipboard inside
+                            // dispatch_clipboard_text; the dry-run sink did not.
+                            let mut applied = true;
+                            let mut apply_error = String::new();
+                            if !policy.allow_live_input {
+                                if let Err(e) = write_local_clipboard(text) {
+                                    applied = false;
+                                    apply_error = e;
+                                }
+                            }
+                            if applied && policy.clipboard_sync {
+                                if let Ok(mut m) = clipboard_monitor.lock() {
+                                    let _ = m.observe(clipboard::clipboard_sequence_number());
+                                }
+                                if let Ok(mut guard) = clipboard_echo.lock() {
+                                    guard.record(text);
+                                }
+                            }
+                            if applied {
+                                policy.audit.record(
+                                    "clipboard.received",
+                                    &[
+                                        ("session_epoch", epoch_s.as_str()),
+                                        ("text_len", text_len.as_str()),
+                                        ("granted", "true"),
+                                        ("applied", "true"),
+                                    ],
+                                );
+                                eprintln!(
+                                "[agent] clipboard received from viewer (text_len={} bytes; applied=true)",
+                                text.len()
+                            );
+                                reply = Message::Heartbeat { seq: 0 };
+                                close = false;
+                            } else {
+                                // Authorized but the local desktop clipboard could
+                                // not be updated (e.g. persistently held open by
+                                // another process). Report a non-zero ack so the
+                                // peer can audit it, but do not tear down the
+                                // remote session over a local clipboard failure.
+                                policy.audit.record(
+                                    "clipboard.rejected",
+                                    &[
+                                        ("session_epoch", epoch_s.as_str()),
+                                        ("text_len", text_len.as_str()),
+                                        ("granted", "true"),
+                                        ("applied", "false"),
+                                        ("reason", apply_error.as_str()),
+                                    ],
+                                );
+                                eprintln!(
+                                "[agent] clipboard local apply failed (session continues): {apply_error}"
+                            );
+                                reply = Message::Heartbeat { seq: 1 };
+                                close = false;
+                            }
+                        }
+                        Err(e) => {
+                            let reason = e.to_string();
+                            policy.audit.record(
+                                "clipboard.rejected",
+                                &[
+                                    ("session_epoch", epoch_s.as_str()),
+                                    ("text_len", text_len.as_str()),
+                                    ("granted", "false"),
+                                    ("reason", reason.as_str()),
+                                ],
+                            );
+                            eprintln!("[agent] clipboard rejected (type {}): {e}", msg.type_code());
+                            reply = Message::Goodbye {
+                                reason: goodbye_reason(&e),
+                            };
+                            close = true;
+                        }
                     }
                 }
             }
@@ -1922,6 +2131,31 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                             reason: goodbye_reason_security(&e),
                         };
                         close = true;
+                    }
+                    Ok(())
+                        if !policy
+                            .signals
+                            .live_allows(&grant, security::Capability::FileTransfer) =>
+                    {
+                        if let Some(rx) = file_receiver.take() {
+                            rx.abort();
+                        }
+                        file_transfer_id = None;
+                        policy.audit.record(
+                            "file.offer_rejected",
+                            &[
+                                ("session_epoch", epoch_s.as_str()),
+                                ("transfer_id", tid_s.as_str()),
+                                ("granted", "true"),
+                                ("reason", "host_disabled"),
+                            ],
+                        );
+                        reply = Message::FileResult {
+                            transfer_id,
+                            ok: false,
+                            detail: "file transfer is disabled by host policy".into(),
+                        };
+                        close = false;
                     }
                     Ok(()) => {
                         if file_receiver.is_some() {
@@ -2025,6 +2259,32 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                         };
                         close = true;
                     }
+                    Ok(())
+                        if !policy
+                            .signals
+                            .live_allows(&grant, security::Capability::FileTransfer) =>
+                    {
+                        if let Some(rx) = file_receiver.take() {
+                            rx.abort();
+                        }
+                        file_transfer_id = None;
+                        policy.audit.record(
+                            "file.chunk_rejected",
+                            &[
+                                ("session_epoch", epoch_s.as_str()),
+                                ("transfer_id", tid_s.as_str()),
+                                ("index", index_s.as_str()),
+                                ("granted", "true"),
+                                ("reason", "host_disabled"),
+                            ],
+                        );
+                        reply = Message::FileResult {
+                            transfer_id,
+                            ok: false,
+                            detail: "file transfer is disabled by host policy".into(),
+                        };
+                        close = false;
+                    }
                     Ok(()) => {
                         let rejected = if file_transfer_id != Some(transfer_id) {
                             Some("no matching active transfer".to_string())
@@ -2090,6 +2350,31 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                             reason: goodbye_reason_security(&e),
                         };
                         close = true;
+                    }
+                    Ok(())
+                        if !policy
+                            .signals
+                            .live_allows(&grant, security::Capability::FileTransfer) =>
+                    {
+                        if let Some(rx) = file_receiver.take() {
+                            rx.abort();
+                        }
+                        file_transfer_id = None;
+                        policy.audit.record(
+                            "file.complete_rejected",
+                            &[
+                                ("session_epoch", epoch_s.as_str()),
+                                ("transfer_id", tid_s.as_str()),
+                                ("granted", "true"),
+                                ("reason", "host_disabled"),
+                            ],
+                        );
+                        reply = Message::FileResult {
+                            transfer_id,
+                            ok: false,
+                            detail: "file transfer is disabled by host policy".into(),
+                        };
+                        close = false;
                     }
                     Ok(()) => {
                         if file_transfer_id != Some(transfer_id) || file_receiver.is_none() {
@@ -2245,23 +2530,62 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                     }
                 }
             }
-            other => match dispatcher.handle_protocol_input(&grant, now, frame_epoch, &other) {
-                Ok(()) => {
-                    reply = Message::Heartbeat { seq: 0 };
-                    close = false;
-                    // Mouse positions are latency-sensitive and already pass
-                    // the same grant, epoch, and sequence validation. Avoid
-                    // making each move wait for a response round trip.
-                    send_reply = !matches!(&other, Message::MouseMove { .. });
-                }
-                Err(e) => {
-                    eprintln!("[agent] input rejected (type {}): {e}", other.type_code());
-                    reply = Message::Goodbye {
-                        reason: goodbye_reason(&e),
+            other => {
+                let required_live_bits = match &other {
+                    Message::KeyEvent { .. } => Permissions::KEYBOARD_INPUT,
+                    Message::MouseMove { .. }
+                    | Message::MouseButton { .. }
+                    | Message::MouseWheel { .. } => Permissions::MOUSE_INPUT,
+                    _ => 0,
+                };
+                let live_allowed = required_live_bits == 0
+                    || policy.signals.live_permissions() & required_live_bits == required_live_bits;
+                if !live_allowed {
+                    // Live host mask disabled this input class. Still enforce
+                    // grant time-window, epoch and capability so an expired or
+                    // mismatched session is closed as usual; otherwise drop the
+                    // event without calling the sink and keep the session alive
+                    // so the host can re-enable it without reconnecting. Do not
+                    // log per-event (high-frequency mouse moves).
+                    let capability = if required_live_bits == Permissions::KEYBOARD_INPUT {
+                        security::Capability::KeyboardInput
+                    } else {
+                        security::Capability::MouseInput
                     };
-                    close = true;
+                    match grant.require(now, frame_epoch, capability) {
+                        Ok(()) => {
+                            reply = Message::Heartbeat { seq: 0 };
+                            close = false;
+                            send_reply = !matches!(&other, Message::MouseMove { .. });
+                        }
+                        Err(e) => {
+                            reply = Message::Goodbye {
+                                reason: goodbye_reason_security(&e),
+                            };
+                            close = true;
+                        }
+                    }
+                } else {
+                    match dispatcher.handle_protocol_input(&grant, now, frame_epoch, &other) {
+                        Ok(()) => {
+                            reply = Message::Heartbeat { seq: 0 };
+                            close = false;
+                            // Mouse positions are latency-sensitive and already
+                            // pass the same grant, epoch, and sequence
+                            // validation. Avoid making each move wait for a
+                            // response round trip.
+                            send_reply = !matches!(&other, Message::MouseMove { .. });
+                        }
+                        Err(e) => {
+                            eprintln!("[agent] input rejected (type {}): {e}", other.type_code());
+                            reply = Message::Goodbye {
+                                reason: goodbye_reason(&e),
+                            };
+                            close = true;
+                        }
+                    }
                 }
-            },
+            }
         }
         if !send_reply && !close {
             continue;
@@ -2425,6 +2749,33 @@ fn is_benign_pipe_close(err: &ipc::IpcError) -> bool {
         )
 }
 
+/// Parse `allow <input|clipboard|files> <on|off>` into the live-mask bits to
+/// toggle. Returns `Ok(None)` for non-`allow` commands.
+fn parse_allow_feature_command(text: &str) -> Result<Option<(u16, bool, &'static str)>, String> {
+    let Some(rest) = text.trim().strip_prefix("allow ") else {
+        return Ok(None);
+    };
+    let mut parts = rest.split_whitespace();
+    let (Some(feature), Some(state), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("usage: allow <input|clipboard|files> <on|off>".into());
+    };
+    let (bits, label) = match feature {
+        "input" => (
+            Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT,
+            "input",
+        ),
+        "clipboard" => (Permissions::CLIPBOARD, "clipboard"),
+        "files" => (Permissions::FILE_TRANSFER, "files"),
+        _ => return Err("unknown feature (expected input, clipboard or files)".into()),
+    };
+    let enabled = match state {
+        "on" => true,
+        "off" => false,
+        _ => return Err("state must be on or off".into()),
+    };
+    Ok(Some((bits, enabled, label)))
+}
+
 fn spawn_control_pipe(signals: Arc<ControlSignals>) -> Result<std::thread::JoinHandle<()>, String> {
     let name = ipc::session_pipe_name("control").map_err(|e| e.to_string())?;
     let server = ipc::PipeServer::bind(&name).map_err(|e| e.to_string())?;
@@ -2452,10 +2803,11 @@ fn spawn_control_pipe(signals: Arc<ControlSignals>) -> Result<std::thread::JoinH
             let response: Vec<u8> = match text.trim() {
                 "ping" => b"pong".to_vec(),
                 "status" => format!(
-                    "agent: ok revoked_generation={} release_generation={} active_sessions={}",
+                    "agent: ok revoked_generation={} release_generation={} active_sessions={} mask=0x{:02X}",
                     signals.generation(),
                     signals.release_generation(),
-                    signals.active_sessions()
+                    signals.active_sessions(),
+                    signals.live_permissions()
                 )
                 .into_bytes(),
                 "revoke" => {
@@ -2472,7 +2824,21 @@ fn spawn_control_pipe(signals: Arc<ControlSignals>) -> Result<std::thread::JoinH
                     );
                     format!("released generation={generation}").into_bytes()
                 }
-                other => format!("unknown command: {other}").into_bytes(),
+                other => match parse_allow_feature_command(other) {
+                    Ok(Some((bits, enabled, feature))) => {
+                        let (generation, mask) = signals.set_live_feature(bits, enabled);
+                        let state = if enabled { "on" } else { "off" };
+                        eprintln!(
+                            "[agent] control pipe: allow {feature} {state} (generation={generation}, mask=0x{mask:02X})"
+                        );
+                        format!(
+                            "allowed {feature} {state} mask=0x{mask:02X} generation={generation}"
+                        )
+                        .into_bytes()
+                    }
+                    Ok(None) => format!("unknown command: {other}").into_bytes(),
+                    Err(e) => format!("error: {e}").into_bytes(),
+                },
             };
             if let Err(e) = conn.write_message(&response) {
                 eprintln!("[agent] control pipe write error: {e}");
@@ -2733,6 +3099,10 @@ struct Config {
     allow_audio: bool,
     allow_clipboard: bool,
     allow_file_transfer: bool,
+    /// Initial live permission mask (intersected with each issued grant).
+    /// Lets the host GUI keep all capabilities in the grant ceiling while
+    /// starting with features disabled and enabling them live later.
+    live_mask: u16,
     allow_tunnel: bool,
     allow_chat: bool,
     /// Agent-initiated chat messages (`--send-chat <text>`, repeatable).
@@ -2820,14 +3190,16 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
         dry_run_input: false,
         control_pipe: true,
         codec: None,
-        fps: 30,
-        // HD-friendly default; override with --bitrate when needed.
-        bitrate_bps: 12_000_000,
+        // Smooth full-HD default; hardware Media Foundation encoders are
+        // selected when available. Override for constrained VPN links.
+        fps: 60,
+        bitrate_bps: 20_000_000,
         no_video: false,
         cert_out: None,
         allow_audio: false,
         allow_clipboard: false,
         allow_file_transfer: false,
+        live_mask: Permissions::KNOWN_BITS,
         allow_tunnel: false,
         allow_chat: false,
         send_chat: Vec::new(),
@@ -2862,6 +3234,22 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
             "--allow-audio" => cfg.allow_audio = true,
             "--allow-clipboard" => cfg.allow_clipboard = true,
             "--allow-file-transfer" => cfg.allow_file_transfer = true,
+            "--live-mask" => {
+                i += 1;
+                let value = args.get(i).ok_or("--live-mask requires a hex mask")?;
+                let hex = value
+                    .strip_prefix("0x")
+                    .or_else(|| value.strip_prefix("0X"))
+                    .unwrap_or(value);
+                let mask = u16::from_str_radix(hex, 16)
+                    .map_err(|_| format!("invalid --live-mask '{value}' (expected hex u16)"))?;
+                if mask & !Permissions::KNOWN_BITS != 0 {
+                    return Err(format!(
+                        "--live-mask 0x{mask:04X} contains unknown permission bits"
+                    ));
+                }
+                cfg.live_mask = mask;
+            }
             "--allow-tunnel" => cfg.allow_tunnel = true,
             "--allow-chat" => cfg.allow_chat = true,
             "--send-chat" => {
@@ -3283,7 +3671,10 @@ fn print_help() {
     println!("        [--no-service]");
     println!("        [--codec auto|h264|hevc] [--fps <1-120>] [--bitrate <bps>]");
     println!("        [--no-video] [--cert-out <pinned-cert.der>] [--grant-ttl-sec <s>]");
-    println!("        [--allow-audio] [--allow-clipboard] [--allow-file-transfer] [--allow-tunnel] [--allow-chat]");
+    println!(
+        "        [--live-mask <hex>] [--allow-audio] [--allow-clipboard] [--allow-file-transfer]"
+    );
+    println!("        [--allow-tunnel] [--allow-chat]");
     println!("        [--send-chat <text>]... [--clipboard-sync] [--send-file <path>]...");
     println!("        [--receive-dir <dir>] [--identity <file>] [--pairings <file>] [--audit-log <file>]");
     println!("        [--unattended [<profile-file>]] [--allow-unpaired]");
@@ -3300,7 +3691,7 @@ fn print_help() {
     println!("  agent --version    Show version");
     println!();
     println!("Defaults: --listen 127.0.0.1:4433, video is native primary-display resolution");
-    println!("at 30 fps / 12 Mbps CBR (override with --fps / --bitrate), input sink is a dry-run");
+    println!("at 60 fps / 20 Mbps CBR by default (override with --fps / --bitrate), input sink is a dry-run");
     println!("logger, grant is screen_view only for 30 minutes. Pass --allow-input to grant keyboard/mouse");
     println!("and route authorized input to Win32 SendInput; add --dry-run-input to keep the");
     println!("dry-run logger while still granting input permission (for safe testing).");
@@ -3325,8 +3716,13 @@ fn print_help() {
     println!("--allow-file-transfer and viewer --receive-dir).");
     println!("--receive-dir sets the confined destination for incoming file transfers (default");
     println!("%LOCALAPPDATA%\\DeskOmega\\Received); per-session quota is 512 MiB.");
-    println!("Control pipe commands: ping, status, release (release held keys), revoke (drop");
-    println!("input for all active sessions immediately; video keeps streaming).");
+    println!("--live-mask <hex> sets the initial live permission mask intersected with each");
+    println!("issued grant; the grant stays the immutable ceiling. Control pipe commands:");
+    println!("ping, status, release (release held keys), revoke (drop input for all active");
+    println!("sessions immediately; video keeps streaming), and allow <input|clipboard|files>");
+    println!("<on|off> to narrow or restore features live without disconnecting sessions.");
+    println!("Disabled clipboard/file/input actions are rejected non-fatally while the");
+    println!("session stays open; an issued grant is never widened.");
     println!("By default the agent registers with the system_service pipe");
     println!("\\\\.\\pipe\\deskomega-svc-service and heartbeats; pass --no-service to run");
     println!("standalone without service registration.");
@@ -3795,7 +4191,7 @@ async fn main() {
         );
     }
 
-    let signals = Arc::new(ControlSignals::new());
+    let signals = Arc::new(ControlSignals::with_live_mask(cfg.live_mask));
     let live_sink = cfg.allow_input && !cfg.dry_run_input;
     let receive_dir = cfg.receive_dir.clone().unwrap_or_else(|| {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -4105,5 +4501,122 @@ mod tests {
         assert!(cfg.permissions().contains(Permissions::FILE_TRANSFER));
         assert!(!cfg.permissions().contains(Permissions::CLIPBOARD));
         assert!(!cfg.permissions().contains(Permissions::CHAT));
+    }
+
+    #[test]
+    fn control_pipe_allow_commands_and_live_mask_flag_parse() {
+        assert_eq!(
+            parse_allow_feature_command("allow input off").unwrap(),
+            Some((
+                Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT,
+                false,
+                "input"
+            ))
+        );
+        assert_eq!(
+            parse_allow_feature_command("allow clipboard on").unwrap(),
+            Some((Permissions::CLIPBOARD, true, "clipboard"))
+        );
+        assert_eq!(
+            parse_allow_feature_command("allow files off").unwrap(),
+            Some((Permissions::FILE_TRANSFER, false, "files"))
+        );
+        assert_eq!(parse_allow_feature_command("status").unwrap(), None);
+        assert_eq!(parse_allow_feature_command("ping").unwrap(), None);
+        assert!(parse_allow_feature_command("allow camera on").is_err());
+        assert!(parse_allow_feature_command("allow input maybe").is_err());
+        assert!(parse_allow_feature_command("allow input on extra").is_err());
+        assert!(parse_allow_feature_command("allow input").is_err());
+
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cfg = parse_args_from(&args(&[
+            "--allow-input",
+            "--allow-clipboard",
+            "--allow-file-transfer",
+            "--live-mask",
+            "0x13",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cfg.live_mask,
+            Permissions::SCREEN_VIEW | Permissions::KEYBOARD_INPUT | Permissions::CLIPBOARD
+        );
+        // The CLI policy still defines the full immutable grant ceiling; the
+        // live mask only narrows the initial effective permissions.
+        let perms = cfg.permissions();
+        assert!(perms.contains(Permissions::KEYBOARD_INPUT));
+        assert!(perms.contains(Permissions::MOUSE_INPUT));
+        assert!(perms.contains(Permissions::CLIPBOARD));
+        assert!(perms.contains(Permissions::FILE_TRANSFER));
+        assert!(parse_args_from(&args(&["--live-mask", "0xFFFF"])).is_err());
+        assert!(parse_args_from(&args(&["--live-mask", "not-hex"])).is_err());
+        assert!(parse_args_from(&args(&["--live-mask"])).is_err());
+        // Omitting --live-mask keeps the full known mask so the grant itself is
+        // the only ceiling (unchanged existing CLI behavior).
+        assert_eq!(
+            parse_args_from(&args(&[])).unwrap().live_mask,
+            Permissions::KNOWN_BITS
+        );
+    }
+
+    #[tokio::test]
+    async fn live_permission_mask_narrows_and_restores_within_grant() {
+        let signals = Arc::new(ControlSignals::with_live_mask(Permissions::KNOWN_BITS));
+        let full = Permissions::from_bits(
+            Permissions::SCREEN_VIEW
+                | Permissions::KEYBOARD_INPUT
+                | Permissions::MOUSE_INPUT
+                | Permissions::CLIPBOARD,
+        );
+        let grant = SessionGrant::issue([0xAB; 16], 7, full, 1_000, 9_000).unwrap();
+        let view_only = SessionGrant::issue(
+            [0xAB; 16],
+            8,
+            Permissions::from_bits(Permissions::SCREEN_VIEW),
+            1_000,
+            9_000,
+        )
+        .unwrap();
+        assert_eq!(signals.session_permissions(&grant), full);
+        assert!(signals.live_allows(&grant, security::Capability::ClipboardInput));
+        // A feature outside the issued grant is never allowed regardless of
+        // the live mask.
+        assert!(!signals.live_allows(&grant, security::Capability::FileTransfer));
+
+        let seen = signals.permissions_generation();
+        let waiter = {
+            let s = signals.clone();
+            tokio::spawn(async move {
+                s.permissions_changed_since(seen).await;
+                s.live_permissions()
+            })
+        };
+        tokio::task::yield_now().await;
+        let (generation, mask) = signals.set_live_feature(Permissions::CLIPBOARD, false);
+        assert_eq!(generation, 1);
+        assert_eq!(mask & Permissions::CLIPBOARD, 0);
+        let observed = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("live change must wake waiting sessions")
+            .unwrap();
+        assert_eq!(observed & Permissions::CLIPBOARD, 0);
+        assert!(!signals.live_allows(&grant, security::Capability::ClipboardInput));
+        assert!(!signals
+            .session_permissions(&grant)
+            .contains(Permissions::CLIPBOARD));
+
+        // Narrowing file transfer when it is not in the grant changes nothing
+        // in the ceiling; restoring clipboard only restores within the grant.
+        let (_, _) = signals.set_live_feature(Permissions::FILE_TRANSFER, false);
+        let (generation, mask) = signals.set_live_feature(Permissions::CLIPBOARD, true);
+        assert_eq!(generation, 3);
+        assert!(mask & Permissions::CLIPBOARD != 0);
+        assert!(signals.live_allows(&grant, security::Capability::ClipboardInput));
+        assert!(!signals.live_allows(&view_only, security::Capability::ClipboardInput));
+        assert_eq!(
+            signals.session_permissions(&view_only),
+            Permissions::from_bits(Permissions::SCREEN_VIEW)
+        );
+        assert_eq!(signals.session_permissions(&grant), full);
     }
 }

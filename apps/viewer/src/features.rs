@@ -142,6 +142,24 @@ pub async fn send_file(
     transfer_id: u32,
     path: &std::path::Path,
 ) -> Result<(), String> {
+    send_file_with_active(conn, epoch, transfer_id, path, || true).await
+}
+
+/// Send a file while polling `is_active` between grant-gated chunks so a
+/// session-level toggle can stop an in-flight transfer without reconnecting.
+pub async fn send_file_with_active<F>(
+    conn: &Connection,
+    epoch: u64,
+    transfer_id: u32,
+    path: &std::path::Path,
+    is_active: F,
+) -> Result<(), String>
+where
+    F: Fn() -> bool + Send + Sync,
+{
+    if !is_active() {
+        return Err("file transfer is disabled in this session".into());
+    }
     let mut sender = FileSender::open(path, MAX_CHUNK_SIZE as u32)
         .map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
     let manifest = sender.manifest().clone();
@@ -169,6 +187,18 @@ pub async fn send_file(
     .await?;
     expect_file_ok(reply, transfer_id, "file offer")?;
     for index in 0..manifest.chunk_count {
+        if !is_active() {
+            // Best effort: tell the agent to discard the partial receiver so
+            // the next file offer is not blocked by a stale active transfer.
+            let _ = request_feature(
+                conn,
+                epoch,
+                &Message::FileComplete { transfer_id },
+                "file transfer abort",
+            )
+            .await;
+            return Err("file transfer was disabled during the session".into());
+        }
         let data = sender
             .read_chunk(index)
             .map_err(|e| format!("read chunk {index}: {e}"))?;

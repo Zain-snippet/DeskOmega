@@ -2,7 +2,7 @@
 
 **Repository:** <https://github.com/Zain-snippet/DeskOmega> (public, branch `main`)  
 **Workspace root:** `E:\DeskOmega`  
-**Report date:** 2026-12-27 (updated 2026-12-28)  
+**Report date:** 2026-12-27 (updated 2026-12-29)  
 **Scope:** Clean-room Rust workspace implementing the DeskOmega architecture execution plan: versioned wire protocol, Ed25519 device identity + capability-based `SessionGrant` enforcement, Win32 stealth overlay layer (`overlay_win32`), Quinn QUIC transport + opaque relay, capture/encoder/input/ipc modules, viewer/agent/relay_server/service app skeletons, and protocol/loopback/overlay tests.
 
 > Clean-room note: nothing in `E:\DeskOmega\anydesk\` was modified, overwritten, deleted, or committed. `anydesk/` is listed in `.gitignore` (line 26) and none of its files are tracked by git. The implementation uses only public documentation and raw documented Win32/Media Foundation/DXGI entry points; there are no packers, no RWX/self-modifying code, no kernel drivers, and no process-hiding hooks.
@@ -659,7 +659,34 @@ The initial `DeskOmega.exe` shell was a skeleton that did not actually wire the 
 - Decoded frame storage is shared cheaply, and painting no longer holds the render-state mutex while GDI draws, so presentation cannot block decoder/network state updates.
 - Frame notifications are coalesced so a slow UI thread cannot accumulate redundant repaint messages.
 - Mouse moves are coalesced over a short 8ms window and sent without waiting for a reply round trip. The agent still runs the normal grant, epoch, and strict sequence checks before applying movement; buttons/keys continue to use acknowledged requests.
-- Validation (Windows 10 build 19045): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass; all viewer, networking, and overlay tests pass. `cargo build --workspace --release` exits 0; `deskomega.exe --smoke` passes; `viewer.exe --smoke` reports 10 passed / 0 failed. `Build-Release.ps1` produced GitHub’s v0.1.7 release workflow passed and published `DeskOmega-Setup-0.1.7.exe`; the downloaded artifact and local `dist` copy both match SHA-256 `a95b3481f8d5b5b045f4846cdcd36ef031ca2a991a589a3d8be0e2cd6831a3b5`. The downloaded installer payload extracted successfully and its viewer smoke test passed 10/10.
+- Validation (Windows 10 build 19045): formatter, Clippy, workspace tests, release build, and GitHub release workflow passed. The downloaded v0.1.7 installer payload extracted; viewer smoke passed 10/10.
+
+### Slice 19 — smooth 1080p viewing and encrypted saved PCs (`v0.1.8`)
+
+- Agent default stream profile increased from 30 fps / 12 Mbps to 60 fps / 20 Mbps for smoother motion and improved full-HD image detail; CLI `--fps` / `--bitrate` overrides remain available for constrained links.
+- Viewer opens maximized at the desktop work-area size; high-quality HALFTONE scaling is restored while retaining the persistent backbuffer and unlocked render-state path.
+- DeskOmega window is larger on typical displays, adapts to smaller screens, uses a softer light background and less boxed section headings, and animates only the Connecting/Starting indicator at a low timer rate.
+- Added multiple remembered-PC entries (name, address, six-character Connection ID, passcode). The list is stored through current-user Windows DPAPI; the passcode is never put on a command line or logged. Selecting a saved PC fills the connection fields; the optional remember checkbox saves/updates it, and Forget removes it.
+- Host and viewer controls already run independently in one DeskOmega instance, so each PC can share and connect concurrently; the GUI now explains this workflow.
+- Cursor/input responsiveness: removed the viewer's 8ms artificial mouse-move delay and the agent's per-event live input logging; mouse moves remain one-way (no reply round trip) while every action is still grant/epoch/strict-sequence checked by the agent.
+- Live permissions without reconnecting (`apps/agent`, `apps/viewer`, `apps/deskomega`, `crates/overlay_win32`):
+  - Agent `ControlSignals` now carries a host-authoritative live mask (`--live-mask <hex>` sets its initial value) intersected with each immutable issued grant. Effective session permissions are `grant & mask`; the mask can only narrow and restore within the grant ceiling.
+  - The ACL'd control pipe accepts `allow input|clipboard|files on|off` alongside `ping`, `status` (now includes `mask=0x..`), `revoke` and `release`. Legacy `revoke` remains a permanent input revocation; live toggles notify sessions through a permission generation and send `PermissionUpdate` without closing the connection.
+  - On connect and on every live change the agent sends `PermissionUpdate` with the effective permissions. Live-disabled input, clipboard and file actions are rejected non-fatally (session stays open), held keys are released when input is narrowed, active file receivers are aborted, and clipboard monitors refresh their baseline while disabled.
+  - Viewer `PermissionUpdate` handling intersects updates with the issued grant, updates input capture state and posts the effective capability mask to the session UI. The handshake tolerates one or more early `PermissionUpdate` frames racing the grant.
+  - Viewer gained session-bar `Clipboard sync` and `File transfer` checkboxes that activate local features only within host-allowed permissions, remember the viewer's desired state across host toggles (auto-resume), and gate clipboard sync, incoming/outgoing file transfers and dropped files. Drag-and-drop sends dropped files over the existing grant-gated `FileOffer`/`FileChunk`/`FileComplete` protocol with per-chunk active checks.
+  - DeskOmega host checkboxes (`Allow keyboard and mouse control`, `Allow clipboard text sync`, `Allow file transfers`) are live toggles for the running agent over the control pipe. The managed agent and saved Argon2id unattended profile always include input, clipboard and file transfer in the grant ceiling; initial `--live-mask` reflects the checkbox states, and changing a box while the agent is still starting restarts pre-session startup with the updated mask. Viewer launches default `--clipboard-sync` on (host policy still gates it).
+- Added unit tests for live mask narrowing/restoration within a grant, permission-change wakeups, control-pipe `allow` parsing, `--live-mask` CLI validation, host live-mask computation, host profile permission ceiling, and viewer feature state resume.
+- Validation on this host (Windows 10 build 19045):
+  - `cargo fmt --all -- --check` - exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings` - exit 0.
+  - `cargo test --workspace` - exit 0 (**239 passed / 0 failed** across all test binaries).
+  - `cargo build --workspace --release` - exit 0.
+  - `packaging/windows/Build-Release.ps1 -SkipBuild` - produced `DeskOmega-Setup-0.1.8.exe` (12,175,872 bytes; local SHA-256 `bc5dead2b94361d017d87949c62c2e13c9d66936c9900aa3012cf2745f94a083`).
+  - `viewer.exe --smoke` - 10/10 passed; `deskomega.exe --smoke` - all checks passed (profile setup/clear, control status parse, agent spawn/stop without orphan).
+  - Direct loopback release-binary test with a saved unattended profile: grant ceiling `0x37`, initial live mask `0x07`; live control-pipe toggles changed the connected viewer's effective permissions `0x07 -> 0x17 -> 0x37 -> 0x31 -> 0x37 -> 0x27 -> 0x07 -> 0x01` with the same session remaining connected (`active_sessions=1`) and 7 `permission.updated` audit records.
+- Physical two-PC visual sharpness, cursor feel, mutual-control, drag/drop and live-toggle testing remains for user-side verification. Elevated installer/uninstaller execution still cannot be exercised from this non-admin session.
+
 ### Slice 16 — reliable viewer startup via enlarged UDP buffers and multi-frame reassembly (`v0.1.5`, commit `4443dc3`)
 
 - **Root cause of slow/failed startup:** OS-level UDP socket buffers (default ~200KB on Windows) were too small for full-HD keyframe datagram bursts (~200-330KB at 12 Mbps). Fragments were dropped in the kernel socket queue while the viewer was still configuring its decoder, leaving `decoded=0` permanently. The agent logged frames being sent, but the viewer received zero datagrams. Earlier 84KB/77-fragment keyframes succeeded on localhost; larger keyframes at 12 Mbps exposed the loss.

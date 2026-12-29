@@ -38,16 +38,21 @@ pub const OS_BUILD_WDA_EXCLUDEFROMCAPTURE: u32 = 19041;
 // ShowWindow commands
 pub const SW_HIDE: i32 = 0;
 pub const SW_SHOWNOACTIVATE: i32 = 4;
+pub const SW_MAXIMIZE: i32 = 3;
 
 // Window styles
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+pub const WS_CHILD: u32 = 0x4000_0000;
 
 // Class styles
 pub const CS_VREDRAW: u32 = 0x0001;
 pub const CS_HREDRAW: u32 = 0x0002;
+
+// Button styles for the in-session feature bar.
+pub const BS_AUTOCHECKBOX: u32 = 0x0003;
 
 /// Standard arrow cursor resource id (`MakeIntResource(32512)`).
 pub const IDC_ARROW: *const u16 = 32512usize as *const u16;
@@ -75,14 +80,16 @@ pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_HOTKEY: u32 = 0x0312;
+pub const WM_DROPFILES: u32 = 0x0233;
+pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_APP: u32 = 0x8000;
 
 // GDI / DIB constants
 pub const DIB_RGB_COLORS: u32 = 0;
 pub const SRCCOPY: u32 = 0x00CC_0020;
 pub const BLACKNESS: u32 = 0x0000_0042;
-/// `SetStretchBltMode` value for fast, low-latency scaling.
-pub const COLORONCOLOR: i32 = 3;
+/// `SetStretchBltMode` value for high-quality smooth desktop scaling.
+pub const HALFTONE: i32 = 4;
 
 pub type Hdc = *mut c_void;
 
@@ -348,6 +355,8 @@ extern "system" {
     pub fn InvalidateRect(hwnd: *mut c_void, lp_rect: *const WinRect, b_erase: i32) -> i32;
     pub fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut WinRect) -> i32;
     pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: Wparam, lparam: Lparam) -> i32;
+    pub fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
+    pub fn EnableWindow(hwnd: *mut c_void, enable: i32) -> i32;
     pub fn SetTimer(
         hwnd: *mut c_void,
         n_id_event: usize,
@@ -359,7 +368,7 @@ extern "system" {
 
 #[link(name = "gdi32")]
 extern "system" {
-    /// `SetStretchBltMode` mode for fast, low-latency scaled blits.
+    /// `SetStretchBltMode` mode for high-quality scaled blits.
     pub fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
     pub fn SetBrushOrgEx(hdc: Hdc, x: i32, y: i32, lppt: *mut Point) -> i32;
     pub fn PatBlt(hdc: Hdc, x: i32, y: i32, width: i32, height: i32, rop: u32) -> i32;
@@ -394,6 +403,13 @@ extern "system" {
         usage: u32,
         rop: u32,
     ) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    pub fn DragAcceptFiles(hwnd: *mut c_void, accept: i32);
+    pub fn DragQueryFileW(drop: *mut c_void, index: u32, path: *mut u16, chars: u32) -> u32;
+    pub fn DragFinish(drop: *mut c_void);
 }
 
 #[link(name = "kernel32")]

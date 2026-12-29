@@ -50,6 +50,8 @@ const APP_TITLE: &str = "DeskOmega";
 #[cfg(windows)]
 const TIMER_ID_STATUS: u32 = 1;
 #[cfg(windows)]
+const TIMER_ID_LOADING_ANIMATION: u32 = 2;
+#[cfg(windows)]
 const STATUS_POLL_MS: u32 = 1500;
 #[cfg(windows)]
 const WM_APP_STATUS: u32 = WM_APP + 1;
@@ -66,8 +68,13 @@ mod id {
     pub const HOST_COPY_ID: u32 = 105;
     pub const HOST_COPY_ADDR: u32 = 106;
     pub const HOST_REVOKE: u32 = 107;
+    pub const HOST_ALLOW_CLIPBOARD: u32 = 108;
+    pub const HOST_ALLOW_FILE_TRANSFER: u32 = 109;
     pub const VIEWER_CONNECT: u32 = 200;
     pub const VIEWER_DISCONNECT: u32 = 201;
+    pub const VIEWER_FORGET_PEER: u32 = 202;
+    pub const VIEWER_PEER_COMBO: u32 = 203;
+    pub const VIEWER_REMEMBER_PEER: u32 = 204;
 }
 
 #[cfg(windows)]
@@ -101,17 +108,18 @@ use win32::{
     to_wide, AssignProcessToJobObject, CloseClipboard, CloseHandle, CreateJobObjectW,
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EmptyClipboard, EnableWindow, EnumWindows,
     GetClassNameW, GetExitCodeProcess, GetLastError, GetMessageW, GetModuleHandleW, GetStockObject,
-    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, GlobalAlloc, GlobalLock,
-    GlobalUnlock, KillTimer, LoadCursorW, MessageBoxW, OpenClipboard, OpenProcess, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetBkMode, SetClipboardData,
-    SetInformationJobObject, SetTextColor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    TranslateMessage, BS_CHECKBOX, BS_GROUPBOX, BS_LEFTTEXT, BS_PUSHBUTTON, CF_UNICODETEXT,
-    CW_USEDEFAULT, ES_LEFT, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GMEM_MOVEABLE, GWLP_USERDATA,
-    IDC_ARROW, JOB_OBJECT_BASIC_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    MB_ICONERROR, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SS_LEFT, STILL_ACTIVE,
-    SWP_NOACTIVATE, SWP_NOZORDER, TRANSPARENT, WHITE_BRUSH, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETTEXT, WM_TIMER, WS_BORDER,
-    WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, GlobalAlloc,
+    GlobalLock, GlobalUnlock, KillTimer, LoadCursorW, MessageBoxW, OpenClipboard, OpenProcess,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetBkColor, SetBkMode,
+    SetClipboardData, SetInformationJobObject, SetTextColor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, TranslateMessage, BS_CHECKBOX, BS_LEFTTEXT, BS_PUSHBUTTON, CBS_DROPDOWNLIST,
+    CF_UNICODETEXT, CW_USEDEFAULT, ES_LEFT, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GMEM_MOVEABLE,
+    GWLP_USERDATA, IDC_ARROW, JOB_OBJECT_BASIC_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, MB_ICONERROR, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, SS_LEFT, STILL_ACTIVE, SWP_NOACTIVATE, SWP_NOZORDER, TRANSPARENT,
+    WHITE_BRUSH, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_SETTEXT, WM_TIMER, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 /// Window class registered by `viewer.exe` for its overlay window.
@@ -128,6 +136,18 @@ const AGENT_CONTROL_SUFFIX: &str = "control";
 const SERVICE_PIPE_SUFFIX: &str = "service";
 #[cfg(windows)]
 const BM_GETCHECK: u32 = 0x00F0;
+#[cfg(windows)]
+const BM_SETCHECK: u32 = 0x00F1;
+#[cfg(windows)]
+const CB_ADDSTRING: u32 = 0x0143;
+#[cfg(windows)]
+const CB_GETCURSEL: u32 = 0x0147;
+#[cfg(windows)]
+const CB_RESETCONTENT: u32 = 0x014B;
+#[cfg(windows)]
+const CB_SETCURSEL: u32 = 0x014E;
+#[cfg(windows)]
+const CBN_SELCHANGE: u16 = 1;
 
 // ---------------------------------------------------------------------------
 // Credential generation / small helpers (Windows only)
@@ -217,6 +237,111 @@ fn cert_path() -> Result<PathBuf, String> {
 }
 
 #[cfg(windows)]
+const MAX_REMEMBERED_PEERS: usize = 32;
+
+#[cfg(windows)]
+fn remembered_peers_path() -> Result<PathBuf, String> {
+    Ok(data_dir()?.join("remembered-peers.dpapi"))
+}
+
+#[cfg(windows)]
+fn encode_remembered_peers(peers: &[RememberedPeer]) -> Result<Vec<u8>, String> {
+    if peers.len() > MAX_REMEMBERED_PEERS {
+        return Err(format!(
+            "at most {MAX_REMEMBERED_PEERS} PCs can be remembered"
+        ));
+    }
+    let mut bytes = b"DOMPEER\x01".to_vec();
+    bytes.extend_from_slice(&(peers.len() as u16).to_le_bytes());
+    for peer in peers {
+        for field in [
+            peer.name.as_str(),
+            peer.address.as_str(),
+            peer.connection_id.as_str(),
+            peer.passcode.as_str(),
+        ] {
+            if field.len() > u16::MAX as usize {
+                return Err("saved PC field is too long".into());
+            }
+            bytes.extend_from_slice(&(field.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(field.as_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn decode_remembered_peers(bytes: &[u8]) -> Result<Vec<RememberedPeer>, String> {
+    const MAGIC: &[u8] = b"DOMPEER\x01";
+    if !bytes.starts_with(MAGIC) || bytes.len() < MAGIC.len() + 2 {
+        return Err("saved PCs file has an unsupported format".into());
+    }
+    let mut offset = MAGIC.len();
+    let count = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize;
+    offset += 2;
+    if count > MAX_REMEMBERED_PEERS {
+        return Err("saved PCs file exceeds the configured contact limit".into());
+    }
+    let mut peers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut fields = Vec::with_capacity(4);
+        for _ in 0..4 {
+            if offset + 2 > bytes.len() {
+                return Err("saved PCs file is truncated".into());
+            }
+            let len = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize;
+            offset += 2;
+            let end = offset
+                .checked_add(len)
+                .filter(|end| *end <= bytes.len())
+                .ok_or_else(|| "saved PCs file has an invalid field length".to_string())?;
+            fields.push(
+                std::str::from_utf8(&bytes[offset..end])
+                    .map_err(|_| "saved PCs file contains invalid text".to_string())?
+                    .to_string(),
+            );
+            offset = end;
+        }
+        let connection_id = protocol::normalize_connection_code(&fields[2])
+            .ok_or_else(|| "saved PC contains an invalid Connection ID".to_string())?;
+        if fields[0].is_empty() || fields[1].is_empty() || fields[3].is_empty() {
+            return Err("saved PC entry is incomplete".into());
+        }
+        peers.push(RememberedPeer {
+            name: fields.remove(0),
+            address: fields.remove(0),
+            connection_id,
+            passcode: fields.remove(1),
+        });
+    }
+    if offset != bytes.len() {
+        return Err("saved PCs file contains trailing data".into());
+    }
+    Ok(peers)
+}
+
+#[cfg(windows)]
+fn load_remembered_peers() -> Result<Vec<RememberedPeer>, String> {
+    let path = remembered_peers_path()?;
+    match security::store::read_protected(&path) {
+        Ok(bytes) => decode_remembered_peers(&bytes),
+        Err(security::store::StoreError::NotFound(_)) => Ok(Vec::new()),
+        Err(e) => Err(format!(
+            "could not open encrypted remembered-PC list {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn persist_remembered_peers(peers: &[RememberedPeer]) -> Result<(), String> {
+    let path = remembered_peers_path()?;
+    let bytes = encode_remembered_peers(peers)?;
+    security::store::write_protected(&path, &bytes)
+        .map_err(|e| format!("could not save encrypted remembered-PC list: {e}"))
+}
+
+#[cfg(windows)]
 fn agent_log_path() -> Option<PathBuf> {
     data_dir().ok().map(|d| d.join("deskomega-agent.log"))
 }
@@ -303,13 +428,25 @@ fn run_with_stdin(mut cmd: Command, input: &[u8]) -> Result<std::process::Output
 /// Store the host session passcode in the agent's Argon2id/DPAPI profile by
 /// running `agent.exe --set-password --unattended <profile>` and writing the
 /// passcode to its stdin.
+/// Command used to write the managed host's Argon2id unattended profile. The
+/// profile records the permission ceiling; it must include all live-toggleable
+/// capabilities (input, clipboard, file transfer) so the running agent's
+/// policy intersection never strips a feature the GUI can enable live.
 #[cfg(windows)]
-fn configure_host_password(agent_exe: &str, profile: &Path, passcode: &str) -> Result<(), String> {
+fn host_password_setup_command(agent_exe: &str, profile: &Path) -> Command {
     let mut cmd = Command::new(agent_exe);
     cmd.arg("--set-password")
         .arg("--unattended")
         .arg(profile)
-        .arg("--allow-input");
+        .arg("--allow-input")
+        .arg("--allow-clipboard")
+        .arg("--allow-file-transfer");
+    cmd
+}
+
+#[cfg(windows)]
+fn configure_host_password(agent_exe: &str, profile: &Path, passcode: &str) -> Result<(), String> {
+    let cmd = host_password_setup_command(agent_exe, profile);
     let output = run_with_stdin(cmd, format!("{passcode}\n").as_bytes())
         .map_err(|e| format!("host passcode setup failed: {e}"))?;
     if output.status.success() {
@@ -747,6 +884,25 @@ fn agent_control_ok() -> bool {
 // Session grant (security crate) — never bypassed
 // ---------------------------------------------------------------------------
 
+/// Initial live permission mask for a managed agent start. The agent always
+/// gets all three user-facing capabilities in its immutable grant ceiling so
+/// the host can toggle them live over the ACL'd control pipe; the unchecked
+/// boxes simply start disabled in this mask.
+#[cfg(windows)]
+fn host_live_mask(allow_input: bool, allow_clipboard: bool, allow_file_transfer: bool) -> u16 {
+    let mut mask = Permissions::KNOWN_BITS;
+    if !allow_input {
+        mask &= !(Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT);
+    }
+    if !allow_clipboard {
+        mask &= !Permissions::CLIPBOARD;
+    }
+    if !allow_file_transfer {
+        mask &= !Permissions::FILE_TRANSFER;
+    }
+    mask
+}
+
 /// Build a short-lived local SessionGrant for this host. Permissions are
 /// intersected with the allow-input toggle: nothing is granted unless opted
 /// into. Used to prove to ourselves (and the agent) that input is only ever
@@ -827,6 +983,15 @@ struct ViewerProbe {
 }
 
 #[cfg(windows)]
+#[derive(Clone)]
+struct RememberedPeer {
+    name: String,
+    address: String,
+    connection_id: String,
+    passcode: String,
+}
+
+#[cfg(windows)]
 struct AppState {
     proc: ProcessManager,
     /// True once this shell has written the session passcode profile / started
@@ -844,6 +1009,8 @@ struct AppState {
     host_op_seq: Arc<AtomicU64>,
     service_status: Mutex<String>,
     allow_input: Mutex<bool>,
+    allow_clipboard: Mutex<bool>,
+    allow_file_transfer: Mutex<bool>,
     viewer_pid: Mutex<Option<u32>>,
     viewer_status: Mutex<ViewerStatus>,
     viewer_target: Mutex<String>,
@@ -859,17 +1026,34 @@ struct AppState {
     host_status_edit: win32::HWND,
     host_svc_edit: win32::HWND,
     host_detail_edit: win32::HWND,
+    host_allow_input_checkbox: win32::HWND,
+    host_allow_clipboard_checkbox: win32::HWND,
+    host_allow_file_checkbox: win32::HWND,
     viewer_addr_edit: win32::HWND,
     viewer_pin_edit: win32::HWND,
     viewer_creds_edit: win32::HWND,
+    viewer_peer_name_edit: win32::HWND,
+    viewer_peer_combo: win32::HWND,
+    viewer_remember_checkbox: win32::HWND,
+    remembered_peers: Vec<RememberedPeer>,
+    animation_tick: u8,
     viewer_state_edit: win32::HWND,
     viewer_detail_edit: win32::HWND,
     viewer_disconnect_button: win32::HWND,
 }
 
 #[cfg(windows)]
+static MAIN_BACKGROUND_BRUSH: OnceLock<win32::HBRUSH> = OnceLock::new();
+
+#[cfg(windows)]
+fn main_background_brush() -> win32::HBRUSH {
+    *MAIN_BACKGROUND_BRUSH.get_or_init(|| unsafe { win32::CreateSolidBrush(0x00F8_F6F3) })
+}
+
+#[cfg(windows)]
 impl AppState {
     fn new(main_hwnd: win32::HWND) -> Result<Self, String> {
+        let remembered_peers = load_remembered_peers()?;
         Ok(Self {
             proc: ProcessManager::new()?,
             host_owned: false,
@@ -882,6 +1066,8 @@ impl AppState {
             host_op_seq: Arc::new(AtomicU64::new(0)),
             service_status: Mutex::new("Checking…".to_string()),
             allow_input: Mutex::new(false),
+            allow_clipboard: Mutex::new(false),
+            allow_file_transfer: Mutex::new(false),
             viewer_pid: Mutex::new(None),
             viewer_status: Mutex::new(ViewerStatus::Idle),
             viewer_target: Mutex::new(String::new()),
@@ -896,13 +1082,43 @@ impl AppState {
             host_status_edit: 0,
             host_svc_edit: 0,
             host_detail_edit: 0,
+            host_allow_input_checkbox: 0,
+            host_allow_clipboard_checkbox: 0,
+            host_allow_file_checkbox: 0,
             viewer_addr_edit: 0,
             viewer_pin_edit: 0,
             viewer_creds_edit: 0,
+            viewer_peer_name_edit: 0,
+            viewer_peer_combo: 0,
+            viewer_remember_checkbox: 0,
+            remembered_peers,
+            animation_tick: 0,
             viewer_state_edit: 0,
             viewer_detail_edit: 0,
             viewer_disconnect_button: 0,
         })
+    }
+}
+
+#[cfg(windows)]
+fn refresh_remembered_peer_combo(st: &AppState) {
+    if st.viewer_peer_combo == 0 {
+        return;
+    }
+    unsafe {
+        SendMessageW(st.viewer_peer_combo, CB_RESETCONTENT, 0, 0);
+        for peer in &st.remembered_peers {
+            let label = to_wide(&format!("{} — {}", peer.name, peer.address));
+            SendMessageW(
+                st.viewer_peer_combo,
+                CB_ADDSTRING,
+                0,
+                label.as_ptr() as isize,
+            );
+        }
+        if !st.remembered_peers.is_empty() {
+            SendMessageW(st.viewer_peer_combo, CB_SETCURSEL, 0, 0);
+        }
     }
 }
 
@@ -932,6 +1148,104 @@ fn get_edit_text(hwnd: win32::HWND) -> String {
         let mut buf = [0u16; 2048];
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+}
+
+#[cfg(windows)]
+fn select_remembered_peer(hwnd: win32::HWND) {
+    with_state_mut(hwnd, |st| {
+        let index = unsafe { SendMessageW(st.viewer_peer_combo, CB_GETCURSEL, 0, 0) };
+        if index < 0 {
+            return;
+        }
+        let Some(peer) = st.remembered_peers.get(index as usize).cloned() else {
+            return;
+        };
+        set_edit_text(st.viewer_peer_name_edit, &peer.name);
+        set_edit_text(st.viewer_addr_edit, &peer.address);
+        set_edit_text(st.viewer_pin_edit, &peer.connection_id);
+        set_edit_text(st.viewer_creds_edit, &peer.passcode);
+        unsafe {
+            SendMessageW(st.viewer_remember_checkbox, BM_SETCHECK, 1, 0);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn remember_current_peer(hwnd: win32::HWND) -> Result<(), String> {
+    with_state_mut(hwnd, |st| {
+        let name = get_edit_text(st.viewer_peer_name_edit).trim().to_string();
+        let address = get_edit_text(st.viewer_addr_edit).trim().to_string();
+        let id_text = get_edit_text(st.viewer_pin_edit);
+        let passcode = get_edit_text(st.viewer_creds_edit);
+        let connection_id = protocol::normalize_connection_code(id_text.trim())
+            .ok_or_else(|| "Enter a valid 6-character Connection ID before saving.".to_string())?;
+        if address.is_empty() {
+            return Err("Enter the other PC's address before saving it.".into());
+        }
+        if passcode.trim().is_empty() {
+            return Err("Enter the current passcode before saving this PC.".into());
+        }
+        let name = if name.is_empty() {
+            address.clone()
+        } else {
+            name
+        };
+        let peer = RememberedPeer {
+            name,
+            address,
+            connection_id,
+            passcode,
+        };
+        let previous = st.remembered_peers.clone();
+        if let Some(index) = st.remembered_peers.iter().position(|saved| {
+            saved.address == peer.address && saved.connection_id == peer.connection_id
+        }) {
+            st.remembered_peers.remove(index);
+        }
+        if st.remembered_peers.len() >= MAX_REMEMBERED_PEERS {
+            st.remembered_peers = previous;
+            return Err(format!(
+                "The saved-PC list is full (maximum {MAX_REMEMBERED_PEERS}). Forget a PC first."
+            ));
+        }
+        st.remembered_peers.insert(0, peer);
+        if let Err(error) = persist_remembered_peers(&st.remembered_peers) {
+            st.remembered_peers = previous;
+            return Err(error);
+        }
+        refresh_remembered_peer_combo(st);
+        unsafe {
+            SendMessageW(st.viewer_remember_checkbox, BM_SETCHECK, 1, 0);
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("DeskOmega window state is unavailable.".into()))
+}
+
+#[cfg(windows)]
+fn forget_selected_peer(hwnd: win32::HWND) {
+    let result = with_state_mut(hwnd, |st| {
+        let index = unsafe { SendMessageW(st.viewer_peer_combo, CB_GETCURSEL, 0, 0) };
+        if index < 0 || index as usize >= st.remembered_peers.len() {
+            return Err("Select a saved PC to forget.".to_string());
+        }
+        let previous = st.remembered_peers.clone();
+        st.remembered_peers.remove(index as usize);
+        if let Err(error) = persist_remembered_peers(&st.remembered_peers) {
+            st.remembered_peers = previous;
+            return Err(error);
+        }
+        refresh_remembered_peer_combo(st);
+        set_edit_text(st.viewer_peer_name_edit, "");
+        set_edit_text(st.viewer_creds_edit, "");
+        unsafe {
+            SendMessageW(st.viewer_remember_checkbox, BM_SETCHECK, 0, 0);
+        }
+        Ok(())
+    });
+    if let Some(Err(error)) = result {
+        with_state_mut(hwnd, |st| set_edit_text(st.viewer_detail_edit, &error));
     }
 }
 
@@ -1037,6 +1351,33 @@ fn create_checkbox(
 }
 
 #[cfg(windows)]
+fn create_combo_box(
+    hwnd_parent: win32::HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    ctrl_id: u32,
+) -> win32::HWND {
+    unsafe {
+        CreateWindowExW(
+            0,
+            to_wide("COMBOBOX").as_ptr(),
+            to_wide("").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+            x,
+            y,
+            w,
+            h,
+            hwnd_parent,
+            ctrl_id as *mut win32::c_void,
+            GetModuleHandleW(core::ptr::null()),
+            core::ptr::null_mut(),
+        )
+    }
+}
+
+#[cfg(windows)]
 fn create_edit_with_style(
     hwnd_parent: win32::HWND,
     x: i32,
@@ -1105,33 +1446,6 @@ fn create_multiline_edit(
 }
 
 #[cfg(windows)]
-fn create_group(
-    hwnd_parent: win32::HWND,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    text: &str,
-) -> win32::HWND {
-    unsafe {
-        CreateWindowExW(
-            0,
-            to_wide("BUTTON").as_ptr(),
-            to_wide(text).as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-            x,
-            y,
-            w,
-            h,
-            hwnd_parent,
-            core::ptr::null_mut(),
-            GetModuleHandleW(core::ptr::null()),
-            core::ptr::null_mut(),
-        )
-    }
-}
-
-#[cfg(windows)]
 fn with_state<F, R>(hwnd: win32::HWND, f: F) -> Option<R>
 where
     F: FnOnce(&AppState) -> R,
@@ -1162,24 +1476,19 @@ where
 #[cfg(windows)]
 fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     st.main_hwnd = hwnd;
-    let (w, h) = (920, 600);
+    let (screen_w, screen_h) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+    let w = 1120.min(screen_w.saturating_sub(32)).max(920);
+    let h = 760.min(screen_h.saturating_sub(64)).max(640);
+    let (x, y) = ((screen_w - w).max(0) / 2, (screen_h - h).max(0) / 2);
     unsafe {
-        SetWindowPos(hwnd, 0, 100, 100, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     let panel_w = (w - 40) / 2 - 10;
     let y_top = 20;
-    let panel_h = h - y_top - 60;
 
     // ----- Left panel: Host / "Allow Remote Access" -----
-    create_group(
-        hwnd,
-        20,
-        y_top,
-        panel_w + 10,
-        panel_h,
-        "Allow Remote Access (Host)",
-    );
+    create_label(hwnd, 24, 2, panel_w, 24, "SHARE THIS PC");
     let lx = 40;
     let lw = panel_w - 20;
     let mut cy = y_top + 30;
@@ -1236,14 +1545,34 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     create_button(hwnd, lx + lw - 64, cy, 64, 22, "Stop", id::HOST_STOP);
     cy += 32;
 
-    create_checkbox(
+    st.host_allow_input_checkbox = create_checkbox(
         hwnd,
         lx,
         cy,
         lw,
         22,
-        "Allow the other person to use keyboard and mouse",
+        "Allow keyboard and mouse control (live toggle)",
         id::HOST_ALLOW_INPUT,
+    );
+    cy += 25;
+    st.host_allow_clipboard_checkbox = create_checkbox(
+        hwnd,
+        lx,
+        cy,
+        lw,
+        22,
+        "Allow clipboard text sync (live toggle)",
+        id::HOST_ALLOW_CLIPBOARD,
+    );
+    cy += 25;
+    st.host_allow_file_checkbox = create_checkbox(
+        hwnd,
+        lx,
+        cy,
+        lw,
+        22,
+        "Allow file transfers (live toggle)",
+        id::HOST_ALLOW_FILE_TRANSFER,
     );
     cy += 30;
 
@@ -1260,17 +1589,37 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
 
     // ----- Right panel: Viewer / "Control Remote PC" -----
     let x2 = 20 + panel_w + 20;
-    create_group(
-        hwnd,
-        x2,
-        y_top,
-        panel_w + 10,
-        panel_h,
-        "Control Remote PC (Viewer)",
-    );
+    create_label(hwnd, x2 + 4, 2, panel_w, 24, "CONNECT TO A PC");
     let rx = x2 + 20;
     let rw = panel_w - 20;
     let mut cy2 = y_top + 30;
+
+    create_label(
+        hwnd,
+        rx,
+        cy2,
+        rw,
+        18,
+        "Remembered PCs (encrypted for this Windows account):",
+    );
+    cy2 += 20;
+    st.viewer_peer_combo = create_combo_box(hwnd, rx, cy2, rw - 86, 150, id::VIEWER_PEER_COMBO);
+    create_button(
+        hwnd,
+        rx + rw - 80,
+        cy2,
+        80,
+        24,
+        "Forget",
+        id::VIEWER_FORGET_PEER,
+    );
+    refresh_remembered_peer_combo(st);
+    cy2 += 34;
+
+    create_label(hwnd, rx, cy2, rw, 18, "Name for this PC:");
+    cy2 += 20;
+    st.viewer_peer_name_edit = create_edit(hwnd, rx, cy2, rw, 22, "", false, 0);
+    cy2 += 34;
 
     create_label(
         hwnd,
@@ -1292,7 +1641,18 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     create_label(hwnd, rx, cy2, rw, 18, "Their one-time passcode:");
     cy2 += 20;
     st.viewer_creds_edit = create_password_edit(hwnd, rx, cy2, rw, 22, 0);
-    cy2 += 34;
+    cy2 += 28;
+
+    st.viewer_remember_checkbox = create_checkbox(
+        hwnd,
+        rx,
+        cy2,
+        rw,
+        22,
+        "Remember this PC and encrypted passcode",
+        id::VIEWER_REMEMBER_PEER,
+    );
+    cy2 += 28;
 
     create_button(hwnd, rx, cy2, 90, 32, "Connect", id::VIEWER_CONNECT);
     st.viewer_disconnect_button = create_button(
@@ -1315,8 +1675,13 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     st.viewer_detail_edit = create_multiline_edit(hwnd, rx, cy2, rw, 120, "");
     set_edit_text(
         st.viewer_detail_edit,
-        "Enter the other PC's address, 6-character Connection ID and one-time passcode, then select Connect. The remote screen opens in its own window. Both PCs must be reachable on the same network or through a VPN.",
+        "Choose a remembered PC or enter its address, 6-character Connection ID and passcode. Connect opens the remote desktop maximized. To control both PCs at once, Start sharing here and select Connect; do the same in DeskOmega on the other PC.",
     );
+
+    // Pre-fill the most recently used saved PC for a one-click reconnect.
+    if !st.remembered_peers.is_empty() {
+        select_remembered_peer(hwnd);
+    }
 
     // Reflect current status immediately.
     refresh_status(st);
@@ -1501,8 +1866,11 @@ fn render_status(st: &mut AppState) {
     let connection_id = st.connection_id.lock().unwrap().clone();
     let host_error = st.host_error.lock().unwrap().clone();
     let viewer_status = *st.viewer_status.lock().unwrap();
+    let dots = "·".repeat((st.animation_tick % 4) as usize);
     let host_status_text = if host_error.is_some() {
         "Error".to_string()
+    } else if host_status == HostStatus::Starting {
+        format!("Starting{dots}")
     } else {
         host_status.as_str().to_string()
     };
@@ -1544,7 +1912,12 @@ fn render_status(st: &mut AppState) {
     set_edit_text_if_changed(st.host_status_edit, &host_status_text);
     set_edit_text_if_changed(st.host_svc_edit, &st.service_status.lock().unwrap());
     set_edit_text_if_changed(st.host_detail_edit, &host_detail);
-    set_edit_text_if_changed(st.viewer_state_edit, viewer_status.as_str());
+    let viewer_state_text = if viewer_status == ViewerStatus::Connecting {
+        format!("Connecting{dots}")
+    } else {
+        viewer_status.as_str().to_string()
+    };
+    set_edit_text_if_changed(st.viewer_state_edit, &viewer_state_text);
     set_edit_text_if_changed(st.viewer_detail_edit, &viewer_detail);
     unsafe {
         EnableWindow(
@@ -1605,6 +1978,8 @@ struct HostStartReady {
     profile: PathBuf,
     cert: PathBuf,
     allow_input: bool,
+    allow_clipboard: bool,
+    allow_file_transfer: bool,
 }
 
 #[cfg(windows)]
@@ -1621,6 +1996,8 @@ fn prepare_host_start(
     seq: u64,
     seq_arc: &AtomicU64,
     allow_input: bool,
+    allow_clipboard: bool,
+    allow_file_transfer: bool,
     passcode: &str,
 ) -> Result<HostStartReady, String> {
     let grant = local_grant(allow_input)
@@ -1654,6 +2031,8 @@ fn prepare_host_start(
         profile,
         cert,
         allow_input,
+        allow_clipboard,
+        allow_file_transfer,
     })
 }
 
@@ -1662,23 +2041,41 @@ fn prepare_host_start(
 /// control-pipe checks run on a worker thread and post the result back.
 #[cfg(windows)]
 fn request_start_agent(hwnd: win32::HWND) {
-    let Some((seq, seq_arc, allow_input, passcode)) = with_state_mut(hwnd, |st| {
-        let seq = st.host_op_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let allow_input = *st.allow_input.lock().unwrap();
-        let passcode = st.passcode.lock().unwrap().clone();
-        *st.host_error.lock().unwrap() = None;
-        *st.host_status.lock().unwrap() = HostStatus::Starting;
-        *st.connection_id.lock().unwrap() = "Starting...".to_string();
-        if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
-            st.proc.stop_by_pid(pid);
-        }
-        render_status(st);
-        (seq, Arc::clone(&st.host_op_seq), allow_input, passcode)
-    }) else {
+    let Some((seq, seq_arc, allow_input, allow_clipboard, allow_file_transfer, passcode)) =
+        with_state_mut(hwnd, |st| {
+            let seq = st.host_op_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let allow_input = *st.allow_input.lock().unwrap();
+            let allow_clipboard = *st.allow_clipboard.lock().unwrap();
+            let allow_file_transfer = *st.allow_file_transfer.lock().unwrap();
+            let passcode = st.passcode.lock().unwrap().clone();
+            *st.host_error.lock().unwrap() = None;
+            *st.host_status.lock().unwrap() = HostStatus::Starting;
+            *st.connection_id.lock().unwrap() = "Starting...".to_string();
+            if let Some(pid) = st.host_agent_pid.lock().unwrap().take() {
+                st.proc.stop_by_pid(pid);
+            }
+            render_status(st);
+            (
+                seq,
+                Arc::clone(&st.host_op_seq),
+                allow_input,
+                allow_clipboard,
+                allow_file_transfer,
+                passcode,
+            )
+        })
+    else {
         return;
     };
     std::thread::spawn(move || {
-        let result = prepare_host_start(seq, &seq_arc, allow_input, &passcode);
+        let result = prepare_host_start(
+            seq,
+            &seq_arc,
+            allow_input,
+            allow_clipboard,
+            allow_file_transfer,
+            &passcode,
+        );
         let ptr = Box::into_raw(Box::new(HostStartOutcome { seq, result }));
         if unsafe { PostMessageW(hwnd, WM_APP_HOST_DONE, 0, ptr as isize) } == 0 {
             drop(unsafe { Box::from_raw(ptr) });
@@ -1703,9 +2100,21 @@ fn apply_host_start_outcome(hwnd: win32::HWND, outcome: HostStartOutcome) {
                 cmd.arg("--listen").arg(AGENT_LISTEN);
                 cmd.arg("--unattended").arg(&ready.profile);
                 cmd.arg("--cert-out").arg(&ready.cert);
-                if ready.allow_input {
-                    cmd.arg("--allow-input");
-                }
+                // Keep all three capabilities in the immutable grant ceiling so
+                // the host can enable/disable them live during a session via
+                // the ACL'd control pipe; the initial live mask enforces the
+                // current checkbox state from the very first session.
+                let live_mask = host_live_mask(
+                    ready.allow_input,
+                    ready.allow_clipboard,
+                    ready.allow_file_transfer,
+                );
+                cmd.arg("--allow-input")
+                    .arg("--allow-clipboard")
+                    .arg("--clipboard-sync")
+                    .arg("--allow-file-transfer")
+                    .arg("--live-mask")
+                    .arg(format!("0x{live_mask:04X}"));
                 let log_path = agent_log_path();
                 match st.proc.spawn_logged(cmd, log_path.as_deref()) {
                     Ok(pid) => {
@@ -1737,6 +2146,66 @@ fn apply_host_start_outcome(hwnd: win32::HWND, outcome: HostStartOutcome) {
 #[cfg(windows)]
 fn start_agent(hwnd: win32::HWND) {
     request_start_agent(hwnd);
+}
+
+/// Apply an input/clipboard/file permission checkbox change. The checkbox is
+/// both the pre-authorization state baked into the next agent start (via
+/// `--live-mask`) and the live desired state for the currently managed agent.
+/// The GUI always starts the agent with all three capabilities in the grant
+/// ceiling, so a running agent can be toggled live over the ACL'd control pipe
+/// without dropping the active session. Only while the agent is still starting
+/// (control pipe not yet ready) is the start restarted with the new mask.
+#[cfg(windows)]
+fn apply_host_feature_toggle(hwnd: win32::HWND, cmd_id: u32, checked: bool) {
+    let feature = match cmd_id {
+        id::HOST_ALLOW_INPUT => "input",
+        id::HOST_ALLOW_CLIPBOARD => "clipboard",
+        id::HOST_ALLOW_FILE_TRANSFER => "files",
+        _ => return,
+    };
+    let Some((changed, starting, owned)) = with_state_mut(hwnd, |st| {
+        let changed = match cmd_id {
+            id::HOST_ALLOW_INPUT => {
+                let mut allow = st.allow_input.lock().unwrap();
+                let changed = *allow != checked;
+                *allow = checked;
+                changed
+            }
+            id::HOST_ALLOW_CLIPBOARD => {
+                let mut allow = st.allow_clipboard.lock().unwrap();
+                let changed = *allow != checked;
+                *allow = checked;
+                changed
+            }
+            _ => {
+                let mut allow = st.allow_file_transfer.lock().unwrap();
+                let changed = *allow != checked;
+                *allow = checked;
+                changed
+            }
+        };
+        let starting = *st.host_status.lock().unwrap() == HostStatus::Starting;
+        let owned = st.host_agent_pid.lock().unwrap().is_some();
+        (changed, starting, owned)
+    }) else {
+        return;
+    };
+    if !changed || (!owned && !starting) {
+        return;
+    }
+    if starting {
+        // Control pipe may not be listening yet; restart the start-up with
+        // the updated --live-mask (no session has connected yet).
+        start_agent(hwnd);
+        request_status_probe(hwnd);
+        return;
+    }
+    let cmd = format!("allow {feature} {}", if checked { "on" } else { "off" });
+    std::thread::spawn(move || {
+        if let Err(e) = agent_control_cmd(&cmd) {
+            eprintln!("[deskomega] live permission update failed ({cmd}): {e}");
+        }
+    });
 }
 
 /// Stop the managed agent and invalidate access: stop it immediately on the
@@ -1862,6 +2331,9 @@ fn spawn_viewer(hwnd: win32::HWND, addr: &str, pin_input: &str, passcode: &str) 
     // Keyboard/mouse are only sent when the agent-issued SessionGrant allows
     // them, so requesting control never bypasses the agent's permission gate.
     cmd.arg("--control");
+    // Default the viewer's clipboard-sync preference to on; the host's live
+    // permission mask still gates whether it is actually active.
+    cmd.arg("--clipboard-sync");
 
     // The passcode is supplied on stdin only (never on the command line).
     let password = passcode.trim();
@@ -1917,6 +2389,7 @@ unsafe extern "system" fn wndproc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
             build_ui(hwnd, unsafe { &mut *state });
             SetTimer(hwnd, TIMER_ID_STATUS, STATUS_POLL_MS, None);
+            SetTimer(hwnd, TIMER_ID_LOADING_ANIMATION, 350, None);
             // Keep sharing off until the user explicitly selects Start.
             with_state_mut(hwnd, refresh_status);
             request_status_probe(hwnd);
@@ -1924,6 +2397,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_ID_STATUS);
+            KillTimer(hwnd, TIMER_ID_LOADING_ANIMATION);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
             if !ptr.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1951,8 +2425,15 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_TIMER => {
-            if wparam as u32 == TIMER_ID_STATUS {
-                request_status_probe(hwnd);
+            match wparam as u32 {
+                TIMER_ID_STATUS => request_status_probe(hwnd),
+                TIMER_ID_LOADING_ANIMATION => {
+                    with_state_mut(hwnd, |st| {
+                        st.animation_tick = st.animation_tick.wrapping_add(1);
+                        render_status(st);
+                    });
+                }
+                _ => {}
             }
             0
         }
@@ -1995,26 +2476,9 @@ unsafe extern "system" fn wndproc(
                     revoke_host(hwnd);
                     request_status_probe(hwnd);
                 }
-                id::HOST_ALLOW_INPUT => {
+                id::HOST_ALLOW_INPUT | id::HOST_ALLOW_CLIPBOARD | id::HOST_ALLOW_FILE_TRANSFER => {
                     let checked = SendMessageW(lparam as win32::HWND, BM_GETCHECK, 0, 0) != 0;
-                    let restart = with_state_mut(hwnd, |st| {
-                        let changed = {
-                            let mut allow = st.allow_input.lock().unwrap();
-                            let changed = *allow != checked;
-                            *allow = checked;
-                            changed
-                        };
-                        // Restart a running/starting agent so the new input
-                        // policy takes effect (the grant is issued per session).
-                        changed
-                            && (st.host_agent_pid.lock().unwrap().is_some()
-                                || *st.host_status.lock().unwrap() == HostStatus::Starting)
-                    })
-                    .unwrap_or(false);
-                    if restart {
-                        start_agent(hwnd);
-                        request_status_probe(hwnd);
-                    }
+                    apply_host_feature_toggle(hwnd, cmd_id, checked);
                 }
                 id::HOST_COPY_ID => {
                     if let Some(cid) =
@@ -2062,13 +2526,32 @@ unsafe extern "system" fn wndproc(
                         request_status_probe(hwnd);
                     }
                 }
+                id::VIEWER_PEER_COMBO if (wparam >> 16) as u16 == CBN_SELCHANGE => {
+                    select_remembered_peer(hwnd);
+                }
+                id::VIEWER_FORGET_PEER => {
+                    forget_selected_peer(hwnd);
+                }
                 id::VIEWER_CONNECT => {
-                    let addr =
-                        get_edit_text(with_state(hwnd, |st| st.viewer_addr_edit).unwrap_or(0));
-                    let pin = get_edit_text(with_state(hwnd, |st| st.viewer_pin_edit).unwrap_or(0));
-                    let creds =
-                        get_edit_text(with_state(hwnd, |st| st.viewer_creds_edit).unwrap_or(0));
-                    // Credentials are intentionally not logged or persisted.
+                    let (addr, pin, creds, remember) = with_state(hwnd, |st| {
+                        (
+                            get_edit_text(st.viewer_addr_edit),
+                            get_edit_text(st.viewer_pin_edit),
+                            get_edit_text(st.viewer_creds_edit),
+                            unsafe {
+                                SendMessageW(st.viewer_remember_checkbox, BM_GETCHECK, 0, 0) != 0
+                            },
+                        )
+                    })
+                    .unwrap_or_default();
+                    if remember {
+                        if let Err(error) = remember_current_peer(hwnd) {
+                            with_state_mut(hwnd, |st| set_edit_text(st.viewer_detail_edit, &error));
+                        }
+                    }
+                    // Credentials are only written using current-user DPAPI
+                    // when the explicit remember checkbox is selected; they
+                    // remain stdin-only when starting viewer.exe.
                     spawn_viewer(hwnd, &addr, &pin, &creds);
                     with_state_mut(hwnd, refresh_status);
                     request_status_probe(hwnd);
@@ -2092,12 +2575,13 @@ unsafe extern "system" fn wndproc(
         }
         WM_CTLCOLORSTATIC => unsafe {
             SetBkMode(wparam as isize, TRANSPARENT);
-            SetTextColor(wparam as isize, 0x000000);
-            GetStockObject(WHITE_BRUSH) as isize
+            SetTextColor(wparam as isize, 0x00334455);
+            main_background_brush()
         },
         WM_CTLCOLOREDIT => unsafe {
-            SetBkMode(wparam as isize, TRANSPARENT);
-            SetTextColor(wparam as isize, 0x000000);
+            SetBkMode(wparam as isize, 2);
+            SetBkColor(wparam as isize, 0x00FFFFFF);
+            SetTextColor(wparam as isize, 0x00253648);
             GetStockObject(WHITE_BRUSH) as isize
         },
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2128,7 +2612,7 @@ fn main() {
         h_instance: hinst,
         h_icon: 0,
         h_cursor: unsafe { LoadCursorW(0, IDC_ARROW) },
-        hbr_background: unsafe { GetStockObject(WHITE_BRUSH) },
+        hbr_background: main_background_brush(),
         lpsz_menu_name: core::ptr::null(),
         lpsz_class_name: class_name.as_ptr(),
         h_icon_sm: 0,
@@ -2341,6 +2825,26 @@ mod tests {
     }
 
     #[test]
+    fn remembered_peer_profile_roundtrips_without_plaintext_store() {
+        let peers = vec![RememberedPeer {
+            name: "Office PC".into(),
+            address: "192.168.1.10:4433".into(),
+            connection_id: "ABC234".into(),
+            passcode: "ZXCVBN".into(),
+        }];
+        let encoded = encode_remembered_peers(&peers).unwrap();
+        assert_eq!(
+            decode_remembered_peers(&encoded).unwrap()[0].passcode,
+            "ZXCVBN"
+        );
+        assert!(decode_remembered_peers(&encoded[..encoded.len() - 1]).is_err());
+        let protected = security::store::protect(&encoded).unwrap();
+        assert!(!protected
+            .windows(b"ZXCVBN".len())
+            .any(|window| window == b"ZXCVBN"));
+    }
+
+    #[test]
     fn agent_status_parser_reads_active_sessions() {
         let status = parse_agent_status(
             "agent: ok revoked_generation=1 release_generation=2 active_sessions=3\n",
@@ -2361,5 +2865,68 @@ mod tests {
         assert!(with_input.has_permission(Capability::ScreenView));
         assert!(with_input.has_permission(Capability::KeyboardInput));
         assert!(with_input.has_permission(Capability::MouseInput));
+    }
+
+    #[test]
+    fn host_password_profile_ceiling_includes_live_features() {
+        let cmd = host_password_setup_command("agent.exe", Path::new("profile.bin"));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for expected in [
+            "--set-password",
+            "--unattended",
+            "--allow-input",
+            "--allow-clipboard",
+            "--allow-file-transfer",
+        ] {
+            assert!(
+                args.iter().any(|a| a == expected),
+                "host unattended profile setup is missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_live_mask_starts_unchecked_features_disabled() {
+        let all_off = host_live_mask(false, false, false);
+        assert_eq!(
+            all_off & (Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT),
+            0
+        );
+        assert_eq!(all_off & Permissions::CLIPBOARD, 0);
+        assert_eq!(all_off & Permissions::FILE_TRANSFER, 0);
+        // The screen view capability is always part of the ceiling.
+        assert_eq!(all_off & Permissions::SCREEN_VIEW, Permissions::SCREEN_VIEW);
+
+        let input_only = host_live_mask(true, false, false);
+        assert_eq!(
+            input_only & (Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT),
+            Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT
+        );
+        assert_eq!(input_only & Permissions::CLIPBOARD, 0);
+        assert_eq!(input_only & Permissions::FILE_TRANSFER, 0);
+
+        let clipboard_only = host_live_mask(false, true, false);
+        assert_eq!(
+            clipboard_only & Permissions::CLIPBOARD,
+            Permissions::CLIPBOARD
+        );
+        assert_eq!(
+            clipboard_only & (Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT),
+            0
+        );
+        assert_eq!(clipboard_only & Permissions::FILE_TRANSFER, 0);
+
+        let files_only = host_live_mask(false, false, true);
+        assert_eq!(
+            files_only & Permissions::FILE_TRANSFER,
+            Permissions::FILE_TRANSFER
+        );
+        assert_eq!(files_only & Permissions::CLIPBOARD, 0);
+
+        let all_on = host_live_mask(true, true, true);
+        assert_eq!(all_on, Permissions::KNOWN_BITS);
     }
 }

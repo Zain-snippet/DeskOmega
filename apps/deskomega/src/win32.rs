@@ -66,6 +66,7 @@ extern "system" {
         lp_param: *mut c_void,
     ) -> HWND;
     pub fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
+    pub fn GetSystemMetrics(n_index: i32) -> i32;
     pub fn GetWindowLongPtrW(hwnd: HWND, n_index: i32) -> isize;
     pub fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
     pub fn SetWindowPos(
@@ -123,6 +124,8 @@ extern "system" {
     pub fn GetStockObject(fn_object: i32) -> HBRUSH;
     pub fn SetBkMode(hdc: isize, i_bk_mode: i32) -> i32;
     pub fn SetTextColor(hdc: isize, cr_color: u32) -> u32;
+    pub fn SetBkColor(hdc: isize, color: u32) -> u32;
+    pub fn CreateSolidBrush(color: u32) -> HBRUSH;
 }
 
 #[link(name = "iphlpapi")]
@@ -192,6 +195,8 @@ pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_BORDER: u32 = 0x0080_0000;
+pub const WS_VSCROLL: u32 = 0x0020_0000;
+pub const CBS_DROPDOWNLIST: u32 = 0x0003;
 pub const ES_LEFT: u32 = 0x0000_0000;
 pub const ES_MULTILINE: u32 = 0x0000_0004;
 pub const ES_PASSWORD: u32 = 0x0000_0020;

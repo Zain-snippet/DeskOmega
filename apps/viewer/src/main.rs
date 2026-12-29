@@ -40,10 +40,12 @@ use security::{
     create_client_proof, parse_hex_key, store, verify_server_proof, Capability, SessionGrant,
 };
 use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::io::BufRead;
 use std::net::SocketAddr;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -57,6 +59,22 @@ const PRESET_HIGH: u8 = 255;
 const WM_APP_NEW_FRAME: u32 = WM_APP + 1;
 const WM_APP_FAILURE: u32 = WM_APP + 2;
 const TIMER_TIMEOUT_ID: usize = 1;
+const WM_APP_FEATURE_CAPS: u32 = WM_APP + 3;
+const FEATURE_CLIPBOARD_CHECKBOX_ID: u32 = 10;
+const FEATURE_FILES_CHECKBOX_ID: u32 = 11;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BN_CLICKED: u16 = 0;
+const MAX_DROP_FILES: usize = 64;
+static FEATURE_ALLOWED: AtomicU16 = AtomicU16::new(0);
+static FEATURE_ACTIVE: AtomicU16 = AtomicU16::new(0);
+/// Viewer-local checkbox preference (survives a temporary host permission
+/// disable so re-enabling resumes automatically without reconnecting).
+static FEATURE_DESIRED: AtomicU16 = AtomicU16::new(0);
+static CLIPBOARD_FEATURE_HWND: AtomicIsize = AtomicIsize::new(0);
+static FILE_FEATURE_HWND: AtomicIsize = AtomicIsize::new(0);
+static FILE_SEND_TX: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<PathBuf>>>> =
+    OnceLock::new();
 
 struct VideoInfo {
     codec: String,
@@ -268,6 +286,151 @@ fn input_tx_slot() -> MutexGuard<'static, Option<Arc<InputQueue>>> {
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn file_send_slot() -> MutexGuard<'static, Option<tokio::sync::mpsc::UnboundedSender<PathBuf>>> {
+    FILE_SEND_TX
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn set_feature_enabled(bit: u16, enabled: bool) {
+    if enabled {
+        FEATURE_ACTIVE.fetch_or(bit, Ordering::SeqCst);
+    } else {
+        FEATURE_ACTIVE.fetch_and(!bit, Ordering::SeqCst);
+    }
+}
+
+fn feature_enabled(bit: u16) -> bool {
+    FEATURE_ACTIVE.load(Ordering::SeqCst) & bit != 0
+}
+
+fn update_feature_controls(hwnd: Hwnd, permissions: u16) {
+    FEATURE_ALLOWED.store(permissions, Ordering::SeqCst);
+    let desired = FEATURE_DESIRED.load(Ordering::SeqCst);
+    let clipboard_allowed = permissions & Permissions::CLIPBOARD != 0;
+    let files_allowed = permissions & Permissions::FILE_TRANSFER != 0;
+    let clipboard_active = clipboard_allowed && desired & Permissions::CLIPBOARD != 0;
+    let files_active = files_allowed && desired & Permissions::FILE_TRANSFER != 0;
+    let mut active = 0u16;
+    if clipboard_active {
+        active |= Permissions::CLIPBOARD;
+    }
+    if files_active {
+        active |= Permissions::FILE_TRANSFER;
+    }
+    FEATURE_ACTIVE.store(active, Ordering::SeqCst);
+    unsafe {
+        let clipboard = CLIPBOARD_FEATURE_HWND.load(Ordering::SeqCst);
+        let files = FILE_FEATURE_HWND.load(Ordering::SeqCst);
+        if clipboard != 0 {
+            EnableWindow(clipboard as *mut c_void, i32::from(clipboard_allowed));
+            SendMessageW(
+                clipboard as *mut c_void,
+                BM_SETCHECK,
+                usize::from(clipboard_active),
+                0,
+            );
+        }
+        if files != 0 {
+            EnableWindow(files as *mut c_void, i32::from(files_allowed));
+            SendMessageW(
+                files as *mut c_void,
+                BM_SETCHECK,
+                usize::from(files_active),
+                0,
+            );
+        }
+        let _ = hwnd;
+    }
+}
+
+fn handle_feature_toggle(hwnd: Hwnd, command_id: u32, control: Hwnd) {
+    let (bit, permission) = match command_id {
+        FEATURE_CLIPBOARD_CHECKBOX_ID => (Permissions::CLIPBOARD, Permissions::CLIPBOARD),
+        FEATURE_FILES_CHECKBOX_ID => (Permissions::FILE_TRANSFER, Permissions::FILE_TRANSFER),
+        _ => return,
+    };
+    let checked = unsafe { SendMessageW(control as *mut c_void, BM_GETCHECK, 0, 0) != 0 };
+    if checked && FEATURE_ALLOWED.load(Ordering::SeqCst) & permission == 0 {
+        unsafe { SendMessageW(control as *mut c_void, BM_SETCHECK, 0, 0) };
+        return;
+    }
+    if checked {
+        FEATURE_DESIRED.fetch_or(bit, Ordering::SeqCst);
+    } else {
+        FEATURE_DESIRED.fetch_and(!bit, Ordering::SeqCst);
+    }
+    set_feature_enabled(bit, checked);
+    eprintln!(
+        "[viewer] session feature {} {}",
+        if bit == Permissions::CLIPBOARD {
+            "clipboard"
+        } else {
+            "file transfer"
+        },
+        if checked { "enabled" } else { "disabled" }
+    );
+    unsafe {
+        InvalidateRect(hwnd as *mut c_void, core::ptr::null(), 0);
+    }
+}
+
+fn create_feature_checkbox(hwnd: Hwnd, x: i32, label: &str, id: u32) -> Hwnd {
+    let text = label.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let handle = unsafe {
+        CreateWindowExW(
+            0,
+            "BUTTON\0".encode_utf16().collect::<Vec<_>>().as_ptr(),
+            text.as_ptr(),
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            x,
+            8,
+            150,
+            24,
+            hwnd as *mut c_void,
+            id as *mut c_void,
+            GetModuleHandleW(core::ptr::null()),
+            core::ptr::null_mut(),
+        )
+    };
+    handle as Hwnd
+}
+
+fn handle_dropped_files(drop: *mut c_void) {
+    unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, core::ptr::null_mut(), 0) as usize;
+        if count > MAX_DROP_FILES {
+            eprintln!("[viewer] accepting first {MAX_DROP_FILES} dropped files (limit per drop)");
+        }
+        for index in 0..count.min(MAX_DROP_FILES) {
+            let mut buffer = vec![0u16; 32_768];
+            let len = DragQueryFileW(drop, index as u32, buffer.as_mut_ptr(), buffer.len() as u32)
+                as usize;
+            if len > 0 && len < buffer.len() {
+                enqueue_dropped_file(PathBuf::from(OsString::from_wide(&buffer[..len])));
+            }
+        }
+        DragFinish(drop);
+    }
+}
+
+fn enqueue_dropped_file(path: PathBuf) {
+    if !feature_enabled(Permissions::FILE_TRANSFER) {
+        eprintln!("[viewer] file drop ignored: enable File transfer in the session bar first");
+        return;
+    }
+    if !path.is_file() {
+        eprintln!("[viewer] file drop ignored: path is not a regular file");
+        return;
+    }
+    if let Some(sender) = file_send_slot().as_ref() {
+        if sender.send(path.clone()).is_ok() {
+            eprintln!("[viewer] queued file transfer: {}", path.display());
+        }
+    }
 }
 
 fn input_allowed() -> u16 {
@@ -483,6 +646,18 @@ unsafe extern "system" fn overlay_wndproc(
             }
             0
         }
+        WM_COMMAND if (wparam >> 16) as u16 == BN_CLICKED => {
+            handle_feature_toggle(hwnd, (wparam & 0xFFFF) as u32, lparam);
+            0
+        }
+        WM_APP_FEATURE_CAPS => {
+            update_feature_controls(hwnd, wparam as u16);
+            0
+        }
+        WM_DROPFILES => {
+            handle_dropped_files(wparam as *mut c_void);
+            0
+        }
         WM_GETMINMAXINFO if lparam != 0 => {
             let result = DefWindowProcW(hwnd as *mut c_void, msg, wparam, lparam);
             let info = &mut *(lparam as *mut MinMaxInfo);
@@ -560,7 +735,8 @@ unsafe fn draw_frame_buffered(hdc: Hdc, hwnd: Hwnd, frame: &FrameBuf) {
         .ensure(hdc, cw, ch);
     let target_dc = if memory_dc.is_null() { hdc } else { memory_dc };
     PatBlt(target_dc, 0, 0, cw, ch, BLACKNESS);
-    SetStretchBltMode(target_dc, COLORONCOLOR);
+    SetStretchBltMode(target_dc, HALFTONE);
+    SetBrushOrgEx(target_dc, 0, 0, core::ptr::null_mut());
     StretchDIBits(
         target_dc,
         dx,
@@ -1069,7 +1245,38 @@ fn run_viewer_mic_worker(
     eprintln!("[viewer] audio mic stopped: packets={sent} errors={errors}");
 }
 
-async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
+/// Receive the next handshake message, tolerating an initial
+/// `PermissionUpdate` that the agent may send immediately after the grant on a
+/// separate QUIC stream. If it arrives first, stash it so the caller can
+/// intersect it with the grant once the grant is parsed.
+async fn recv_handshake_message(
+    conn: &quinn::Connection,
+    what: &str,
+    early_permissions: &mut Option<Permissions>,
+) -> Result<Message, String> {
+    loop {
+        let (_, msg) =
+            tokio::time::timeout(Duration::from_secs(10), networking::recv_message(conn))
+                .await
+                .map_err(|_| format!("timed out waiting for {what}"))?
+                .map_err(|e| format!("{what} receive failed: {e}"))?;
+        match msg {
+            // The agent sends its current effective permissions immediately
+            // after the grant; accept any number of early updates and keep the
+            // latest state for intersection with the grant below.
+            Message::PermissionUpdate { permissions, .. } => {
+                *early_permissions = Some(permissions);
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+async fn run_client(
+    cfg: &ClientConfig,
+    hwnd: Hwnd,
+    mut file_send_rx: tokio::sync::mpsc::UnboundedReceiver<PathBuf>,
+) -> Result<(), String> {
     // Persistent Ed25519 device identity, DPAPI-protected so pairing survives
     // viewer restarts. Corruption fails closed (never silently regenerated).
     let identity_path = match &cfg.identity_path {
@@ -1187,11 +1394,9 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     // 4) Agent response: either an immediate SessionGrant (paired device) or
     //    an Argon2id PasswordChallenge (unattended login), or Goodbye (e.g.
     //    reason=9 not paired, reason=10 locked out).
-    let (_, first_after_auth) =
-        tokio::time::timeout(Duration::from_secs(10), networking::recv_message(&conn))
-            .await
-            .map_err(|_| "timed out waiting for SessionGrant".to_string())?
-            .map_err(|e| format!("SessionGrant receive failed: {e}"))?;
+    let mut early_permissions: Option<Permissions> = None;
+    let first_after_auth =
+        recv_handshake_message(&conn, "SessionGrant", &mut early_permissions).await?;
     let grant_msg = match first_after_auth {
         g @ Message::SessionGrant(_) => g,
         Message::PasswordChallenge {
@@ -1256,11 +1461,8 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                 other => return Err(format!("unexpected reply to PasswordResponse: {other:?}")),
             }
             eprintln!("[viewer] unattended password accepted; waiting for SessionGrant");
-            let (_, next) =
-                tokio::time::timeout(Duration::from_secs(10), networking::recv_message(&conn))
-                    .await
-                    .map_err(|_| "timed out waiting for SessionGrant".to_string())?
-                    .map_err(|e| format!("SessionGrant receive failed: {e}"))?;
+            let next =
+                recv_handshake_message(&conn, "SessionGrant", &mut early_permissions).await?;
             match next {
                 g @ Message::SessionGrant(_) => g,
                 Message::Goodbye { reason } => {
@@ -1283,7 +1485,21 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     let grant = SessionGrant::from_message(&grant_msg)
         .map_err(|e| format!("invalid SessionGrant from agent: {e}"))?;
     let epoch = grant.session_epoch();
-    let perms: Permissions = grant.permissions();
+    let mut perms: Permissions = grant.permissions();
+    if let Some(early) = early_permissions {
+        perms = Permissions::from_bits(perms.bits() & early.bits());
+    }
+    if cfg.clipboard_sync {
+        FEATURE_DESIRED.fetch_or(Permissions::CLIPBOARD, Ordering::SeqCst);
+    }
+    unsafe {
+        PostMessageW(
+            hwnd as *mut c_void,
+            WM_APP_FEATURE_CAPS,
+            perms.bits() as Wparam,
+            0,
+        );
+    }
     eprintln!(
         "[viewer] SessionGrant issued by agent: permissions=0x{:02X} (screen_view={} keyboard={} mouse={}) epoch={} expires_at_ms={}",
         perms.bits(),
@@ -1324,9 +1540,9 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     let _input_task = tokio::spawn(async move {
         while let Some(mut msg) = input_queue.recv().await {
             if matches!(&msg, Message::MouseMove { .. }) {
-                // Briefly collect a burst of hardware mouse events; only the
-                // newest location is useful to the remote desktop.
-                tokio::time::sleep(Duration::from_millis(8)).await;
+                // Drain any moves already queued while the previous stream was
+                // opening, without adding an artificial coalescing delay; only
+                // the newest location is useful to the remote desktop.
                 if let Some(latest) = input_queue.take_pending_mouse_move() {
                     msg = latest;
                 }
@@ -1430,7 +1646,9 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     let audit = Arc::new(telemetry::audit::AuditLog::stderr());
     let clipboard_monitor = Arc::new(Mutex::new(clipboard::ClipboardMonitor::new()));
     let clipboard_echo = Arc::new(Mutex::new(clipboard::ClipboardEchoGuard::new()));
-    let _clipboard_sync_task = if cfg.clipboard_sync {
+    let _clipboard_sync_task = if cfg.clipboard_sync
+        || grant.has_permission(Capability::ClipboardInput)
+    {
         if grant.has_permission(Capability::ClipboardInput) {
             let sync_conn = conn.clone();
             let sync_grant = grant.clone();
@@ -1449,6 +1667,9 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                     if !sync_grant.is_valid(unix_ms()) {
                         eprintln!("[viewer] clipboard sync stopped: grant expired");
                         break;
+                    }
+                    if !feature_enabled(Permissions::CLIPBOARD) {
+                        continue;
                     }
                     let seq = clipboard::clipboard_sequence_number();
                     let changed = monitor
@@ -1793,6 +2014,11 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
     let mut last_keyframe_req = Instant::now() - Duration::from_secs(10);
     let mut decode_failures = 0u64;
     let mut datagrams_ignored = 0u64;
+    let mut file_send_open = true;
+    let mut next_transfer_id = u32::try_from(cfg.files.len())
+        .unwrap_or(u32::MAX)
+        .wrapping_add(1)
+        .max(1);
 
     loop {
         // Once the overlay reports completion (or failure) tear the QUIC
@@ -1867,6 +2093,36 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                     let _ = send_keyframe_request(&conn, epoch, 3).await;
                 }
                 continue;
+            }
+            dropped = file_send_rx.recv(), if file_send_open => {
+                match dropped {
+                    Some(path) => {
+                        if !feature_enabled(Permissions::FILE_TRANSFER)
+                            || grant.require(unix_ms(), epoch, Capability::FileTransfer).is_err()
+                        {
+                            eprintln!("[viewer] cannot send dropped file: file transfer is disabled or not granted");
+                            continue;
+                        }
+                        let transfer_id = next_transfer_id;
+                        next_transfer_id = next_transfer_id.wrapping_add(1).max(1);
+                        let file_conn = conn.clone();
+                        tokio::spawn(async move {
+                            match features::send_file_with_active(
+                                &file_conn,
+                                epoch,
+                                transfer_id,
+                                &path,
+                                || feature_enabled(Permissions::FILE_TRANSFER),
+                            )
+                            .await
+                            {
+                                Ok(()) => eprintln!("[viewer] sent dropped file '{}'", path.display()),
+                                Err(e) => eprintln!("[viewer] dropped file '{}' was not sent: {e}", path.display()),
+                            }
+                        });
+                    }
+                    None => file_send_open = false,
+                }
             }
             dg = conn.read_datagram() => {
                 let bytes = match dg {
@@ -2079,8 +2335,24 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                         }
                     }
                     Message::PermissionUpdate { permissions, expires_at_ms } => {
+                        if frame_epoch != epoch {
+                            let _ = networking::write_frame_to_stream(
+                                &mut send,
+                                epoch,
+                                &Message::Goodbye { reason: 5 },
+                            )
+                            .await;
+                            return Err(
+                                "agent sent PermissionUpdate with stale session epoch".into()
+                            );
+                        }
+                        // Defense in depth: the host can narrow permissions live
+                        // but never widen them past the immutable issued grant.
+                        let effective = Permissions::from_bits(
+                            permissions.bits() & grant.permissions().bits(),
+                        );
                         let new_bits = if cfg.control {
-                            permissions.bits()
+                            effective.bits()
                                 & (Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT)
                         } else {
                             0
@@ -2091,9 +2363,21 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                             clear_held_keys_local();
                         }
                         input_set_allowed(new_bits);
+                        // Host-authoritative live permission mask: enable or
+                        // disable the session feature checkboxes without
+                        // reconnecting.
+                        unsafe {
+                            PostMessageW(
+                                hwnd as *mut c_void,
+                                WM_APP_FEATURE_CAPS,
+                                effective.bits() as Wparam,
+                                0,
+                            );
+                        }
                         eprintln!(
-                            "[viewer] permission update: permissions=0x{:02X} expires_at_ms={expires_at_ms} local_input=0x{:02X} (was 0x{:02X})",
+                            "[viewer] permission update: permissions=0x{:02X} (effective 0x{:02X}) expires_at_ms={expires_at_ms} local_input=0x{:02X} (was 0x{:02X})",
                             permissions.bits(),
+                            effective.bits(),
                             new_bits,
                             old_bits
                         );
@@ -2277,6 +2561,20 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                                 "print job {job_id} denied by grant: {e}"
                             ));
                         }
+                        if !feature_enabled(Permissions::FILE_TRANSFER) {
+                            let _ = networking::write_frame_to_stream(
+                                &mut send,
+                                epoch,
+                                &Message::PrintJobResult {
+                                    job_id,
+                                    ok: false,
+                                    detail: "file transfer is disabled in the viewer session"
+                                        .into(),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
                         let epoch_s = epoch.to_string();
                         let job_s = job_id.to_string();
                         let bytes_s = data.len().to_string();
@@ -2369,6 +2667,16 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                             .await;
                             return Err("agent sent ClipboardText with stale session epoch".into());
                         }
+                        if !feature_enabled(Permissions::CLIPBOARD) {
+                            eprintln!("[viewer] incoming clipboard text ignored while clipboard sync is disabled");
+                            let _ = networking::write_frame_to_stream(
+                                &mut send,
+                                epoch,
+                                &Message::Heartbeat { seq: 1 },
+                            )
+                            .await;
+                            continue;
+                        }
                         let epoch_s = epoch.to_string();
                         let len_s = text.len().to_string();
                         match grant.require(unix_ms(), epoch, Capability::ClipboardInput) {
@@ -2401,7 +2709,7 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                                     failure = Some(e);
                                     applied = false;
                                 } else {
-                                    if cfg.clipboard_sync {
+                                    if feature_enabled(Permissions::CLIPBOARD) {
                                         if let Ok(mut m) = clipboard_monitor.lock() {
                                             let _ = m.observe(clipboard::clipboard_sequence_number());
                                         }
@@ -2473,6 +2781,19 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                         let epoch_s = epoch.to_string();
                         let tid_s = transfer_id.to_string();
                         let total_s = total_len.to_string();
+                        if !feature_enabled(Permissions::FILE_TRANSFER) {
+                            let _ = networking::write_frame_to_stream(
+                                &mut send,
+                                epoch,
+                                &Message::FileResult {
+                                    transfer_id,
+                                    ok: false,
+                                    detail: "file transfer is disabled in the viewer session".into(),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
                         let reply = match grant.require(unix_ms(), frame_epoch, Capability::FileTransfer) {
                             Err(e) => {
                                 audit.record(
@@ -2575,6 +2896,23 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                         let epoch_s = epoch.to_string();
                         let tid_s = transfer_id.to_string();
                         let index_s = index.to_string();
+                        if !feature_enabled(Permissions::FILE_TRANSFER) {
+                            if let Some(receiver) = file_receiver.take() {
+                                receiver.abort();
+                            }
+                            file_transfer_id = None;
+                            let _ = networking::write_frame_to_stream(
+                                &mut send,
+                                epoch,
+                                &Message::FileResult {
+                                    transfer_id,
+                                    ok: false,
+                                    detail: "file transfer disabled during the session".into(),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
                         let reply = match grant.require(unix_ms(), frame_epoch, Capability::FileTransfer) {
                             Err(e) => {
                                 audit.record(
@@ -2642,6 +2980,23 @@ async fn run_client(cfg: &ClientConfig, _hwnd: Hwnd) -> Result<(), String> {
                     Message::FileComplete { transfer_id } => {
                         let epoch_s = epoch.to_string();
                         let tid_s = transfer_id.to_string();
+                        if !feature_enabled(Permissions::FILE_TRANSFER) {
+                            if let Some(receiver) = file_receiver.take() {
+                                receiver.abort();
+                            }
+                            file_transfer_id = None;
+                            let _ = networking::write_frame_to_stream(
+                                &mut send,
+                                epoch,
+                                &Message::FileResult {
+                                    transfer_id,
+                                    ok: false,
+                                    detail: "file transfer disabled during the session".into(),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
                         let reply = match grant.require(unix_ms(), frame_epoch, Capability::FileTransfer) {
                             Err(e) => {
                                 audit.record(
@@ -2820,10 +3175,41 @@ fn run_connect(cfg: ClientConfig) -> i32 {
             return 1;
         }
     };
+    FEATURE_ALLOWED.store(0, Ordering::SeqCst);
+    FEATURE_ACTIVE.store(0, Ordering::SeqCst);
+    FEATURE_DESIRED.store(
+        if cfg.clipboard_sync {
+            Permissions::CLIPBOARD
+        } else {
+            0
+        },
+        Ordering::SeqCst,
+    );
+    let clipboard_checkbox =
+        create_feature_checkbox(hwnd, 12, "Clipboard sync", FEATURE_CLIPBOARD_CHECKBOX_ID);
+    let files_checkbox =
+        create_feature_checkbox(hwnd, 164, "File transfer", FEATURE_FILES_CHECKBOX_ID);
+    CLIPBOARD_FEATURE_HWND.store(clipboard_checkbox, Ordering::SeqCst);
+    FILE_FEATURE_HWND.store(files_checkbox, Ordering::SeqCst);
     unsafe {
+        SendMessageW(
+            clipboard_checkbox as *mut c_void,
+            BM_SETCHECK,
+            usize::from(cfg.clipboard_sync),
+            0,
+        );
+        EnableWindow(clipboard_checkbox as *mut c_void, 0);
+        EnableWindow(files_checkbox as *mut c_void, 0);
+        DragAcceptFiles(hwnd as *mut c_void, 1);
+        // Fill the available work area so a native 1920x1080 desktop is shown
+        // at near-native resolution instead of being squeezed into a small
+        // startup window.
+        ShowWindow(hwnd as *mut c_void, SW_MAXIMIZE);
         SetForegroundWindow(hwnd as *mut c_void);
         SetFocus(hwnd as *mut c_void);
     }
+    let (file_send_tx, file_send_rx) = tokio::sync::mpsc::unbounded_channel();
+    *file_send_slot() = Some(file_send_tx);
     println!(
         "[viewer] DeskOmega viewer running (hwnd=0x{hwnd:X}, resizable window; close to disconnect)"
     );
@@ -2869,7 +3255,7 @@ fn run_connect(cfg: ClientConfig) -> i32 {
                 return;
             }
         };
-        if let Err(e) = rt.block_on(run_client(&worker_cfg, hwnd)) {
+        if let Err(e) = rt.block_on(run_client(&worker_cfg, hwnd, file_send_rx)) {
             eprintln!("[viewer] view session ended with error: {e}");
             fail_render(e);
         } else {
@@ -2972,6 +3358,15 @@ fn run_connect(cfg: ClientConfig) -> i32 {
     // agent can promptly record `session.ended` (bounded by its own polling).
     let _ = worker.join();
     FRAME_NOTIFY_PENDING.store(false, Ordering::Release);
+    FEATURE_ALLOWED.store(0, Ordering::SeqCst);
+    FEATURE_ACTIVE.store(0, Ordering::SeqCst);
+    FEATURE_DESIRED.store(0, Ordering::SeqCst);
+    CLIPBOARD_FEATURE_HWND.store(0, Ordering::SeqCst);
+    FILE_FEATURE_HWND.store(0, Ordering::SeqCst);
+    *file_send_slot() = None;
+    unsafe {
+        DragAcceptFiles(hwnd as *mut c_void, 0);
+    }
     window::destroy_window(hwnd);
     window::unregister_window_class(CLASS_NAME);
     if failed {
@@ -3727,5 +4122,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn feature_controls_follow_host_mask_and_resume_desired_state() {
+        FEATURE_ALLOWED.store(0, Ordering::SeqCst);
+        FEATURE_ACTIVE.store(0, Ordering::SeqCst);
+        FEATURE_DESIRED.store(
+            Permissions::CLIPBOARD | Permissions::FILE_TRANSFER,
+            Ordering::SeqCst,
+        );
+        update_feature_controls(0, Permissions::CLIPBOARD | Permissions::FILE_TRANSFER);
+        assert!(feature_enabled(Permissions::CLIPBOARD));
+        assert!(feature_enabled(Permissions::FILE_TRANSFER));
+
+        // Host narrows live: clipboard only -> files become inactive.
+        update_feature_controls(0, Permissions::CLIPBOARD);
+        assert!(feature_enabled(Permissions::CLIPBOARD));
+        assert!(!feature_enabled(Permissions::FILE_TRANSFER));
+
+        // Host restores files: the viewer's desired state is still on, so the
+        // feature resumes automatically without reconnecting.
+        update_feature_controls(0, Permissions::CLIPBOARD | Permissions::FILE_TRANSFER);
+        assert!(feature_enabled(Permissions::FILE_TRANSFER));
+
+        // A viewer-local disable persists across a host mask round trip.
+        FEATURE_DESIRED.fetch_and(!Permissions::CLIPBOARD, Ordering::SeqCst);
+        update_feature_controls(0, Permissions::CLIPBOARD | Permissions::FILE_TRANSFER);
+        assert!(!feature_enabled(Permissions::CLIPBOARD));
+        assert!(feature_enabled(Permissions::FILE_TRANSFER));
+
+        // Clearing the host mask ends all active features.
+        update_feature_controls(0, 0);
+        assert!(!feature_enabled(Permissions::CLIPBOARD));
+        assert!(!feature_enabled(Permissions::FILE_TRANSFER));
+        assert_eq!(FEATURE_ALLOWED.load(Ordering::SeqCst), 0);
+        FEATURE_DESIRED.store(0, Ordering::SeqCst);
     }
 }
