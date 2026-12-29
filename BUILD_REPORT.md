@@ -701,6 +701,11 @@ The initial `DeskOmega.exe` shell was a skeleton that did not actually wire the 
   - `cargo fmt --all -- --check` - exit 0.
   - `cargo clippy --workspace --all-targets -- -D warnings` - exit 0.
   - `cargo test --workspace` - exit 0 (**242 passed / 0 failed** across all test binaries, including the 3 new setup tests).
+  - `cargo build --workspace --release` - exit 0.
+  - `packaging/windows/Build-Release.ps1 -SkipBuild` - produced `DeskOmega-Setup-0.1.9.exe` (12,196,352 bytes; local SHA-256 `ea33be11f3fd2776451efb9bc72492f463f0a8a00d5cc7e4f780b515aa539690`).
+  - GitHub `v0.1.9` Windows release workflow run `52443176994` succeeded and published `DeskOmega-Setup-0.1.9.exe` (10,797,056 bytes, SHA-256 `bcac713883c8f235f1483980d2f4ecc9dfb2d2d3321564418ecc811c40517859`) plus the matching `.exe.sha256`. Both the GitHub asset digest and downloaded local hash match the sidecar; `dist/` now contains only the v0.1.9 installer and checksum.
+  - Downloaded v0.1.9 installer `--extract-only` validated the embedded payload; extracted `viewer.exe --version` and `agent.exe --version` report `0.1.9`; extracted `viewer.exe --smoke` passed 10/10 and `deskomega.exe --smoke` passed all checks.
+- Elevated end-to-end install/upgrade over an existing installed copy cannot be exercised from this non-admin session; the process replacement, install-directory matching, and atomic file replacement logic are covered by unit tests and compile/packaging validation. User-side verification on a machine with an older installed version remains recommended.
 
 ### Slice 16 — reliable viewer startup via enlarged UDP buffers and multi-frame reassembly (`v0.1.5`, commit `4443dc3`)
 
