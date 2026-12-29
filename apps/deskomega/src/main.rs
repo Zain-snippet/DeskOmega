@@ -75,7 +75,6 @@ mod id {
     pub const VIEWER_FORGET_PEER: u32 = 202;
     pub const VIEWER_PEER_COMBO: u32 = 203;
     pub const VIEWER_REMEMBER_PEER: u32 = 204;
-    pub const VIEWER_SESSION_LIST: u32 = 205;
     pub const HEADING_HOST: u32 = 900;
     pub const HEADING_REMOTE: u32 = 901;
 }
@@ -109,18 +108,17 @@ use security::{Capability, SessionGrant};
 #[cfg(windows)]
 use win32::{
     to_wide, AssignProcessToJobObject, BeginPaint, CloseClipboard, CloseHandle, CreateFontW,
-    CreateJobObjectW, CreateSolidBrush, CreateWindowExW, DefWindowProcW, DeleteObject,
-    DispatchMessageW, EmptyClipboard, EnableWindow, EndPaint, EnumChildWindows, EnumWindows,
-    FillRect, FrameRect, GetClassNameW, GetClientRect, GetExitCodeProcess, GetLastError,
-    GetMessageW, GetModuleHandleW, GetStockObject, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowTextW, GetWindowThreadProcessId, GlobalAlloc, GlobalLock, GlobalUnlock, KillTimer,
-    LoadCursorW, MessageBoxW, OpenClipboard, OpenProcess, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetBkColor, SetBkMode, SetClipboardData,
-    SetInformationJobObject, SetTextColor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    TranslateMessage, BS_CHECKBOX, BS_LEFTTEXT, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CF_UNICODETEXT,
-    CW_USEDEFAULT, ES_LEFT, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GMEM_MOVEABLE, GWLP_ID,
-    GWLP_USERDATA, IDC_ARROW, JOB_OBJECT_BASIC_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, LBS_NOTIFY, MB_ICONERROR,
+    CreateJobObjectW, CreateSolidBrush, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    EmptyClipboard, EnableWindow, EndPaint, EnumChildWindows, EnumWindows, FillRect, FrameRect,
+    GetClassNameW, GetClientRect, GetExitCodeProcess, GetLastError, GetMessageW, GetModuleHandleW,
+    GetStockObject, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+    GlobalAlloc, GlobalLock, GlobalUnlock, KillTimer, LoadCursorW, MessageBoxW, OpenClipboard,
+    OpenProcess, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetBkColor,
+    SetBkMode, SetClipboardData, SetInformationJobObject, SetTextColor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, TranslateMessage, BS_CHECKBOX, BS_LEFTTEXT, BS_PUSHBUTTON,
+    CBS_DROPDOWNLIST, CF_UNICODETEXT, CW_USEDEFAULT, ES_LEFT, ES_MULTILINE, ES_PASSWORD,
+    ES_READONLY, GMEM_MOVEABLE, GWLP_ID, GWLP_USERDATA, IDC_ARROW,
+    JOB_OBJECT_BASIC_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, MB_ICONERROR,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SS_LEFT, STILL_ACTIVE, SWP_NOACTIVATE,
     SWP_NOZORDER, TRANSPARENT, WHITE_BRUSH, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_PAINT,
@@ -144,20 +142,6 @@ const SERVICE_PIPE_SUFFIX: &str = "service";
 const BM_GETCHECK: u32 = 0x00F0;
 #[cfg(windows)]
 const BM_SETCHECK: u32 = 0x00F1;
-#[cfg(windows)]
-const BM_SETSTATE: u32 = 0x00F3;
-#[cfg(windows)]
-const LBN_SELCHANGE: u16 = 1;
-#[cfg(windows)]
-const LB_ADDSTRING: u32 = 0x0180;
-#[cfg(windows)]
-const LB_RESETCONTENT: u32 = 0x0184;
-#[cfg(windows)]
-const LB_SETCURSEL: u32 = 0x0186;
-#[cfg(windows)]
-const LB_GETCURSEL: u32 = 0x0188;
-#[cfg(windows)]
-const LB_SETTOPINDEX: u32 = 0x0197;
 #[cfg(windows)]
 const CB_ADDSTRING: u32 = 0x0143;
 #[cfg(windows)]
@@ -1057,7 +1041,6 @@ struct AppState {
     next_viewer_id: u64,
     selected_viewer_id: Mutex<Option<u64>>,
     viewer_form_error: Mutex<Option<String>>,
-    viewer_list_labels: Vec<String>,
     poll_in_flight: Arc<AtomicBool>,
     poll_pending: Arc<AtomicBool>,
     // Control window handles (owned by the main window).
@@ -1079,7 +1062,6 @@ struct AppState {
     viewer_remember_checkbox: win32::HWND,
     remembered_peers: Vec<RememberedPeer>,
     animation_tick: u8,
-    viewer_session_list: win32::HWND,
     viewer_state_edit: win32::HWND,
     viewer_detail_edit: win32::HWND,
     viewer_disconnect_button: win32::HWND,
@@ -1154,9 +1136,7 @@ struct FontCtx {
 unsafe extern "system" fn apply_font_cb(child: win32::HWND, lparam: isize) -> i32 {
     let ctx = &*(lparam as *const FontCtx);
     let ctrl_id = GetWindowLongPtrW(child, GWLP_ID);
-    let font = if ctrl_id == id::HEADING_HOST as isize
-        || ctrl_id == id::HEADING_REMOTE as isize
-    {
+    let font = if ctrl_id == id::HEADING_HOST as isize || ctrl_id == id::HEADING_REMOTE as isize {
         ctx.heading
     } else {
         ctx.ui
@@ -1189,7 +1169,11 @@ fn paint_main_cards(hwnd: win32::HWND) {
             let w = rc[2] - rc[0];
             let h = rc[3] - rc[1];
             if w > 0 && h > 0 {
-                FillRect(hdc, rc.as_ptr() as *const win32::c_void, main_background_brush());
+                FillRect(
+                    hdc,
+                    rc.as_ptr() as *const win32::c_void,
+                    main_background_brush(),
+                );
                 let pad = 12;
                 let top = 12;
                 let gap = 10;
@@ -1232,7 +1216,6 @@ impl AppState {
             next_viewer_id: 1,
             selected_viewer_id: Mutex::new(None),
             viewer_form_error: Mutex::new(None),
-            viewer_list_labels: Vec::new(),
             poll_in_flight: Arc::new(AtomicBool::new(false)),
             poll_pending: Arc::new(AtomicBool::new(false)),
             main_hwnd,
@@ -1253,7 +1236,6 @@ impl AppState {
             viewer_remember_checkbox: 0,
             remembered_peers,
             animation_tick: 0,
-            viewer_session_list: 0,
             viewer_state_edit: 0,
             viewer_detail_edit: 0,
             viewer_disconnect_button: 0,
@@ -1856,9 +1838,7 @@ struct StatusProbe {
     agent_status: Option<Result<AgentControlStatus, String>>,
     connection_id: Option<String>,
     agent_exit_reason: Option<String>,
-    viewer_pid: Option<u32>,
-    viewer_alive: bool,
-    viewer_probe: ViewerProbe,
+    viewers: Vec<ViewerProbeSnapshot>,
 }
 
 #[cfg(windows)]
@@ -1876,11 +1856,7 @@ fn process_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn collect_status_probe(
-    agent_pid: Option<u32>,
-    viewer_pid: Option<u32>,
-    viewer_probe: Arc<Mutex<ViewerProbe>>,
-) -> StatusProbe {
+fn collect_status_probe(agent_pid: Option<u32>, viewers: Vec<ViewerSession>) -> StatusProbe {
     let service_active = service_is_active();
     let agent_alive = agent_pid.is_some_and(process_alive);
     let agent_status = if agent_alive {
@@ -1901,6 +1877,19 @@ fn collect_status_probe(
     } else {
         None
     };
+    let viewer_snapshots = viewers
+        .into_iter()
+        .map(|s| {
+            let alive = s.pid.is_some_and(process_alive);
+            let probe = s.probe.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            ViewerProbeSnapshot {
+                id: s.id,
+                pid: s.pid,
+                alive,
+                probe,
+            }
+        })
+        .collect();
     StatusProbe {
         service_active,
         agent_pid,
@@ -1908,12 +1897,7 @@ fn collect_status_probe(
         agent_status,
         connection_id,
         agent_exit_reason,
-        viewer_pid,
-        viewer_alive: viewer_pid.is_some_and(process_alive),
-        viewer_probe: viewer_probe
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone(),
+        viewers: viewer_snapshots,
     }
 }
 
@@ -1964,22 +1948,30 @@ fn apply_status_probe(st: &mut AppState, probe: StatusProbe) {
         }
     }
 
-    if *st.viewer_pid.lock().unwrap() == probe.viewer_pid {
-        *st.viewer_probe.lock().unwrap() = probe.viewer_probe;
-        if let Some(pid) = probe.viewer_pid {
-            if probe.viewer_alive {
-                *st.viewer_status.lock().unwrap() = if st.viewer_probe.lock().unwrap().connected {
-                    ViewerStatus::Connected
+    // Update each viewer session snapshot.
+    for snap in probe.viewers {
+        if let Some(pos) = st
+            .viewer_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .position(|s| s.id == snap.id)
+        {
+            if let Some(session) = st.viewer_sessions.lock().unwrap().get_mut(pos) {
+                session.pid = snap.pid;
+                if snap.alive {
+                    session.status = if snap.probe.connected {
+                        ViewerStatus::Connected
+                    } else {
+                        ViewerStatus::Connecting
+                    };
                 } else {
-                    ViewerStatus::Connecting
-                };
-            } else {
-                *st.viewer_pid.lock().unwrap() = None;
-                st.proc.forget_pid(pid);
-                *st.viewer_status.lock().unwrap() = ViewerStatus::Disconnected;
+                    session.status = ViewerStatus::Disconnected;
+                    if let Some(pid) = session.pid.take() {
+                        st.proc.forget_pid(pid);
+                    }
+                }
             }
-        } else if *st.viewer_status.lock().unwrap() == ViewerStatus::Connecting {
-            *st.viewer_status.lock().unwrap() = ViewerStatus::Disconnected;
         }
     }
     render_status(st);
@@ -1987,13 +1979,12 @@ fn apply_status_probe(st: &mut AppState, probe: StatusProbe) {
 
 #[cfg(windows)]
 fn request_status_probe(hwnd: win32::HWND) {
-    let Some((in_flight, pending, agent_pid, viewer_pid, viewer_probe)) = with_state(hwnd, |st| {
+    let Some((in_flight, pending, agent_pid, viewers)) = with_state(hwnd, |st| {
         (
             Arc::clone(&st.poll_in_flight),
             Arc::clone(&st.poll_pending),
             *st.host_agent_pid.lock().unwrap(),
-            *st.viewer_pid.lock().unwrap(),
-            Arc::clone(&st.viewer_probe),
+            st.viewer_sessions.lock().unwrap().clone(),
         )
     }) else {
         return;
@@ -2006,7 +1997,7 @@ fn request_status_probe(hwnd: win32::HWND) {
         return;
     }
     std::thread::spawn(move || {
-        let probe = collect_status_probe(agent_pid, viewer_pid, viewer_probe);
+        let probe = collect_status_probe(agent_pid, viewers);
         let ptr = Box::into_raw(Box::new(probe));
         if unsafe { PostMessageW(hwnd, WM_APP_STATUS, 0, ptr as isize) } == 0 {
             drop(unsafe { Box::from_raw(ptr) });
@@ -2021,12 +2012,27 @@ fn refresh_status(st: &mut AppState) {
 }
 
 #[cfg(windows)]
+#[allow(clippy::question_mark)]
+fn selected_viewer_session(st: &AppState) -> Option<ViewerSession> {
+    let id = match *st.selected_viewer_id.lock().unwrap() {
+        Some(id) => id,
+        None => return None,
+    };
+    let sessions = st.viewer_sessions.lock().unwrap();
+    sessions.iter().find(|s| s.id == id).cloned()
+}
+
+#[cfg(windows)]
 fn render_status(st: &mut AppState) {
     *st.endpoint.lock().unwrap() = host_address_text();
     let host_status = *st.host_status.lock().unwrap();
     let connection_id = st.connection_id.lock().unwrap().clone();
     let host_error = st.host_error.lock().unwrap().clone();
-    let viewer_status = *st.viewer_status.lock().unwrap();
+    let selected_viewer = selected_viewer_session(st);
+    let viewer_status = selected_viewer
+        .as_ref()
+        .map(|s| s.status)
+        .unwrap_or(ViewerStatus::Idle);
     let dots = "·".repeat((st.animation_tick % 4) as usize);
     let host_status_text = if host_error.is_some() {
         "Error".to_string()
@@ -2047,16 +2053,22 @@ fn render_status(st: &mut AppState) {
             "Someone is connected at {endpoint}. Select Disconnect / Revoke to end the session and invalidate the passcode."
         ),
     };
-    let (probe_connected, probe_error, probe_last_line) = {
-        let probe = st.viewer_probe.lock().unwrap();
-        (
-            probe.connected,
-            probe.last_error.clone(),
-            probe.last_line.clone(),
-        )
+    let (probe_connected, probe_error, probe_last_line) = match selected_viewer.as_ref() {
+        Some(s) => {
+            let probe = s.probe.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                probe.connected,
+                probe.last_error.clone(),
+                probe.last_line.clone(),
+            )
+        }
+        None => (false, None, String::new()),
     };
-    let error = probe_error.or_else(|| st.viewer_error.lock().unwrap().clone());
-    let target = st.viewer_target.lock().unwrap().clone();
+    let error = probe_error.or_else(|| selected_viewer.as_ref().and_then(|s| s.error.clone()));
+    let target = selected_viewer
+        .as_ref()
+        .map(|s| s.target.clone())
+        .unwrap_or_default();
     let viewer_detail = match viewer_status {
         ViewerStatus::Idle => "Not connected. Enter the other PC's address, Connection ID and passcode, then select Connect.".to_string(),
         ViewerStatus::Connecting => format!("Connecting to {target} — waiting for the host to authenticate this connection…"),
@@ -2436,39 +2448,32 @@ fn spawn_viewer(hwnd: win32::HWND, addr: &str, pin_input: &str, passcode: &str) 
     let addr = addr.trim().to_string();
     let pin_input = pin_input.trim().to_string();
 
-    // Stop any previous viewer and reset the session probe.
-    with_state_mut(hwnd, |st| {
-        if let Some(pid) = st.viewer_pid.lock().unwrap().take() {
-            st.proc.stop_by_pid_gracefully(pid, VIEWER_OVERLAY_CLASS);
-        }
-        *st.viewer_status.lock().unwrap() = ViewerStatus::Idle;
-        *st.viewer_error.lock().unwrap() = None;
-        *st.viewer_target.lock().unwrap() = addr.clone();
-        st.viewer_probe = Arc::new(Mutex::new(ViewerProbe::default()));
-    });
-
-    let fail = |hwnd: win32::HWND, msg: String| {
-        with_state_mut(hwnd, |st| {
-            *st.viewer_status.lock().unwrap() = ViewerStatus::Disconnected;
-            *st.viewer_error.lock().unwrap() = Some(msg);
-        });
-    };
-
+    // Validate address.
     if addr.is_empty() {
-        fail(hwnd, "remote address is required (ip:port)".into());
+        with_state_mut(hwnd, |st| {
+            *st.viewer_form_error.lock().unwrap() =
+                Some("remote address is required (ip:port)".into());
+        });
         return;
     }
-    if pin_input.is_empty() {
-        fail(
-            hwnd,
-            "Enter the other PC's 6-character Connection ID.".into(),
-        );
+    // Validate connection ID (6 characters, full fingerprint, or cert path).
+    let pin_ok = protocol::normalize_connection_code(&pin_input).is_some()
+        || (pin_input.len() == 64 && pin_input.bytes().all(|b| b.is_ascii_hexdigit()))
+        || Path::new(&pin_input).is_file();
+    if !pin_ok {
+        with_state_mut(hwnd, |st| {
+            *st.viewer_form_error.lock().unwrap() = Some(
+                "Connection ID must be 6 letters or numbers. Copy the current Connection ID from the other PC.".into(),
+            );
+        });
         return;
     }
     let exe = match locate_sibling("viewer.exe") {
         Ok(e) => e,
         Err(e) => {
-            fail(hwnd, e);
+            with_state_mut(hwnd, |st| {
+                *st.viewer_form_error.lock().unwrap() = Some(e);
+            });
             return;
         }
     };
@@ -2482,12 +2487,6 @@ fn spawn_viewer(hwnd: win32::HWND, addr: &str, pin_input: &str, passcode: &str) 
         cmd.arg("--fingerprint").arg(pin_input.to_ascii_lowercase());
     } else if Path::new(&pin_input).is_file() {
         cmd.arg("--cert").arg(&pin_input);
-    } else {
-        fail(
-            hwnd,
-            "Connection ID must be 6 letters or numbers. Copy the current Connection ID from the other PC.".into(),
-        );
-        return;
     }
     // Keyboard/mouse are only sent when the agent-issued SessionGrant allows
     // them, so requesting control never bypasses the agent's permission gate.
@@ -2505,20 +2504,70 @@ fn spawn_viewer(hwnd: win32::HWND, addr: &str, pin_input: &str, passcode: &str) 
         format!("{password}\n").into_bytes()
     };
 
-    let probe = with_state(hwnd, |st| Arc::clone(&st.viewer_probe))
-        .unwrap_or_else(|| Arc::new(Mutex::new(ViewerProbe::default())));
+    // Create a new viewer session entry.
+    let Some(session_id) = with_state_mut(hwnd, |st| {
+        let id = st.next_viewer_id;
+        st.next_viewer_id = st.next_viewer_id.wrapping_add(1);
+        let session = ViewerSession {
+            id,
+            pid: None,
+            status: ViewerStatus::Connecting,
+            target: addr.clone(),
+            error: None,
+            probe: Arc::new(Mutex::new(ViewerProbe::default())),
+        };
+        st.viewer_sessions.lock().unwrap().push(session);
+        *st.selected_viewer_id.lock().unwrap() = Some(id);
+        id
+    }) else {
+        return;
+    };
+
     let spawned = with_state_mut(hwnd, |st| {
-        st.proc.spawn_viewer(cmd, &stdin_data, Arc::clone(&probe))
+        // Get the probe of the new session.
+        let probe = st
+            .viewer_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == session_id)
+            .unwrap()
+            .probe
+            .clone();
+        st.proc.spawn_viewer(cmd, &stdin_data, probe)
     });
     match spawned {
         Some(Ok(pid)) => {
             with_state_mut(hwnd, |st| {
-                *st.viewer_pid.lock().unwrap() = Some(pid);
-                *st.viewer_status.lock().unwrap() = ViewerStatus::Connecting;
+                if let Some(session) = st
+                    .viewer_sessions
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|s| s.id == session_id)
+                {
+                    session.pid = Some(pid);
+                }
             });
         }
-        Some(Err(e)) => fail(hwnd, format!("failed to start viewer.exe: {e}")),
-        None => fail(hwnd, "internal state unavailable".into()),
+        Some(Err(e)) => {
+            with_state_mut(hwnd, |st| {
+                if let Some(session) = st
+                    .viewer_sessions
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|s| s.id == session_id)
+                {
+                    session.error = Some(e);
+                }
+            });
+        }
+        None => {
+            with_state_mut(hwnd, |st| {
+                *st.viewer_form_error.lock().unwrap() = Some("internal state unavailable".into());
+            });
+        }
     }
 }
 
@@ -2549,6 +2598,7 @@ unsafe extern "system" fn wndproc(
             };
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
             build_ui(hwnd, unsafe { &mut *state });
+            apply_ui_fonts(hwnd);
             SetTimer(hwnd, TIMER_ID_STATUS, STATUS_POLL_MS, None);
             SetTimer(hwnd, TIMER_ID_LOADING_ANIMATION, 350, None);
             // Keep sharing off until the user explicitly selects Start.
@@ -2719,13 +2769,23 @@ unsafe extern "system" fn wndproc(
                 }
                 id::VIEWER_DISCONNECT => {
                     with_state_mut(hwnd, |st| {
-                        if let Some(pid) = st.viewer_pid.lock().unwrap().take() {
-                            st.proc.stop_by_pid_gracefully(pid, VIEWER_OVERLAY_CLASS);
+                        if let Some(id) = *st.selected_viewer_id.lock().unwrap() {
+                            if let Some(pos) = st
+                                .viewer_sessions
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .position(|s| s.id == id)
+                            {
+                                if let Some(session) = st.viewer_sessions.lock().unwrap().get(pos) {
+                                    if let Some(pid) = session.pid {
+                                        st.proc.stop_by_pid_gracefully(pid, VIEWER_OVERLAY_CLASS);
+                                    }
+                                }
+                                st.viewer_sessions.lock().unwrap().remove(pos);
+                            }
+                            *st.selected_viewer_id.lock().unwrap() = None;
                         }
-                        *st.viewer_status.lock().unwrap() = ViewerStatus::Idle;
-                        *st.viewer_error.lock().unwrap() = None;
-                        *st.viewer_target.lock().unwrap() = String::new();
-                        st.viewer_probe = Arc::new(Mutex::new(ViewerProbe::default()));
                     });
                     with_state_mut(hwnd, refresh_status);
                     request_status_probe(hwnd);
@@ -2734,6 +2794,12 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_main_cards(hwnd);
+            0
+        }
+        WM_CTLCOLORBTN => card_brush(),
         WM_CTLCOLORSTATIC => unsafe {
             SetBkMode(wparam as isize, TRANSPARENT);
             SetTextColor(wparam as isize, 0x00334455);
@@ -2795,7 +2861,7 @@ fn main() {
             0,
             class_name.as_ptr(),
             to_wide(APP_TITLE).as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             920,
