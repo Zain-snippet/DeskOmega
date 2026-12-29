@@ -54,6 +54,12 @@ mod raw {
 pub const INPUT_MOUSE: u32 = 0;
 pub const INPUT_KEYBOARD: u32 = 1;
 
+/// Marker placed in `INPUT.dwExtraInfo` for every synthetic event injected by
+/// DeskOmega. Viewers ignore input carrying this marker (readable through
+/// `GetMessageExtraInfo`) so two mutually connected sessions cannot feed
+/// injected input back into each other.
+pub const INJECTED_EXTRA_INFO: usize = 0x4445_534B; // "DESK"
+
 pub const KEYEVENTF_KEYUP: u32 = 0x0002;
 pub const KEYEVENTF_SCANCODE: u32 = 0x0008;
 
@@ -120,7 +126,7 @@ impl InputSink for Win32InputSink {
                     wScan: scan_code,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: INJECTED_EXTRA_INFO,
                 },
             },
         };
@@ -144,7 +150,7 @@ impl InputSink for Win32InputSink {
                     mouseData: 0,
                     dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: INJECTED_EXTRA_INFO,
                 },
             },
         };
@@ -162,7 +168,7 @@ impl InputSink for Win32InputSink {
                     mouseData: 0,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: INJECTED_EXTRA_INFO,
                 },
             },
         };
@@ -179,7 +185,7 @@ impl InputSink for Win32InputSink {
                     mouseData: (delta_y as i32) as u32,
                     dwFlags: MOUSEEVENTF_WHEEL,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: INJECTED_EXTRA_INFO,
                 },
             },
         };

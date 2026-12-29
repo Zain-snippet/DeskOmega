@@ -13,6 +13,8 @@ pub type HMENU = *mut c_void;
 pub type HBRUSH = isize;
 pub type HCURSOR = isize;
 pub type HGLOBAL = isize;
+pub type HDC = isize;
+pub type HFONT = isize;
 
 pub use core::ffi::c_void;
 
@@ -45,6 +47,29 @@ pub struct WNDCLASSEXW {
     pub lpsz_menu_name: *const u16,
     pub lpsz_class_name: *const u16,
     pub h_icon_sm: HCURSOR,
+}
+
+#[repr(C)]
+pub struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub f_erase: i32,
+    pub rc_paint: [i32; 4],
+    pub f_restore: i32,
+    pub f_inc_update: i32,
+    pub rgb_reserved: [u8; 32],
+}
+
+impl PAINTSTRUCT {
+    pub fn zeroed() -> Self {
+        Self {
+            hdc: 0,
+            f_erase: 0,
+            rc_paint: [0; 4],
+            f_restore: 0,
+            f_inc_update: 0,
+            rgb_reserved: [0; 32],
+        }
+    }
 }
 
 #[link(name = "user32")]
@@ -117,6 +142,16 @@ extern "system" {
     pub fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut u32) -> u32;
     pub fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
     pub fn EnableWindow(hwnd: HWND, b_enable: i32) -> i32;
+    pub fn BeginPaint(hwnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
+    pub fn EndPaint(hwnd: HWND, lp_paint: *const PAINTSTRUCT) -> i32;
+    pub fn GetClientRect(hwnd: HWND, lp_rect: *mut [i32; 4]) -> i32;
+    pub fn FillRect(hdc: HDC, lprc: *const c_void, hbr: HBRUSH) -> i32;
+    pub fn FrameRect(hdc: HDC, lprc: *const c_void, hbr: HBRUSH) -> i32;
+    pub fn EnumChildWindows(
+        hwnd_parent: HWND,
+        lp_enum_func: unsafe extern "system" fn(HWND, isize) -> i32,
+        l_param: isize,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -126,6 +161,23 @@ extern "system" {
     pub fn SetTextColor(hdc: isize, cr_color: u32) -> u32;
     pub fn SetBkColor(hdc: isize, color: u32) -> u32;
     pub fn CreateSolidBrush(color: u32) -> HBRUSH;
+    pub fn DeleteObject(h_object: isize) -> i32;
+    pub fn CreateFontW(
+        c_height: i32,
+        c_width: i32,
+        c_escapement: i32,
+        c_orientation: i32,
+        c_weight: i32,
+        b_italic: u32,
+        b_underline: u32,
+        b_strike_out: u32,
+        i_char_set: u32,
+        i_out_precision: u32,
+        i_clip_precision: u32,
+        i_quality: u32,
+        i_pitch_and_family: u32,
+        psz_face_name: *const u16,
+    ) -> HFONT;
 }
 
 #[link(name = "iphlpapi")]
@@ -188,6 +240,10 @@ pub const WM_TIMER: u32 = 0x0113;
 pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
 pub const WM_CTLCOLOREDIT: u32 = 0x0133;
+pub const WM_CTLCOLORBTN: u32 = 0x0135;
+pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_PAINT: u32 = 0x000F;
+pub const WM_SETFONT: u32 = 0x0030;
 pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_APP: u32 = 0x8000;
 
@@ -196,7 +252,9 @@ pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_BORDER: u32 = 0x0080_0000;
 pub const WS_VSCROLL: u32 = 0x0020_0000;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 pub const CBS_DROPDOWNLIST: u32 = 0x0003;
+pub const LBS_NOTIFY: u32 = 0x0001;
 pub const ES_LEFT: u32 = 0x0000_0000;
 pub const ES_MULTILINE: u32 = 0x0000_0004;
 pub const ES_PASSWORD: u32 = 0x0000_0020;
@@ -207,6 +265,7 @@ pub const BS_CHECKBOX: u32 = 0x0000_0003;
 pub const BS_LEFTTEXT: u32 = 0x0000_0020;
 pub const BS_GROUPBOX: u32 = 0x0000_0007;
 
+pub const GWLP_ID: i32 = -12;
 pub const GWLP_USERDATA: i32 = -21;
 pub const IDC_ARROW: *const u16 = 32516 as *const u16;
 pub const WHITE_BRUSH: i32 = 0;

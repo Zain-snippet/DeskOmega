@@ -75,6 +75,9 @@ mod id {
     pub const VIEWER_FORGET_PEER: u32 = 202;
     pub const VIEWER_PEER_COMBO: u32 = 203;
     pub const VIEWER_REMEMBER_PEER: u32 = 204;
+    pub const VIEWER_SESSION_LIST: u32 = 205;
+    pub const HEADING_HOST: u32 = 900;
+    pub const HEADING_REMOTE: u32 = 901;
 }
 
 #[cfg(windows)]
@@ -105,21 +108,24 @@ use security::{Capability, SessionGrant};
 
 #[cfg(windows)]
 use win32::{
-    to_wide, AssignProcessToJobObject, CloseClipboard, CloseHandle, CreateJobObjectW,
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EmptyClipboard, EnableWindow, EnumWindows,
-    GetClassNameW, GetExitCodeProcess, GetLastError, GetMessageW, GetModuleHandleW, GetStockObject,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, GlobalAlloc,
-    GlobalLock, GlobalUnlock, KillTimer, LoadCursorW, MessageBoxW, OpenClipboard, OpenProcess,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetBkColor, SetBkMode,
-    SetClipboardData, SetInformationJobObject, SetTextColor, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, TranslateMessage, BS_CHECKBOX, BS_LEFTTEXT, BS_PUSHBUTTON, CBS_DROPDOWNLIST,
-    CF_UNICODETEXT, CW_USEDEFAULT, ES_LEFT, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GMEM_MOVEABLE,
+    to_wide, AssignProcessToJobObject, BeginPaint, CloseClipboard, CloseHandle, CreateFontW,
+    CreateJobObjectW, CreateSolidBrush, CreateWindowExW, DefWindowProcW, DeleteObject,
+    DispatchMessageW, EmptyClipboard, EnableWindow, EndPaint, EnumChildWindows, EnumWindows,
+    FillRect, FrameRect, GetClassNameW, GetClientRect, GetExitCodeProcess, GetLastError,
+    GetMessageW, GetModuleHandleW, GetStockObject, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowTextW, GetWindowThreadProcessId, GlobalAlloc, GlobalLock, GlobalUnlock, KillTimer,
+    LoadCursorW, MessageBoxW, OpenClipboard, OpenProcess, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetBkColor, SetBkMode, SetClipboardData,
+    SetInformationJobObject, SetTextColor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    TranslateMessage, BS_CHECKBOX, BS_LEFTTEXT, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CF_UNICODETEXT,
+    CW_USEDEFAULT, ES_LEFT, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GMEM_MOVEABLE, GWLP_ID,
     GWLP_USERDATA, IDC_ARROW, JOB_OBJECT_BASIC_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, MB_ICONERROR, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, SS_LEFT, STILL_ACTIVE, SWP_NOACTIVATE, SWP_NOZORDER, TRANSPARENT,
-    WHITE_BRUSH, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_SETTEXT, WM_TIMER, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
-    WS_VSCROLL,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, LBS_NOTIFY, MB_ICONERROR,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SS_LEFT, STILL_ACTIVE, SWP_NOACTIVATE,
+    SWP_NOZORDER, TRANSPARENT, WHITE_BRUSH, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_PAINT,
+    WM_SETFONT, WM_SETTEXT, WM_TIMER, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 /// Window class registered by `viewer.exe` for its overlay window.
@@ -138,6 +144,20 @@ const SERVICE_PIPE_SUFFIX: &str = "service";
 const BM_GETCHECK: u32 = 0x00F0;
 #[cfg(windows)]
 const BM_SETCHECK: u32 = 0x00F1;
+#[cfg(windows)]
+const BM_SETSTATE: u32 = 0x00F3;
+#[cfg(windows)]
+const LBN_SELCHANGE: u16 = 1;
+#[cfg(windows)]
+const LB_ADDSTRING: u32 = 0x0180;
+#[cfg(windows)]
+const LB_RESETCONTENT: u32 = 0x0184;
+#[cfg(windows)]
+const LB_SETCURSEL: u32 = 0x0186;
+#[cfg(windows)]
+const LB_GETCURSEL: u32 = 0x0188;
+#[cfg(windows)]
+const LB_SETTOPINDEX: u32 = 0x0197;
 #[cfg(windows)]
 const CB_ADDSTRING: u32 = 0x0143;
 #[cfg(windows)]
@@ -982,6 +1002,28 @@ struct ViewerProbe {
     last_line: String,
 }
 
+/// One concurrently running (or recently ended) `viewer.exe` session. Multiple
+/// entries let one DeskOmega window watch several remote PCs at once.
+#[cfg(windows)]
+#[derive(Clone)]
+struct ViewerSession {
+    id: u64,
+    pid: Option<u32>,
+    status: ViewerStatus,
+    target: String,
+    error: Option<String>,
+    probe: Arc<Mutex<ViewerProbe>>,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct ViewerProbeSnapshot {
+    id: u64,
+    pid: Option<u32>,
+    alive: bool,
+    probe: ViewerProbe,
+}
+
 #[cfg(windows)]
 #[derive(Clone)]
 struct RememberedPeer {
@@ -1011,11 +1053,11 @@ struct AppState {
     allow_input: Mutex<bool>,
     allow_clipboard: Mutex<bool>,
     allow_file_transfer: Mutex<bool>,
-    viewer_pid: Mutex<Option<u32>>,
-    viewer_status: Mutex<ViewerStatus>,
-    viewer_target: Mutex<String>,
-    viewer_error: Mutex<Option<String>>,
-    viewer_probe: Arc<Mutex<ViewerProbe>>,
+    viewer_sessions: Mutex<Vec<ViewerSession>>,
+    next_viewer_id: u64,
+    selected_viewer_id: Mutex<Option<u64>>,
+    viewer_form_error: Mutex<Option<String>>,
+    viewer_list_labels: Vec<String>,
     poll_in_flight: Arc<AtomicBool>,
     poll_pending: Arc<AtomicBool>,
     // Control window handles (owned by the main window).
@@ -1037,6 +1079,7 @@ struct AppState {
     viewer_remember_checkbox: win32::HWND,
     remembered_peers: Vec<RememberedPeer>,
     animation_tick: u8,
+    viewer_session_list: win32::HWND,
     viewer_state_edit: win32::HWND,
     viewer_detail_edit: win32::HWND,
     viewer_disconnect_button: win32::HWND,
@@ -1044,10 +1087,127 @@ struct AppState {
 
 #[cfg(windows)]
 static MAIN_BACKGROUND_BRUSH: OnceLock<win32::HBRUSH> = OnceLock::new();
+#[cfg(windows)]
+static CARD_BRUSH: OnceLock<win32::HBRUSH> = OnceLock::new();
+#[cfg(windows)]
+static CARD_BORDER_BRUSH: OnceLock<win32::HBRUSH> = OnceLock::new();
+#[cfg(windows)]
+static UI_FONT: OnceLock<win32::HFONT> = OnceLock::new();
+#[cfg(windows)]
+static HEADING_FONT: OnceLock<win32::HFONT> = OnceLock::new();
 
 #[cfg(windows)]
 fn main_background_brush() -> win32::HBRUSH {
-    *MAIN_BACKGROUND_BRUSH.get_or_init(|| unsafe { win32::CreateSolidBrush(0x00F8_F6F3) })
+    *MAIN_BACKGROUND_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(0x00EE_EAE4) })
+}
+
+#[cfg(windows)]
+fn card_brush() -> win32::HBRUSH {
+    *CARD_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(0x00FF_FFFF) })
+}
+
+#[cfg(windows)]
+fn card_border_brush() -> win32::HBRUSH {
+    *CARD_BORDER_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(0x00D5_CFC6) })
+}
+
+#[cfg(windows)]
+fn make_ui_font(height: i32, weight: i32) -> win32::HFONT {
+    let face = to_wide("Segoe UI");
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0,
+            0,
+            5, // CLEARTYPE_QUALITY
+            0,
+            face.as_ptr(),
+        )
+    }
+}
+
+#[cfg(windows)]
+fn ui_font() -> win32::HFONT {
+    *UI_FONT.get_or_init(|| make_ui_font(-15, 400))
+}
+
+#[cfg(windows)]
+fn heading_font() -> win32::HFONT {
+    *HEADING_FONT.get_or_init(|| make_ui_font(-16, 700))
+}
+
+#[cfg(windows)]
+struct FontCtx {
+    ui: win32::HFONT,
+    heading: win32::HFONT,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn apply_font_cb(child: win32::HWND, lparam: isize) -> i32 {
+    let ctx = &*(lparam as *const FontCtx);
+    let ctrl_id = GetWindowLongPtrW(child, GWLP_ID);
+    let font = if ctrl_id == id::HEADING_HOST as isize
+        || ctrl_id == id::HEADING_REMOTE as isize
+    {
+        ctx.heading
+    } else {
+        ctx.ui
+    };
+    if font != 0 {
+        SendMessageW(child, WM_SETFONT, font as usize, 1);
+    }
+    1
+}
+
+#[cfg(windows)]
+fn apply_ui_fonts(hwnd: win32::HWND) {
+    let ctx = FontCtx {
+        ui: ui_font(),
+        heading: heading_font(),
+    };
+    unsafe {
+        EnumChildWindows(hwnd, apply_font_cb, &ctx as *const FontCtx as isize);
+    }
+}
+
+#[cfg(windows)]
+fn paint_main_cards(hwnd: win32::HWND) {
+    unsafe {
+        let mut ps = win32::PAINTSTRUCT::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc != 0 {
+            let mut rc = [0i32; 4];
+            GetClientRect(hwnd, &mut rc);
+            let w = rc[2] - rc[0];
+            let h = rc[3] - rc[1];
+            if w > 0 && h > 0 {
+                FillRect(hdc, rc.as_ptr() as *const win32::c_void, main_background_brush());
+                let pad = 12;
+                let top = 12;
+                let gap = 10;
+                let mid = w / 2;
+                let left = [pad, top, mid - gap / 2, h - pad];
+                let right = [mid + gap / 2, top, w - pad, h - pad];
+                for card in [left, right] {
+                    FillRect(hdc, card.as_ptr() as *const win32::c_void, card_brush());
+                    FrameRect(
+                        hdc,
+                        card.as_ptr() as *const win32::c_void,
+                        card_border_brush(),
+                    );
+                }
+            }
+        }
+        EndPaint(hwnd, &ps);
+    }
 }
 
 #[cfg(windows)]
@@ -1068,11 +1228,11 @@ impl AppState {
             allow_input: Mutex::new(false),
             allow_clipboard: Mutex::new(false),
             allow_file_transfer: Mutex::new(false),
-            viewer_pid: Mutex::new(None),
-            viewer_status: Mutex::new(ViewerStatus::Idle),
-            viewer_target: Mutex::new(String::new()),
-            viewer_error: Mutex::new(None),
-            viewer_probe: Arc::new(Mutex::new(ViewerProbe::default())),
+            viewer_sessions: Mutex::new(Vec::new()),
+            next_viewer_id: 1,
+            selected_viewer_id: Mutex::new(None),
+            viewer_form_error: Mutex::new(None),
+            viewer_list_labels: Vec::new(),
             poll_in_flight: Arc::new(AtomicBool::new(false)),
             poll_pending: Arc::new(AtomicBool::new(false)),
             main_hwnd,
@@ -1093,6 +1253,7 @@ impl AppState {
             viewer_remember_checkbox: 0,
             remembered_peers,
             animation_tick: 0,
+            viewer_session_list: 0,
             viewer_state_edit: 0,
             viewer_detail_edit: 0,
             viewer_disconnect_button: 0,

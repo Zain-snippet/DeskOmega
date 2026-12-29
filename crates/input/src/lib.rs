@@ -8,4 +8,4 @@ pub mod win32;
 
 pub use dispatcher::InputDispatcher;
 pub use error::InputError;
-pub use win32::{InputSink, Win32InputSink};
+pub use win32::{InputSink, Win32InputSink, INJECTED_EXTRA_INFO};

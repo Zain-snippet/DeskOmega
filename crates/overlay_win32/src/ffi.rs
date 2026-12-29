@@ -347,6 +347,7 @@ extern "system" {
     pub fn DispatchMessageW(lp_msg: *const Msg) -> Lresult;
     pub fn PostQuitMessage(n_exit_code: i32);
     pub fn GetSystemMetrics(n_index: i32) -> i32;
+    pub fn GetMessageExtraInfo() -> isize;
     pub fn SetProcessDPIAware() -> i32;
     pub fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut WinRect) -> i32;
     pub fn LoadCursorW(hinstance: Hmodule, lp_cursor_name: *const u16) -> Hcursor;

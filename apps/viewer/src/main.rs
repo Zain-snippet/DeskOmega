@@ -508,6 +508,26 @@ unsafe fn handle_input_message(
     wparam: Wparam,
     lparam: Lparam,
 ) -> Option<Lresult> {
+    // Suppress DeskOmega-injected input so mutually connected viewers cannot
+    // echo each other's synthetic mouse/keyboard events in a feedback loop.
+    if matches!(
+        msg,
+        WM_MOUSEMOVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_KEYDOWN
+            | WM_KEYUP
+            | WM_SYSKEYDOWN
+            | WM_SYSKEYUP
+    ) && unsafe { GetMessageExtraInfo() as usize } == input::INJECTED_EXTRA_INFO
+    {
+        return Some(0);
+    }
     let caps = input_allowed();
     match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -1491,6 +1511,11 @@ async fn run_client(
     }
     if cfg.clipboard_sync {
         FEATURE_DESIRED.fetch_or(Permissions::CLIPBOARD, Ordering::SeqCst);
+    }
+    // File transfer (including drag-and-drop) is ready as soon as the host
+    // grants it; the host's live toggle still gates activation dynamically.
+    if perms.contains(Permissions::FILE_TRANSFER) {
+        FEATURE_DESIRED.fetch_or(Permissions::FILE_TRANSFER, Ordering::SeqCst);
     }
     unsafe {
         PostMessageW(

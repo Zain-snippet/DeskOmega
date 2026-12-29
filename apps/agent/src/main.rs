@@ -866,13 +866,84 @@ fn resolve_codec(requested: Option<Codec>) -> Codec {
 }
 
 /// Blocking capture -> encode -> QUIC DATAGRAM worker for one connection.
-fn run_video_worker(
-    conn: Connection,
-    rt: tokio::runtime::Handle,
-    epoch: u64,
-    policy: Arc<Policy>,
+/// One encoded frame shared by every active session's sender task. Capture and
+/// encoding run once per agent instead of once per connection, so a second
+/// viewer no longer doubles capture/encoder load (and does not add cursor lag).
+struct SharedVideoFrame {
+    data: Vec<u8>,
+    is_keyframe: bool,
+    timestamp_us: u64,
+    width: u32,
+    height: u32,
+    codec: Codec,
+}
+
+struct SharedVideoPipeline {
+    tx: tokio::sync::broadcast::Sender<Arc<SharedVideoFrame>>,
     force_keyframe: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+}
+
+struct VideoSubscription {
+    rx: tokio::sync::broadcast::Receiver<Arc<SharedVideoFrame>>,
+    force_keyframe: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+}
+
+static VIDEO_PIPELINE: Mutex<Option<SharedVideoPipeline>> = Mutex::new(None);
+
+struct WorkerAliveGuard(Arc<AtomicBool>);
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Subscribe the current session to the shared capture/encode pipeline,
+/// starting the worker lazily on first use. A new subscriber always triggers a
+/// keyframe so it can begin decoding a clean reference chain.
+fn subscribe_shared_video(policy: &Arc<Policy>) -> VideoSubscription {
+    let mut guard = VIDEO_PIPELINE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let needs_start = match guard.as_ref() {
+        Some(p) => !p.alive.load(Ordering::SeqCst),
+        None => true,
+    };
+    if needs_start {
+        let (tx, _initial_rx) = tokio::sync::broadcast::channel::<Arc<SharedVideoFrame>>(8);
+        let force_keyframe = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let worker_tx = tx.clone();
+        let worker_force = force_keyframe.clone();
+        let worker_alive = alive.clone();
+        let worker_policy = policy.clone();
+        std::thread::spawn(move || {
+            let _alive_guard = WorkerAliveGuard(worker_alive);
+            run_shared_video_worker(worker_tx, worker_force, worker_policy);
+        });
+        *guard = Some(SharedVideoPipeline {
+            tx,
+            force_keyframe,
+            alive,
+        });
+    }
+    let pipeline = guard.as_ref().expect("shared video pipeline initialized");
+    pipeline.force_keyframe.store(true, Ordering::SeqCst);
+    VideoSubscription {
+        rx: pipeline.tx.subscribe(),
+        force_keyframe: pipeline.force_keyframe.clone(),
+        alive: pipeline.alive.clone(),
+    }
+}
+
+/// Single capture + encode loop feeding every session through a bounded
+/// broadcast channel. It idles (no capture/encode) while no session is
+/// subscribed, and stays alive between sessions so reconnects start quickly.
+fn run_shared_video_worker(
+    tx: tokio::sync::broadcast::Sender<Arc<SharedVideoFrame>>,
+    force_keyframe: Arc<AtomicBool>,
+    policy: Arc<Policy>,
 ) {
     let codec = resolve_codec(policy.codec);
     let mut capture = match DxgiCapture::new() {
@@ -905,20 +976,13 @@ fn run_video_worker(
         policy.bitrate_bps
     );
 
-    if std::env::var_os("DESKOMEGA_MEDIA_DEBUG").is_some() {
-        eprintln!(
-            "[agent-debug] video worker max_datagram_size={:?} send_buffer_space={}",
-            conn.max_datagram_size(),
-            conn.datagram_send_buffer_space()
-        );
-    }
-    let mut frame_id: u32 = 0;
-    let mut prev_id: u32 = 0;
-    let mut first = true;
     let mut sent_frames: u64 = 0;
-    let mut send_errors: u64 = 0;
-
-    while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
+    loop {
+        if tx.receiver_count() == 0 {
+            // Pause capture/encode while nobody is watching.
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         let captured = match capture.acquire_frame(100) {
             Ok(f) => f,
             Err(CaptureError::Timeout) => continue,
@@ -927,13 +991,16 @@ fn run_video_worker(
                 break;
             }
         };
+        if tx.receiver_count() == 0 {
+            continue;
+        }
         let raw = RawFrame::bgra8(
             captured.width,
             captured.height,
             captured.timestamp_us,
             captured.pixels,
         );
-        let force = force_keyframe.swap(false, Ordering::Relaxed);
+        let force = force_keyframe.swap(false, Ordering::SeqCst);
         let encoded = match encoder.encode(&raw, force) {
             Ok(e) => e,
             Err(e) => {
@@ -941,50 +1008,120 @@ fn run_video_worker(
                 break;
             }
         };
-        if first {
-            let (w, h) = match (u16::try_from(encoded.width), u16::try_from(encoded.height)) {
-                (Ok(w), Ok(h)) => (w, h),
-                _ => {
-                    eprintln!("[agent] encoded dimensions exceed protocol u16");
-                    break;
-                }
-            };
+        if encoded.width > u16::MAX as u32 || encoded.height > u16::MAX as u32 {
+            eprintln!("[agent] encoded dimensions exceed protocol u16");
+            break;
+        }
+        let frame = Arc::new(SharedVideoFrame {
+            data: encoded.data,
+            is_keyframe: encoded.is_keyframe,
+            timestamp_us: encoded.timestamp_us,
+            width: encoded.width,
+            height: encoded.height,
+            codec,
+        });
+        if tx.send(frame).is_ok() {
+            sent_frames += 1;
+            if sent_frames <= 3 || sent_frames.is_multiple_of(120) {
+                eprintln!(
+                    "[agent] video captured frame {sent_frames} codec={} key={} captured={}x{}",
+                    codec.as_str(),
+                    encoded.is_keyframe,
+                    captured.width,
+                    captured.height
+                );
+            }
+        }
+    }
+    eprintln!("[agent] shared video worker stopped: captured_frames={sent_frames}");
+}
+
+/// Per-session sender: consumes shared encoded frames and sends each as
+/// datagram fragments to one viewer, handling keyframe waits and its own
+/// frame numbering/reference chain.
+fn run_video_subscriber(
+    conn: Connection,
+    rt: tokio::runtime::Handle,
+    epoch: u64,
+    policy: Arc<Policy>,
+    mut subscription: VideoSubscription,
+    stop: Arc<AtomicBool>,
+) {
+    let force_keyframe = subscription.force_keyframe.clone();
+    let mut frame_id: u32 = 0;
+    let mut prev_id: u32 = 0;
+    let mut awaiting_keyframe = true;
+    let mut sent_frames: u64 = 0;
+    let mut send_errors: u64 = 0;
+    if std::env::var_os("DESKOMEGA_MEDIA_DEBUG").is_some() {
+        eprintln!(
+            "[agent-debug] video subscriber max_datagram_size={:?} send_buffer_space={}",
+            conn.max_datagram_size(),
+            conn.datagram_send_buffer_space()
+        );
+    }
+    loop {
+        if stop.load(Ordering::Relaxed)
+            || !subscription.alive.load(Ordering::SeqCst)
+            || conn.close_reason().is_some()
+        {
+            break;
+        }
+        let received = rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(100), subscription.rx.recv()).await
+        });
+        let frame = match received {
+            Err(_) => continue,
+            Ok(Ok(frame)) => frame,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                eprintln!(
+                    "[agent] video subscriber lagged by {skipped} frame(s); waiting for keyframe"
+                );
+                awaiting_keyframe = true;
+                force_keyframe.store(true, Ordering::Relaxed);
+                continue;
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+        };
+        if awaiting_keyframe {
+            if !frame.is_keyframe {
+                continue;
+            }
             let cfg = Message::VideoConfig {
-                codec: codec.wire_id(),
-                width: w,
-                height: h,
+                codec: frame.codec.wire_id(),
+                width: frame.width as u16,
+                height: frame.height as u16,
                 fps: policy.fps.min(u16::MAX as u32) as u16,
             };
             match rt.block_on(networking::send_message(&conn, epoch, &cfg)) {
-                Ok(()) => {
-                    eprintln!(
-                        "[agent] sent VideoConfig codec={} {}x{} @{}fps",
-                        codec.as_str(),
-                        w,
-                        h,
-                        policy.fps
-                    );
-                    first = false;
-                }
+                Ok(()) => eprintln!(
+                    "[agent] sent VideoConfig codec={} {}x{} @{}fps",
+                    frame.codec.as_str(),
+                    frame.width,
+                    frame.height,
+                    policy.fps
+                ),
                 Err(e) => {
                     eprintln!("[agent] failed to send VideoConfig: {e}");
                     break;
                 }
             }
+            awaiting_keyframe = false;
+            prev_id = 0;
         }
         frame_id = frame_id.wrapping_add(1);
         if frame_id == 0 {
             frame_id = 1;
         }
-        let ref_id = if encoded.is_keyframe { 0 } else { prev_id };
+        let ref_id = if frame.is_keyframe { 0 } else { prev_id };
         let send_result = networking::send_video_frame(
             &conn,
             epoch,
             frame_id,
             ref_id,
-            encoded.is_keyframe,
-            encoded.timestamp_us,
-            &encoded.data,
+            frame.is_keyframe,
+            frame.timestamp_us,
+            &frame.data,
         );
         match send_result {
             Ok(fragments) => {
@@ -992,16 +1129,14 @@ fn run_video_worker(
                 sent_frames += 1;
                 if sent_frames <= 3 || sent_frames.is_multiple_of(60) {
                     eprintln!(
-                        "[agent] video frame {} codec={} key={} bytes={} fragments={} encoded={}x{} captured={}x{}",
+                        "[agent] video frame {} codec={} key={} bytes={} fragments={} encoded={}x{}",
                         frame_id,
-                        codec.as_str(),
-                        encoded.is_keyframe,
-                        encoded.data.len(),
+                        frame.codec.as_str(),
+                        frame.is_keyframe,
+                        frame.data.len(),
                         fragments,
-                        encoded.width,
-                        encoded.height,
-                        captured.width,
-                        captured.height
+                        frame.width,
+                        frame.height
                     );
                 }
             }
@@ -1011,12 +1146,15 @@ fn run_video_worker(
                     break;
                 }
                 eprintln!("[agent] video send error (frame {frame_id} dropped): {e}");
-                // Next captured frame will be a keyframe so the viewer recovers.
+                // Drop deltas until the shared worker produces a fresh keyframe.
+                awaiting_keyframe = true;
                 force_keyframe.store(true, Ordering::Relaxed);
             }
         }
     }
-    eprintln!("[agent] video worker stopped: sent_frames={sent_frames} send_errors={send_errors}");
+    eprintln!(
+        "[agent] video subscriber stopped: sent_frames={sent_frames} send_errors={send_errors}"
+    );
 }
 
 fn audit_record_tunnel_bind(audit: &AuditLog, epoch: u64, listen: &str, reason: &str) {
@@ -1242,7 +1380,7 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     eprintln!("[agent] QUIC connection from {remote}");
     let mut dispatcher = InputDispatcher::with_sink(AgentSink::new(policy.allow_live_input));
     let stop_video = Arc::new(AtomicBool::new(false));
-    let force_keyframe = Arc::new(AtomicBool::new(false));
+    let mut force_keyframe = Arc::new(AtomicBool::new(false));
     // Record the revocation generation *before* issuing the grant so a revoke
     // that races with the handshake still applies to this session.
     let issued_generation = policy.signals.generation();
@@ -1559,11 +1697,12 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     if !policy.no_video && grant.has_permission(security::Capability::ScreenView) {
         let conn2 = conn.clone();
         let policy2 = policy.clone();
-        let force = force_keyframe.clone();
+        let subscription = subscribe_shared_video(&policy);
+        force_keyframe = subscription.force_keyframe.clone();
         let stop = stop_video.clone();
         let rt = tokio::runtime::Handle::current();
         video_handle = Some(std::thread::spawn(move || {
-            run_video_worker(conn2, rt, epoch, policy2, force, stop)
+            run_video_subscriber(conn2, rt, epoch, policy2, subscription, stop)
         }));
     } else if policy.no_video {
         eprintln!("[agent] video disabled by --no-video");
