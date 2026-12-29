@@ -689,6 +689,19 @@ The initial `DeskOmega.exe` shell was a skeleton that did not actually wire the 
   - Direct loopback release-binary test with a saved unattended profile: grant ceiling `0x37`, initial live mask `0x07`; live control-pipe toggles changed the connected viewer's effective permissions `0x07 -> 0x17 -> 0x37 -> 0x31 -> 0x37 -> 0x27 -> 0x07 -> 0x01` with the same session remaining connected (`active_sessions=1`) and 7 `permission.updated` audit records.
 - Physical two-PC visual sharpness, cursor feel, mutual-control, drag/drop and live-toggle testing remains for user-side verification. Elevated installer/uninstaller execution still cannot be exercised from this non-admin session.
 
+### Slice 20 — automatic in-place upgrade over older installs (`v0.1.9`)
+
+- Running a newer setup executable now replaces any existing DeskOmega installation automatically without manual uninstall:
+  - `apps/setup` asks the running `DeskOmegaMainClass` GUI to close gracefully (waiting for the process to finish cleanup), then enumerates processes through Toolhelp32/QueryFullProcessImageNameW and terminates any remaining processes whose executable path is inside the installation directory. This covers lingering `agent.exe`, `viewer.exe`, helper, or hung GUI processes across sessions while excluding the currently running setup process.
+  - Existing `DeskOmegaSystemService` registration is stopped and deleted directly through Windows SCM APIs (OpenSCManagerW/OpenServiceW/ControlService/QueryServiceStatusEx/DeleteService) instead of depending on the old installed helper's behavior. Stop/delete waits for service removal, has a terminate fallback for a hung service process, and treats absent/marked-for-delete services as upgrade states rather than failures.
+  - After the service is removed, a second sweep terminates any remaining owned processes (including a lingering `system_service.exe`), then payload binaries are installed through temporary sibling files and `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` with retries, avoiding partial writes and file-lock failures. `DeskOmegaSetup.exe` is replaced atomically too; user-edited config templates and all saved data are preserved.
+  - Setup's success dialog and `docs/INSTALLATION.md` / `packaging/windows/README.md` text now describe automatic in-place upgrades.
+- Added unit tests in `apps/setup`: install-directory path scoping/case-insensitivity, atomic payload replacement with no leftover temp files, and discovery/termination of a process executable located in a fake install directory.
+- Validation on this host (Windows 10 build 19045):
+  - `cargo fmt --all -- --check` - exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings` - exit 0.
+  - `cargo test --workspace` - exit 0 (**242 passed / 0 failed** across all test binaries, including the 3 new setup tests).
+
 ### Slice 16 — reliable viewer startup via enlarged UDP buffers and multi-frame reassembly (`v0.1.5`, commit `4443dc3`)
 
 - **Root cause of slow/failed startup:** OS-level UDP socket buffers (default ~200KB on Windows) were too small for full-HD keyframe datagram bursts (~200-330KB at 12 Mbps). Fragments were dropped in the kernel socket queue while the viewer was still configuring its decoder, leaving `decoded=0` permanently. The agent logged frames being sent, but the viewer received zero datagrams. Earlier 84KB/77-fragment keyframes succeeded on localhost; larger keyframes at 12 Mbps exposed the loss.

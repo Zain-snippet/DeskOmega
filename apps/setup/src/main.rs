@@ -8,13 +8,17 @@ fn main() {
 #[cfg(windows)]
 mod windows_setup {
     use std::{
-        ffi::OsStr,
+        ffi::{OsStr, OsString},
         fs::{self, OpenOptions},
         io::Write,
-        os::windows::{ffi::OsStrExt, process::CommandExt},
+        mem,
+        os::windows::{
+            ffi::{OsStrExt, OsStringExt},
+            process::CommandExt,
+        },
         path::{Path, PathBuf},
         process::{Command, ExitStatus, Output, Stdio},
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     include!(concat!(env!("OUT_DIR"), "/payload.rs"));
@@ -25,12 +29,58 @@ mod windows_setup {
     const MB_ICONERROR: u32 = 0x10;
     const MB_ICONINFORMATION: u32 = 0x40;
     const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x4;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
     const WM_CLOSE: u32 = 0x0010;
+    const SERVICE_NAME: &str = "DeskOmegaSystemService";
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_STOP: u32 = 0x0020;
+    const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
+    const SERVICE_STOPPED: u32 = 0x0000_0001;
+    const SC_STATUS_PROCESS_INFO: i32 = 0;
+    const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+    const ERROR_SERVICE_MARKED_FOR_DELETE: u32 = 1072;
+    const DELETE_SERVICE_ACCESS: u32 = 0x0001_0000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct ServiceStatusProcess {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+        dw_process_id: u32,
+        dw_service_flags: u32,
+    }
 
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
         fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
         fn IsWindow(hwnd: isize) -> i32;
         fn PostMessageW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> i32;
     }
@@ -51,6 +101,41 @@ mod windows_setup {
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> isize;
+        fn QueryFullProcessImageNameW(
+            process: isize,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn TerminateProcess(process: isize, exit_code: u32) -> i32;
+        fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
+        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+        fn CloseHandle(object: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenSCManagerW(
+            machine_name: *const u16,
+            database_name: *const u16,
+            desired_access: u32,
+        ) -> isize;
+        fn OpenServiceW(sc_manager: isize, service_name: *const u16, desired_access: u32) -> isize;
+        fn ControlService(service: isize, control: u32, service_status: *mut u8) -> i32;
+        fn DeleteService(service: isize) -> i32;
+        fn QueryServiceStatusEx(
+            service: isize,
+            info_level: i32,
+            buffer: *mut u8,
+            buffer_size: u32,
+            bytes_needed: *mut u32,
+        ) -> i32;
+        fn CloseServiceHandle(service: isize) -> i32;
     }
 
     fn wide(value: &str) -> Vec<u16> {
@@ -292,7 +377,10 @@ mod windows_setup {
         let helper = dir.join("DeskOmegaSetup.exe");
         let exe =
             std::env::current_exe().map_err(|e| format!("Cannot locate setup executable: {e}"))?;
-        fs::copy(exe, &helper).map_err(|e| format!("Could not install maintenance helper: {e}"))?;
+        if normalized_path(&exe) != normalized_path(&helper) {
+            copy_replacing(&exe, &helper)
+                .map_err(|e| format!("Could not install maintenance helper: {e}"))?;
+        }
         let key = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\DeskOmega";
         let uninstall = format!("\"{}\" --uninstall", helper.display());
         let install = dir.to_string_lossy().into_owned();
@@ -322,6 +410,350 @@ mod windows_setup {
         Ok(())
     }
 
+    fn normalized_path(path: &Path) -> String {
+        let mut normalized = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        while normalized.len() > 3 && normalized.ends_with('\\') {
+            normalized.pop();
+        }
+        normalized
+    }
+
+    fn path_is_within_dir(path: &Path, dir: &Path) -> bool {
+        let dir = normalized_path(dir);
+        let path = normalized_path(path);
+        let prefix = if dir.ends_with('\\') {
+            dir
+        } else {
+            format!("{dir}\\")
+        };
+        path.starts_with(&prefix)
+    }
+
+    fn temp_sibling_path(target: &Path) -> Result<PathBuf, String> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| format!("Invalid file path: {}", target.display()))?;
+        let name = target
+            .file_name()
+            .ok_or_else(|| format!("Invalid file path: {}", target.display()))?;
+        Ok(parent.join(format!(
+            ".{}.deskomega-new-{}",
+            name.to_string_lossy(),
+            std::process::id()
+        )))
+    }
+
+    fn move_into_place(temp: &Path, target: &Path) -> Result<(), String> {
+        let temp_w: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let target_w: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let ok = unsafe {
+                MoveFileExW(
+                    temp_w.as_ptr(),
+                    target_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if Instant::now() >= deadline {
+                return Err(format!("Could not replace {}: {error}", target.display()));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    fn write_replacing(target: &Path, bytes: &[u8]) -> Result<(), String> {
+        let temp = temp_sibling_path(target)?;
+        if let Err(error) = fs::write(&temp, bytes) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("Cannot stage {}: {error}", target.display()));
+        }
+        if let Err(error) = move_into_place(&temp, target) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn copy_replacing(source: &Path, target: &Path) -> Result<(), String> {
+        let temp = temp_sibling_path(target)?;
+        if let Err(error) = fs::copy(source, &temp) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!(
+                "Cannot stage {} from {}: {error}",
+                target.display(),
+                source.display()
+            ));
+        }
+        if let Err(error) = move_into_place(&temp, target) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn process_is_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle == 0 {
+            return false;
+        }
+        let mut exit_code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe { CloseHandle(handle) };
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+
+    fn process_image_path(pid: u32) -> Option<PathBuf> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; 32768];
+        let mut size = buffer.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&buffer[..size as usize])))
+    }
+
+    fn terminate_process(pid: u32) -> bool {
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if handle == 0 {
+            return !process_is_alive(pid);
+        }
+        let _ = unsafe { TerminateProcess(handle, 1) };
+        let wait = unsafe { WaitForSingleObject(handle, 3000) };
+        let mut exit_code = 0u32;
+        let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe { CloseHandle(handle) };
+        wait == WAIT_OBJECT_0 || (queried != 0 && exit_code != STILL_ACTIVE)
+    }
+
+    fn owned_process_ids(install_dir: &Path, include_service: bool) -> Vec<u32> {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            log_event(&format!(
+                "CreateToolhelp32Snapshot failed (win32 error {})",
+                unsafe { GetLastError() }
+            ));
+            return Vec::new();
+        }
+        let current = std::process::id();
+        let mut ids = Vec::new();
+        let mut entry: ProcessEntry32W = unsafe { mem::zeroed() };
+        entry.dw_size = mem::size_of::<ProcessEntry32W>() as u32;
+        let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+        while more {
+            let pid = entry.th32_process_id;
+            if pid != 0 && pid != current {
+                if let Some(path) = process_image_path(pid) {
+                    let is_service = path.file_name().is_some_and(|name| {
+                        name.to_string_lossy()
+                            .eq_ignore_ascii_case("system_service.exe")
+                    });
+                    if path_is_within_dir(&path, install_dir) && (include_service || !is_service) {
+                        ids.push(pid);
+                    }
+                }
+            }
+            more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+        }
+        unsafe { CloseHandle(snapshot) };
+        ids
+    }
+
+    fn stop_existing_processes(install_dir: &Path, include_service: bool) -> Result<(), String> {
+        let class_name = wide("DeskOmegaMainClass");
+        let hwnd = unsafe { FindWindowW(class_name.as_ptr(), core::ptr::null()) };
+        let mut window_pid = 0u32;
+        if hwnd != 0 {
+            unsafe { GetWindowThreadProcessId(hwnd, &mut window_pid) };
+            if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
+                log_event(&format!(
+                    "could not request a graceful close of DeskOmega window pid={window_pid}"
+                ));
+            } else {
+                let graceful_deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < graceful_deadline {
+                    let window_gone = unsafe { IsWindow(hwnd) } == 0;
+                    let process_gone = window_pid == 0 || !process_is_alive(window_pid);
+                    if window_gone && process_gone {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut pids = owned_process_ids(install_dir, include_service);
+            if window_pid != 0
+                && window_pid != std::process::id()
+                && process_is_alive(window_pid)
+                && !pids.contains(&window_pid)
+            {
+                pids.push(window_pid);
+            }
+            if pids.is_empty() {
+                return Ok(());
+            }
+            for pid in pids {
+                log_event(&format!("stopping DeskOmega process pid={pid}"));
+                if !terminate_process(pid) {
+                    log_event(&format!("process pid={pid} is still stopping"));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(
+                    "Could not stop all running DeskOmega processes. Restart Windows and run setup again."
+                        .into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn remove_existing_service() -> Result<(), String> {
+        let scm =
+            unsafe { OpenSCManagerW(core::ptr::null(), core::ptr::null(), SC_MANAGER_CONNECT) };
+        if scm == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(format!(
+                "OpenSCManagerW failed while removing the existing DeskOmega service (win32 error {code}). Run setup as administrator."
+            ));
+        }
+        let name = wide(SERVICE_NAME);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut forced_stop_pid = 0u32;
+        let result = loop {
+            let service = unsafe {
+                OpenServiceW(
+                    scm,
+                    name.as_ptr(),
+                    SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE_SERVICE_ACCESS,
+                )
+            };
+            if service == 0 {
+                let code = unsafe { GetLastError() };
+                if code == ERROR_SERVICE_DOES_NOT_EXIST {
+                    break Ok(());
+                }
+                if code == ERROR_SERVICE_MARKED_FOR_DELETE && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(150));
+                    continue;
+                }
+                break Err(format!(
+                    "OpenServiceW({SERVICE_NAME}) failed (win32 error {code})"
+                ));
+            }
+
+            let mut status: ServiceStatusProcess = unsafe { mem::zeroed() };
+            let mut needed = 0u32;
+            let queried = unsafe {
+                QueryServiceStatusEx(
+                    service,
+                    SC_STATUS_PROCESS_INFO,
+                    &mut status as *mut ServiceStatusProcess as *mut u8,
+                    mem::size_of::<ServiceStatusProcess>() as u32,
+                    &mut needed,
+                )
+            };
+            if queried == 0 {
+                let code = unsafe { GetLastError() };
+                unsafe { CloseServiceHandle(service) };
+                break Err(format!(
+                    "QueryServiceStatusEx({SERVICE_NAME}) failed (win32 error {code})"
+                ));
+            }
+
+            if status.dw_current_state != SERVICE_STOPPED {
+                let mut raw_status = [0u8; 64];
+                let _ = unsafe {
+                    ControlService(service, SERVICE_CONTROL_STOP, raw_status.as_mut_ptr())
+                };
+                let stop_deadline = Instant::now() + Duration::from_secs(15);
+                let mut stopped = false;
+                while Instant::now() < stop_deadline {
+                    let mut current: ServiceStatusProcess = unsafe { mem::zeroed() };
+                    let mut current_needed = 0u32;
+                    let ok = unsafe {
+                        QueryServiceStatusEx(
+                            service,
+                            SC_STATUS_PROCESS_INFO,
+                            &mut current as *mut ServiceStatusProcess as *mut u8,
+                            mem::size_of::<ServiceStatusProcess>() as u32,
+                            &mut current_needed,
+                        )
+                    };
+                    if ok == 0 {
+                        if unsafe { GetLastError() } == ERROR_SERVICE_DOES_NOT_EXIST {
+                            stopped = true;
+                            break;
+                        }
+                    } else if current.dw_current_state == SERVICE_STOPPED {
+                        stopped = true;
+                        break;
+                    } else {
+                        status.dw_process_id = current.dw_process_id;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if !stopped && status.dw_process_id != 0 && forced_stop_pid != status.dw_process_id
+                {
+                    forced_stop_pid = status.dw_process_id;
+                    log_event(&format!(
+                        "existing service did not stop gracefully; terminating service process pid={forced_stop_pid}"
+                    ));
+                    let _ = terminate_process(forced_stop_pid);
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+
+            let deleted = unsafe { DeleteService(service) };
+            let delete_code = if deleted == 0 {
+                unsafe { GetLastError() }
+            } else {
+                0
+            };
+            unsafe { CloseServiceHandle(service) };
+            if deleted == 0
+                && delete_code != ERROR_SERVICE_MARKED_FOR_DELETE
+                && delete_code != ERROR_SERVICE_DOES_NOT_EXIST
+            {
+                break Err(format!(
+                    "DeleteService({SERVICE_NAME}) failed (win32 error {delete_code})"
+                ));
+            }
+            if Instant::now() >= deadline {
+                break Err(format!(
+                    "{SERVICE_NAME} is still pending removal after 30 seconds; restart Windows and run setup again."
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        };
+        unsafe { CloseServiceHandle(scm) };
+        result
+    }
+
     fn payload_valid() -> Result<(), String> {
         for required in [
             "deskomega.exe",
@@ -339,50 +771,22 @@ mod windows_setup {
         Ok(())
     }
 
-    fn stop_running_app() -> Result<(), String> {
-        let class_name = wide("DeskOmegaMainClass");
-        let hwnd = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
-        if hwnd == 0 {
-            return Ok(());
-        }
-        if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
-            return Err(
-                "Could not close the running DeskOmega window. Close it and retry setup.".into(),
-            );
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while unsafe { IsWindow(hwnd) } != 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if unsafe { IsWindow(hwnd) } != 0 {
-            return Err("DeskOmega is still running. Close it and retry setup.".into());
-        }
-        Ok(())
-    }
-
     fn install() -> Result<(), String> {
         payload_valid()?;
         let dir = install_dir()?;
-        stop_running_app()?;
 
-        // Repair upgrades cleanly. Some machines have an old or partially
-        // configured DeskOmega service that cannot be updated in place with
-        // ChangeServiceConfig2W (SCM access denied). Stop and fully remove the
-        // owned service before copying the new payload and performing a fresh
-        // install. Per-user profiles and shared machine data are preserved.
-        let old_service = dir.join("system_service.exe");
-        if old_service.is_file() {
-            let old_service = old_service
-                .to_str()
-                .ok_or("Invalid service executable path")?;
-            let _ = run_hidden(old_service, &[OsStr::new("--stop")]);
-            let uninstall_result = run_hidden(old_service, &[OsStr::new("--uninstall")]);
-            if let Err(error) = uninstall_result {
-                return Err(format!(
-                    "Could not remove the existing DeskOmega system service cleanly: {error}. Close DeskOmega, reboot, and retry setup."
-                ));
-            }
-        }
+        // Installing a newer build replaces any older installation in place.
+        // First ask the running GUI to close cleanly (which also stops its
+        // child agent/viewer processes), then terminate any remaining owned
+        // processes under the install directory before touching files.
+        stop_existing_processes(&dir, false)?;
+
+        // Remove any existing DeskOmega service directly through the SCM, so
+        // upgrades do not depend on the old version's helper behavior, then
+        // sweep again for processes that the service may have left behind.
+        remove_existing_service()?;
+        stop_existing_processes(&dir, true)?;
+
         let data = data_dir()?;
         fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
         let config = data.join("config");
@@ -403,8 +807,7 @@ mod windows_setup {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
             }
-            fs::write(&target, bytes)
-                .map_err(|e| format!("Cannot install {}: {e}", target.display()))?;
+            write_replacing(&target, bytes)?;
         }
 
         // The ACL on the machine-wide data (including profiles/logs) excludes
@@ -630,12 +1033,106 @@ mod windows_setup {
             }
             Ok(()) => {
                 log_event("install complete");
-                message("DeskOmega is installed and ready. Use the Start Menu shortcut to open the app. You can both share this PC and connect to another PC from the same installation.", false);
+                message("DeskOmega is installed or updated and ready. Older DeskOmega files and service were replaced automatically; your saved settings were preserved. Use the Start Menu shortcut to open the app. You can both share this PC and connect to another PC from the same installation.", false);
             }
             Err(error) => {
                 log_event(&format!("FAILED: {error}"));
                 message(&error_message(&error), true);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn test_dir(label: &str) -> PathBuf {
+            let dir = std::env::temp_dir()
+                .join(format!("deskomega-setup-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn path_matching_is_install_scoped_and_case_insensitive() {
+            let dir = Path::new(r"C:\Program Files\DeskOmega");
+            assert!(path_is_within_dir(
+                Path::new(r"c:\program files\deskomega\agent.exe"),
+                dir
+            ));
+            assert!(!path_is_within_dir(
+                Path::new(r"C:\Program Files\DeskOmega-old\agent.exe"),
+                dir
+            ));
+            assert!(!path_is_within_dir(
+                Path::new(r"C:\Program Files\Other\deskomega.exe"),
+                dir
+            ));
+            assert!(path_is_within_dir(
+                Path::new(r"C:\Program Files\DeskOmega\sub\agent.exe"),
+                dir
+            ));
+        }
+
+        #[test]
+        fn write_replacing_overwrites_target_without_leaving_temp_files() {
+            let dir = test_dir("replace");
+            let target = dir.join("agent.exe");
+            fs::write(&target, b"old").unwrap();
+            write_replacing(&target, b"new payload").unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"new payload");
+            let names: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, vec!["agent.exe".to_string()]);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn owned_process_scan_finds_and_terminates_process_in_install_dir() {
+            let dir = test_dir("process");
+            let system_root =
+                std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+            let source = PathBuf::from(system_root).join(r"System32\ping.exe");
+            if !source.is_file() {
+                fs::remove_dir_all(&dir).unwrap();
+                return;
+            }
+            let copied = dir.join("ping.exe");
+            fs::copy(&source, &copied).unwrap();
+            let mut child = Command::new(&copied)
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut matched = false;
+            while Instant::now() < deadline {
+                if owned_process_ids(&dir, true).contains(&pid) {
+                    matched = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !matched {
+                let _ = child.kill();
+            }
+            let terminated = matched && terminate_process(pid);
+            let _ = child.wait();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !owned_process_ids(&dir, true).is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let cleaned = owned_process_ids(&dir, true).is_empty();
+            let _ = fs::remove_dir_all(&dir);
+            assert!(matched, "process not matched by install directory scan");
+            assert!(terminated, "owned process was not terminated");
+            assert!(cleaned, "terminated process still present");
         }
     }
 }

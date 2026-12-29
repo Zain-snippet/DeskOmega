@@ -10,14 +10,14 @@ DeskOmega remains an experimental prototype. Review the [README](../README.md) a
 2. Optionally verify the SHA-256 digest in PowerShell:
 
    ```powershell
-   $installer = (Resolve-Path '.\DeskOmega-Setup-0.1.4.exe').Path
+   $installer = (Resolve-Path '.\DeskOmega-Setup-0.1.9.exe').Path
    $expected = ((Get-Content -Raw "$installer.sha256").Trim() -split '\s+')[0].ToLowerInvariant()
    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
    if ($actual -ne $expected) { throw 'SHA-256 mismatch; do not run this installer.' }
    ```
 
-   Replace `0.1.4` with the downloaded version. A sidecar is an integrity check, not a publisher signature.
-3. Double-click the setup executable and approve the Windows administrator prompt. Setup installs the app and service, adds the host firewall rule, creates a Start Menu shortcut, and opens DeskOmega. No archive extraction or separate downloads are needed.
+   Replace `0.1.9` with the downloaded version. A sidecar is an integrity check, not a publisher signature.
+3. Double-click the setup executable and approve the Windows administrator prompt. Setup installs or upgrades in place: if an older DeskOmega is already installed (even if it is still running), setup closes or terminates the old app processes, removes and recreates the DeskOmega service, replaces all application files, adds the host firewall rule, refreshes the Start Menu shortcut/uninstall entry, and opens DeskOmega. No manual uninstall, archive extraction, or separate downloads are needed.
 
 The native setup is self-contained. For developer/package validation only, `DeskOmega-Setup-<version>.exe --extract-only [destination]` validates and extracts the embedded payload under the current user's temporary directory (or the optional destination) without installing anything.
 
@@ -34,7 +34,7 @@ The Windows service is for machine-level registration/control coordination; it d
 
 ## Upgrade and uninstall
 
-Run a newer setup executable and approve elevation to upgrade. Existing reference templates and per-user settings are preserved. Close DeskOmega before upgrading if setup reports that an application file is in use.
+Run a newer setup executable and approve elevation to upgrade. Older DeskOmega versions are replaced automatically; you do not need to uninstall first. Setup closes the running app gracefully, terminates any remaining DeskOmega processes from the install folder, stops/removes the existing service through Windows SCM, atomically replaces the binaries, and recreates the service, firewall rule, shortcut, and uninstall entry. Existing reference templates, saved PCs, per-user settings, and shared machine data are preserved.
 
 To uninstall, open **Settings → Apps → Installed apps → DeskOmega → Uninstall**. The uninstaller stops and removes the service and firewall rule, removes the application files and Start Menu shortcut, and preserves per-user identity/settings and machine service data/logs. Per-user session profiles and certificates are invalidated when DeskOmega exits cleanly; do not delete data manually unless you have backed up anything you need.
 
