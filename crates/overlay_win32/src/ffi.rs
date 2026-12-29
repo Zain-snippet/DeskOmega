@@ -53,6 +53,7 @@ pub const CS_HREDRAW: u32 = 0x0002;
 
 // Button styles for the in-session feature bar.
 pub const BS_AUTOCHECKBOX: u32 = 0x0003;
+pub const BS_FLAT: u32 = 0x0000_8000;
 
 /// Standard arrow cursor resource id (`MakeIntResource(32512)`).
 pub const IDC_ARROW: *const u16 = 32512usize as *const u16;
@@ -66,6 +67,7 @@ pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_NCHITTEST: u32 = 0x0084;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
@@ -82,6 +84,7 @@ pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_HOTKEY: u32 = 0x0312;
 pub const WM_DROPFILES: u32 = 0x0233;
 pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_CTLCOLORBTN: u32 = 0x0135;
 pub const WM_APP: u32 = 0x8000;
 
 // GDI / DIB constants
@@ -191,7 +194,21 @@ pub const PM_REMOVE: u32 = 0x0001;
 // SetWindowPos
 pub const SWP_NOSIZE: u32 = 0x0001;
 pub const SWP_NOMOVE: u32 = 0x0002;
+pub const SWP_NOZORDER: u32 = 0x0004;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
+
+// Hit-test codes
+pub const HTCAPTION: u32 = 2;
+pub const HTCLIENT: u32 = 1;
+
+// SetWindowPos flags
+pub const SWP_SHOWWINDOW: u32 = 0x0040;
+
+// GDI constants
+pub const TRANSPARENT: i32 = 1;
+pub const DT_CENTER: u32 = 0x0000_0001;
+pub const DT_VCENTER: u32 = 0x0000_0004;
+pub const DT_SINGLELINE: u32 = 0x0000_0020;
 
 // Hotkey modifiers
 pub const MOD_ALT: u32 = 0x0001;
@@ -365,6 +382,15 @@ extern "system" {
         lp_timer_func: Option<unsafe extern "system" fn(Hwnd, u32, usize, u32)>,
     ) -> usize;
     pub fn KillTimer(hwnd: *mut c_void, u_id_event: usize) -> i32;
+    pub fn SetCapture(hwnd: *mut c_void) -> *mut c_void;
+    pub fn ReleaseCapture() -> i32;
+    pub fn DrawTextW(
+        hdc: *mut c_void,
+        lpch_text: *const u16,
+        cch_text: i32,
+        lprc: *const WinRect,
+        fu_format: u32,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -404,6 +430,20 @@ extern "system" {
         usage: u32,
         rop: u32,
     ) -> i32;
+    pub fn CreateSolidBrush(cr_color: u32) -> Hbrush;
+    pub fn Ellipse(hdc: Hdc, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    pub fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+    pub fn SetTextColor(hdc: Hdc, cr_color: u32) -> u32;
+    pub fn SetBkColor(hdc: Hdc, cr_color: u32) -> u32;
+    pub fn CreateRoundRectRgn(
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        cx_ellipse: i32,
+        cy_ellipse: i32,
+    ) -> Hbrush;
+    pub fn SetWindowRgn(hwnd: *mut c_void, rgn: Hbrush, redraw: i32) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -422,4 +462,36 @@ extern "system" {
 #[link(name = "ntdll")]
 extern "system" {
     pub fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    /// Extends the window frame into the client area (margins of -1 = entire client area).
+    pub fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, margins: *const WinRect) -> i32;
+    /// Sets a window attribute (e.g., DWMWA_USE_IMMERSIVE_DARK_MODE).
+    pub fn DwmSetWindowAttribute(
+        hwnd: *mut c_void,
+        dw_attribute: u32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
+    /// Enables/disables blur-behind (Aero Glass) for a window.
+    pub fn DwmEnableBlurBehindWindow(hwnd: *mut c_void, p_blur_behind: *const c_void) -> i32;
+}
+
+/// DWM window attribute: use immersive dark mode.
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 19;
+/// DWM window attribute: mica effect (Windows 11).
+pub const DWMWA_MICA_EFFECT: u32 = 1029;
+
+/// Flags for DwmEnableBlurBehindWindow.
+pub const DWM_BB_ENABLE: u32 = 0x00000001;
+pub const DWM_BB_BLURREGION: u32 = 0x00000002;
+
+#[repr(C)]
+pub struct DWM_BLURBEHIND {
+    pub dw_flags: u32,
+    pub f_enable: i32,
+    pub h_region_blur: *mut c_void,
+    pub f_transition_on_maximized: i32,
 }

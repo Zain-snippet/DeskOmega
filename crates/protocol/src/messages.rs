@@ -102,6 +102,8 @@ impl Permissions {
     pub const ADMIN: u16 = 1 << 7;
     /// Independent chat capability (never implied by clipboard/view/etc.).
     pub const CHAT: u16 = 1 << 8;
+    /// Microphone capture (viewer mic -> agent playback).
+    pub const MIC: u16 = 1 << 9;
     /// Mask of all defined capability bits.
     pub const KNOWN_BITS: u16 = Self::CHAT
         | Self::ADMIN
@@ -109,6 +111,7 @@ impl Permissions {
         | Self::FILE_TRANSFER
         | Self::CLIPBOARD
         | Self::AUDIO
+        | Self::MIC
         | Self::MOUSE_INPUT
         | Self::KEYBOARD_INPUT
         | Self::SCREEN_VIEW;

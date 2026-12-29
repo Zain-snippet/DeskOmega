@@ -301,7 +301,7 @@ async fn run_receive_worker(
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
         tokio::select! {
             _ = ticker.tick() => {
-                if let Err(e) = grant.require(unix_ms(), epoch, Capability::Audio) {
+                if let Err(e) = grant.require(unix_ms(), epoch, Capability::Mic) {
                     let reason = e.to_string();
                     audit.record(
                         "audio.permission_revoked",
@@ -319,7 +319,7 @@ async fn run_receive_worker(
                     Ok(b) => b,
                     Err(_) => break,
                 };
-                if let Err(e) = grant.require(unix_ms(), epoch, Capability::Audio) {
+                if let Err(e) = grant.require(unix_ms(), epoch, Capability::Mic) {
                     rejected += 1;
                     let reason = e.to_string();
                     audit.record(

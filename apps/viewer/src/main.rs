@@ -62,10 +62,23 @@ const TIMER_TIMEOUT_ID: usize = 1;
 const WM_APP_FEATURE_CAPS: u32 = WM_APP + 3;
 const FEATURE_CLIPBOARD_CHECKBOX_ID: u32 = 10;
 const FEATURE_FILES_CHECKBOX_ID: u32 = 11;
+const FEATURE_AUDIO_CHECKBOX_ID: u32 = 12;
+const FEATURE_MIC_CHECKBOX_ID: u32 = 13;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
 const BN_CLICKED: u16 = 0;
 const MAX_DROP_FILES: usize = 64;
+
+/// IDs for the floating toggle icon and its pill buttons.
+const FLOAT_ICON_ID: u32 = 100;
+const FLOAT_PILL_CLIPBOARD_ID: u32 = 101;
+const FLOAT_PILL_FILES_ID: u32 = 102;
+const FLOAT_PILL_AUDIO_ID: u32 = 103;
+const FLOAT_PILL_MIC_ID: u32 = 104;
+
+/// Opacity for the floating toggle icon (75 %).
+const FLOAT_ICON_ALPHA: u8 = 191;
+
 static FEATURE_ALLOWED: AtomicU16 = AtomicU16::new(0);
 static FEATURE_ACTIVE: AtomicU16 = AtomicU16::new(0);
 /// Viewer-local checkbox preference (survives a temporary host permission
@@ -73,6 +86,39 @@ static FEATURE_ACTIVE: AtomicU16 = AtomicU16::new(0);
 static FEATURE_DESIRED: AtomicU16 = AtomicU16::new(0);
 static CLIPBOARD_FEATURE_HWND: AtomicIsize = AtomicIsize::new(0);
 static FILE_FEATURE_HWND: AtomicIsize = AtomicIsize::new(0);
+/// HWND of the draggable floating icon window (0 until created).
+static FLOAT_ICON_HWND: AtomicIsize = AtomicIsize::new(0);
+/// HWNDs of the four pill-shaped toggle buttons (0 until created).
+static FLOAT_PILL_CLIPBOARD_HWND: AtomicIsize = AtomicIsize::new(0);
+static FLOAT_PILL_FILES_HWND: AtomicIsize = AtomicIsize::new(0);
+static FLOAT_PILL_AUDIO_HWND: AtomicIsize = AtomicIsize::new(0);
+static FLOAT_PILL_MIC_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Whether the pill buttons are currently expanded (visible).
+static FLOAT_PILLS_EXPANDED: AtomicBool = AtomicBool::new(false);
+/// Last known cursor position for drag tracking (packed x|y screen coords).
+static FLOAT_DRAG_LAST: AtomicU64 = AtomicU64::new(0);
+/// Offset of the click point from the icon's top-left corner (packed x|y).
+static FLOAT_DRAG_OFFSET: AtomicU64 = AtomicU64::new(0);
+/// Lazily-created audio playout (set when Audio toggle is turned ON).
+static AUDIO_PLAYOUT: OnceLock<Mutex<Option<audio::AudioPlayout>>> = OnceLock::new();
+/// Lazily-created audio player (set when Audio toggle is turned ON).
+static AUDIO_PLAYER: OnceLock<Mutex<Option<audio::AudioPlayer>>> = OnceLock::new();
+/// Stop flag for the mic worker (set when Mic toggle is turned ON).
+static MIC_STOP: OnceLock<AtomicBool> = OnceLock::new();
+/// Mic worker guard (set when Mic toggle is turned ON).
+static MIC_GUARD: OnceLock<Mutex<Option<MicGuard>>> = OnceLock::new();
+/// Stored QUIC connection for lazy mic/audio startup.
+static AUDIO_CONN: OnceLock<Mutex<Option<quinn::Connection>>> = OnceLock::new();
+/// Stored session epoch for lazy mic/audio startup.
+static AUDIO_EPOCH: OnceLock<AtomicU64> = OnceLock::new();
+/// Stored session grant for lazy mic/audio startup.
+static AUDIO_GRANT: OnceLock<Mutex<Option<SessionGrant>>> = OnceLock::new();
+/// Current icon top-left corner (packed x|y screen coordinates).
+static FLOAT_ICON_POS: AtomicU64 = AtomicU64::new(0);
+/// Whether the icon is currently being dragged.
+static FLOAT_ICON_DRAGGING: AtomicBool = AtomicBool::new(false);
+/// Icon size in pixels.
+const FLOAT_ICON_SIZE: i32 = 40;
 static FILE_SEND_TX: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<PathBuf>>>> =
     OnceLock::new();
 
@@ -312,14 +358,24 @@ fn update_feature_controls(hwnd: Hwnd, permissions: u16) {
     let desired = FEATURE_DESIRED.load(Ordering::SeqCst);
     let clipboard_allowed = permissions & Permissions::CLIPBOARD != 0;
     let files_allowed = permissions & Permissions::FILE_TRANSFER != 0;
+    let audio_allowed = permissions & Permissions::AUDIO != 0;
+    let mic_allowed = permissions & Permissions::MIC != 0;
     let clipboard_active = clipboard_allowed && desired & Permissions::CLIPBOARD != 0;
     let files_active = files_allowed && desired & Permissions::FILE_TRANSFER != 0;
+    let audio_active = audio_allowed && desired & Permissions::AUDIO != 0;
+    let mic_active = mic_allowed && desired & Permissions::MIC != 0;
     let mut active = 0u16;
     if clipboard_active {
         active |= Permissions::CLIPBOARD;
     }
     if files_active {
         active |= Permissions::FILE_TRANSFER;
+    }
+    if audio_active {
+        active |= Permissions::AUDIO;
+    }
+    if mic_active {
+        active |= Permissions::MIC;
     }
     FEATURE_ACTIVE.store(active, Ordering::SeqCst);
     unsafe {
@@ -343,14 +399,65 @@ fn update_feature_controls(hwnd: Hwnd, permissions: u16) {
                 0,
             );
         }
+        // Update floating pill buttons (if created).
+        let pill_clip = FLOAT_PILL_CLIPBOARD_HWND.load(Ordering::SeqCst);
+        let pill_files = FLOAT_PILL_FILES_HWND.load(Ordering::SeqCst);
+        let pill_audio = FLOAT_PILL_AUDIO_HWND.load(Ordering::SeqCst);
+        let pill_mic = FLOAT_PILL_MIC_HWND.load(Ordering::SeqCst);
+        if pill_clip != 0 {
+            EnableWindow(pill_clip as *mut c_void, i32::from(clipboard_allowed));
+            SendMessageW(
+                pill_clip as *mut c_void,
+                BM_SETCHECK,
+                usize::from(clipboard_active),
+                0,
+            );
+        }
+        if pill_files != 0 {
+            EnableWindow(pill_files as *mut c_void, i32::from(files_allowed));
+            SendMessageW(
+                pill_files as *mut c_void,
+                BM_SETCHECK,
+                usize::from(files_active),
+                0,
+            );
+        }
+        if pill_audio != 0 {
+            EnableWindow(pill_audio as *mut c_void, i32::from(audio_allowed));
+            SendMessageW(
+                pill_audio as *mut c_void,
+                BM_SETCHECK,
+                usize::from(audio_active),
+                0,
+            );
+        }
+        if pill_mic != 0 {
+            EnableWindow(pill_mic as *mut c_void, i32::from(mic_allowed));
+            SendMessageW(
+                pill_mic as *mut c_void,
+                BM_SETCHECK,
+                usize::from(mic_active),
+                0,
+            );
+        }
         let _ = hwnd;
     }
 }
 
 fn handle_feature_toggle(hwnd: Hwnd, command_id: u32, control: Hwnd) {
-    let (bit, permission) = match command_id {
-        FEATURE_CLIPBOARD_CHECKBOX_ID => (Permissions::CLIPBOARD, Permissions::CLIPBOARD),
-        FEATURE_FILES_CHECKBOX_ID => (Permissions::FILE_TRANSFER, Permissions::FILE_TRANSFER),
+    let (bit, permission, label) = match command_id {
+        FEATURE_CLIPBOARD_CHECKBOX_ID | FLOAT_PILL_CLIPBOARD_ID => {
+            (Permissions::CLIPBOARD, Permissions::CLIPBOARD, "clipboard")
+        }
+        FEATURE_FILES_CHECKBOX_ID | FLOAT_PILL_FILES_ID => (
+            Permissions::FILE_TRANSFER,
+            Permissions::FILE_TRANSFER,
+            "file transfer",
+        ),
+        FEATURE_AUDIO_CHECKBOX_ID | FLOAT_PILL_AUDIO_ID => {
+            (Permissions::AUDIO, Permissions::AUDIO, "audio")
+        }
+        FEATURE_MIC_CHECKBOX_ID | FLOAT_PILL_MIC_ID => (Permissions::MIC, Permissions::MIC, "mic"),
         _ => return,
     };
     let checked = unsafe { SendMessageW(control as *mut c_void, BM_GETCHECK, 0, 0) != 0 };
@@ -365,17 +472,200 @@ fn handle_feature_toggle(hwnd: Hwnd, command_id: u32, control: Hwnd) {
     }
     set_feature_enabled(bit, checked);
     eprintln!(
-        "[viewer] session feature {} {}",
-        if bit == Permissions::CLIPBOARD {
-            "clipboard"
-        } else {
-            "file transfer"
-        },
+        "[viewer] session feature {label} {}",
         if checked { "enabled" } else { "disabled" }
     );
+
+    // Lazily start/stop audio playback when the Audio toggle changes.
+    if bit == Permissions::AUDIO {
+        if checked {
+            start_audio_playback();
+        } else {
+            stop_audio_playback();
+        }
+    }
+
+    // Lazily start/stop mic capture when the Mic toggle changes.
+    if bit == Permissions::MIC {
+        if checked {
+            start_mic_capture();
+        } else {
+            stop_mic_capture();
+        }
+    }
+
     unsafe {
         InvalidateRect(hwnd as *mut c_void, core::ptr::null(), 0);
     }
+}
+
+/// Lazily create audio playout + player when the Audio toggle is turned ON.
+fn start_audio_playback() {
+    let audio_granted = AUDIO_GRANT
+        .get()
+        .and_then(|g| g.lock().ok())
+        .map(|g| {
+            g.as_ref()
+                .map(|g| {
+                    g.require(
+                        unix_ms(),
+                        AUDIO_EPOCH
+                            .get()
+                            .map(|e| e.load(Ordering::SeqCst))
+                            .unwrap_or(0),
+                        Capability::Audio,
+                    )
+                    .is_ok()
+                })
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if !audio_granted {
+        eprintln!("[viewer] audio playback: host grant does not permit Audio");
+        return;
+    }
+    if AUDIO_PLAYOUT.get().is_some() && AUDIO_PLAYER.get().is_some() {
+        return; // already running
+    }
+    let playout = match audio::AudioPlayout::new(8) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[viewer] audio playout unavailable: {e}");
+            return;
+        }
+    };
+    let player = match audio::AudioPlayer::start() {
+        Ok(p) => {
+            eprintln!(
+                "[viewer] audio playback started: device_rate={}Hz channels={}",
+                p.device_rate(),
+                p.device_channels()
+            );
+            p
+        }
+        Err(e) => {
+            eprintln!("[viewer] audio playback unavailable: {e}");
+            return;
+        }
+    };
+    let _ = AUDIO_PLAYOUT.set(Mutex::new(Some(playout)));
+    let _ = AUDIO_PLAYER.set(Mutex::new(Some(player)));
+    set_feature_enabled(Permissions::AUDIO, true);
+    eprintln!("[viewer] audio playback enabled");
+}
+
+/// Stop audio playback and release resources when the Audio toggle is turned OFF.
+fn stop_audio_playback() {
+    if let Some(playout_lock) = AUDIO_PLAYOUT.get() {
+        if let Ok(mut playout) = playout_lock.lock() {
+            *playout = None;
+        }
+    }
+    if let Some(player_lock) = AUDIO_PLAYER.get() {
+        if let Ok(mut player) = player_lock.lock() {
+            if let Some(p) = player.take() {
+                p.stop();
+            }
+        }
+    }
+    set_feature_enabled(Permissions::AUDIO, false);
+    eprintln!("[viewer] audio playback disabled");
+}
+
+/// Returns true if an audio playout has been lazily created (Audio toggle ON).
+fn audio_has_playout_static() -> bool {
+    AUDIO_PLAYOUT
+        .get()
+        .and_then(|p| p.lock().ok())
+        .map(|p| p.is_some())
+        .unwrap_or(false)
+}
+
+/// Lazily spawn mic capture worker when the Mic toggle is turned ON.
+fn start_mic_capture() {
+    let audio_granted = AUDIO_GRANT
+        .get()
+        .and_then(|g| g.lock().ok())
+        .map(|g| {
+            g.as_ref()
+                .map(|g| {
+                    g.require(
+                        unix_ms(),
+                        AUDIO_EPOCH
+                            .get()
+                            .map(|e| e.load(Ordering::SeqCst))
+                            .unwrap_or(0),
+                        Capability::Audio,
+                    )
+                    .is_ok()
+                })
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if !audio_granted {
+        eprintln!("[viewer] mic capture: host grant does not permit Audio");
+        return;
+    }
+    if MIC_GUARD.get().is_some() {
+        return; // already running
+    }
+    let conn = match AUDIO_CONN
+        .get()
+        .and_then(|c| c.lock().ok().and_then(|c| c.as_ref().cloned()))
+    {
+        Some(c) => c,
+        None => {
+            eprintln!("[viewer] mic capture: no connection available");
+            return;
+        }
+    };
+    let epoch = AUDIO_EPOCH
+        .get()
+        .map(|e| e.load(Ordering::SeqCst))
+        .unwrap_or(0);
+    let grant = match AUDIO_GRANT
+        .get()
+        .and_then(|g| g.lock().ok().and_then(|g| g.as_ref().cloned()))
+    {
+        Some(g) => g,
+        None => {
+            eprintln!("[viewer] mic capture: no grant available");
+            return;
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let mic_stop = stop.clone();
+    let mic_grant = grant.clone();
+    match std::thread::Builder::new()
+        .name("viewer-audio-mic".into())
+        .spawn(move || run_viewer_mic_worker(conn, epoch, mic_grant, mic_stop))
+    {
+        Ok(handle) => {
+            let guard = MicGuard {
+                stop,
+                handle: Some(handle),
+            };
+            let _ = MIC_GUARD.set(Mutex::new(Some(guard)));
+            set_feature_enabled(Permissions::MIC, true);
+            eprintln!("[viewer] mic capture enabled");
+        }
+        Err(e) => {
+            eprintln!("[viewer] mic worker failed to start: {e}");
+        }
+    }
+}
+
+/// Stop mic capture when the Mic toggle is turned OFF.
+fn stop_mic_capture() {
+    if let Some(guard_lock) = MIC_GUARD.get() {
+        if let Ok(mut guard) = guard_lock.lock() {
+            if let Some(g) = guard.take() {
+                drop(g); // MicGuard::Drop sets stop flag and joins thread
+            }
+        }
+    }
+    set_feature_enabled(Permissions::MIC, false);
+    eprintln!("[viewer] mic capture disabled");
 }
 
 fn create_feature_checkbox(hwnd: Hwnd, x: i32, label: &str, id: u32) -> Hwnd {
@@ -397,6 +687,247 @@ fn create_feature_checkbox(hwnd: Hwnd, x: i32, label: &str, id: u32) -> Hwnd {
         )
     };
     handle as Hwnd
+}
+
+/// Position the draggable floating toggle icon near the top-right of the
+/// viewer window and record its location for hit-testing and drag.
+fn create_float_icon(hwnd: Hwnd) {
+    let icon_w = FLOAT_ICON_SIZE;
+    let _icon_h = FLOAT_ICON_SIZE;
+    let mut rc = WinRect::zeroed();
+    unsafe { GetWindowRect(hwnd as *mut c_void, &mut rc) };
+    let x = rc.right.saturating_sub(icon_w + 20);
+    let y = rc.top + 20;
+    let packed = ((x as u64) << 32) | (y as u64 & 0xFFFF_FFFF);
+    FLOAT_ICON_POS.store(packed, Ordering::SeqCst);
+    FLOAT_ICON_HWND.store(hwnd as isize, Ordering::SeqCst);
+}
+
+/// Paint the floating toggle icon (a circled "D") at its current position.
+fn paint_float_icon(hdc: Hdc, icon_x: i32, icon_y: i32, _expanded: bool) {
+    let size = FLOAT_ICON_SIZE;
+    let rect = WinRect {
+        left: icon_x,
+        top: icon_y,
+        right: icon_x + size,
+        bottom: icon_y + size,
+    };
+    // Filled circle background — modern frosted dark blue.
+    let brush = unsafe { CreateSolidBrush(0x2A_2A_3A) }; // dark slate blue
+    if !brush.is_null() {
+        let _ = unsafe { SelectObject(hdc as *mut c_void, brush as *mut c_void) };
+        let _ = unsafe {
+            Ellipse(
+                hdc as *mut c_void,
+                icon_x,
+                icon_y,
+                icon_x + size,
+                icon_y + size,
+            )
+        };
+        let _ = unsafe { DeleteObject(brush as *mut c_void) };
+    }
+    // Inner accent ring for depth.
+    let ring_brush = unsafe { CreateSolidBrush(0x00_78_D4) }; // Windows blue accent
+    if !ring_brush.is_null() {
+        let _ = unsafe { SelectObject(hdc as *mut c_void, ring_brush as *mut c_void) };
+        let inset = size / 6;
+        let _ = unsafe {
+            Ellipse(
+                hdc as *mut c_void,
+                icon_x + inset,
+                icon_y + inset,
+                icon_x + size - inset,
+                icon_y + size - inset,
+            )
+        };
+        let _ = unsafe { DeleteObject(ring_brush as *mut c_void) };
+    }
+    // White "D" glyph.
+    let text = "D";
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let _ = unsafe { SetBkMode(hdc as *mut c_void, TRANSPARENT) };
+    let _ = unsafe { SetTextColor(hdc as *mut c_void, 0xFF_FF_FF) };
+    let _ = unsafe {
+        DrawTextW(
+            hdc as *mut c_void,
+            wide.as_ptr(),
+            1,
+            &rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        )
+    };
+}
+
+/// Test whether screen coordinates (sx, sy) fall inside the floating icon.
+fn float_icon_hit(icon_x: i32, icon_y: i32, sx: i32, sy: i32) -> bool {
+    sx >= icon_x && sx < icon_x + FLOAT_ICON_SIZE && sy >= icon_y && sy < icon_y + FLOAT_ICON_SIZE
+}
+
+/// Create one pill-shaped toggle button next to the floating icon.
+fn create_float_pill(hwnd: Hwnd, x: i32, y: i32, label: &str, id: u32, checked: bool) -> Hwnd {
+    let pill_w = 120i32;
+    let pill_h = 28i32;
+    let text = label.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    // WS_EX_TRANSPARENT lets the DWM glass background show through; BS_FLAT
+    // gives a modern flat look instead of the dated Win32 button chrome.
+    let handle = unsafe {
+        CreateWindowExW(
+            WS_EX_TRANSPARENT as u32,
+            "BUTTON\0".encode_utf16().collect::<Vec<_>>().as_ptr(),
+            text.as_ptr(),
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | BS_FLAT,
+            x,
+            y,
+            pill_w,
+            pill_h,
+            hwnd as *mut c_void,
+            id as *mut c_void,
+            GetModuleHandleW(core::ptr::null()),
+            core::ptr::null_mut(),
+        )
+    };
+    if !handle.is_null() {
+        // Rounded pill shape via window region.
+        let rgn = unsafe { CreateRoundRectRgn(0, 0, pill_w, pill_h, pill_h, pill_h) };
+        if !rgn.is_null() {
+            let _ = unsafe { SetWindowRgn(handle as *mut c_void, rgn as *mut c_void, 1) };
+            let _ = unsafe { DeleteObject(rgn as *mut c_void) };
+        }
+        if checked {
+            unsafe {
+                SendMessageW(handle as *mut c_void, BM_SETCHECK, 1, 0);
+            }
+        }
+    }
+    handle as Hwnd
+}
+
+/// Expand or collapse the four pill-shaped toggle buttons around the icon.
+fn toggle_float_pills(_hwnd: Hwnd, expand: bool) {
+    let was = FLOAT_PILLS_EXPANDED.swap(expand, Ordering::SeqCst);
+    if was == expand {
+        return;
+    }
+    let icon_hwnd = FLOAT_ICON_HWND.load(Ordering::SeqCst);
+    if icon_hwnd == 0 {
+        return;
+    }
+    let mut rc = WinRect::zeroed();
+    unsafe { GetWindowRect(icon_hwnd as *mut c_void, &mut rc) };
+    let icon_x = rc.left;
+    let icon_y = rc.top;
+    let _icon_w = (rc.right - rc.left).max(1);
+    let pill_w = 120i32;
+    let pill_h = 28i32;
+    let gap = 8i32;
+
+    let positions = [
+        (
+            FLOAT_PILL_CLIPBOARD_HWND.load(Ordering::SeqCst),
+            FLOAT_PILL_CLIPBOARD_ID,
+        ),
+        (
+            FLOAT_PILL_FILES_HWND.load(Ordering::SeqCst),
+            FLOAT_PILL_FILES_ID,
+        ),
+        (
+            FLOAT_PILL_AUDIO_HWND.load(Ordering::SeqCst),
+            FLOAT_PILL_AUDIO_ID,
+        ),
+        (
+            FLOAT_PILL_MIC_HWND.load(Ordering::SeqCst),
+            FLOAT_PILL_MIC_ID,
+        ),
+    ];
+    for (i, (pill_hwnd, _id)) in positions.iter().enumerate() {
+        if *pill_hwnd == 0 {
+            continue;
+        }
+        let (px, py) = if expand {
+            // Place pills to the left of the icon, stacked vertically.
+            let px = icon_x - pill_w - gap;
+            let py = icon_y + (i as i32) * (pill_h + gap);
+            (px, py)
+        } else {
+            (0, 0)
+        };
+        unsafe {
+            if expand {
+                SetWindowPos(
+                    *pill_hwnd as *mut c_void,
+                    core::ptr::null_mut(),
+                    px,
+                    py,
+                    pill_w,
+                    pill_h,
+                    SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            } else {
+                ShowWindow(*pill_hwnd as *mut c_void, SW_HIDE);
+            }
+        }
+    }
+}
+
+/// Create all four pill buttons (initially collapsed/hidden) beside the icon.
+fn create_float_pills(hwnd: Hwnd, icon_hwnd: Hwnd) {
+    let mut rc = WinRect::zeroed();
+    unsafe { GetWindowRect(icon_hwnd as *mut c_void, &mut rc) };
+    let icon_x = rc.left;
+    let icon_y = rc.top;
+    let pill_w = 120i32;
+    let pill_h = 28i32;
+    let gap = 8i32;
+    let base_x = icon_x - pill_w - gap;
+
+    // Read current desired state to set initial check marks.
+    let desired = FEATURE_DESIRED.load(Ordering::SeqCst);
+    let clipboard_checked = desired & Permissions::CLIPBOARD != 0;
+    let files_checked = desired & Permissions::FILE_TRANSFER != 0;
+    // Audio/Mic start OFF by default (no leak on connect).
+    let audio_checked = false;
+    let mic_checked = false;
+
+    let h1 = create_float_pill(
+        hwnd,
+        base_x,
+        icon_y,
+        "Clipboard",
+        FLOAT_PILL_CLIPBOARD_ID,
+        clipboard_checked,
+    );
+    FLOAT_PILL_CLIPBOARD_HWND.store(h1 as isize, Ordering::SeqCst);
+    let h2 = create_float_pill(
+        hwnd,
+        base_x,
+        icon_y + pill_h + gap,
+        "File Transfer",
+        FLOAT_PILL_FILES_ID,
+        files_checked,
+    );
+    FLOAT_PILL_FILES_HWND.store(h2 as isize, Ordering::SeqCst);
+    let h3 = create_float_pill(
+        hwnd,
+        base_x,
+        icon_y + 2 * (pill_h + gap),
+        "Audio",
+        FLOAT_PILL_AUDIO_ID,
+        audio_checked,
+    );
+    FLOAT_PILL_AUDIO_HWND.store(h3 as isize, Ordering::SeqCst);
+    let h4 = create_float_pill(
+        hwnd,
+        base_x,
+        icon_y + 3 * (pill_h + gap),
+        "Mic",
+        FLOAT_PILL_MIC_ID,
+        mic_checked,
+    );
+    FLOAT_PILL_MIC_HWND.store(h4 as isize, Ordering::SeqCst);
+
+    // Hide all pills initially (collapsed).
+    toggle_float_pills(hwnd, false);
 }
 
 fn handle_dropped_files(drop: *mut c_void) {
@@ -645,12 +1176,128 @@ fn write_local_clipboard(text: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Handle dragging of the floating toggle icon and pill expand/collapse.
+/// Returns `Some(result)` when the message was consumed by icon drag logic.
+unsafe fn handle_float_icon(
+    hwnd: Hwnd,
+    msg: u32,
+    _wparam: Wparam,
+    lparam: Lparam,
+) -> Option<Lresult> {
+    let icon_x = FLOAT_ICON_POS.load(Ordering::SeqCst) >> 32;
+    let icon_y = FLOAT_ICON_POS.load(Ordering::SeqCst) as i32;
+    let icon_x = icon_x as i32;
+    let dragging = FLOAT_ICON_DRAGGING.load(Ordering::SeqCst);
+    let sx = (lparam & 0xFFFF) as u16 as i16 as i32;
+    let sy = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+
+    match msg {
+        WM_NCHITTEST => {
+            // Do NOT return HTCAPTION — that makes Windows treat icon clicks as
+            // title-bar drags and swallows WM_LBUTTONDOWN. Handle dragging
+            // ourselves via WM_LBUTTONDOWN/WM_MOUSEMOVE/WM_LBUTTONUP below.
+            if float_icon_hit(icon_x, icon_y, sx, sy) {
+                return Some(HTCLIENT as Lresult);
+            }
+            None
+        }
+        WM_LBUTTONDOWN => {
+            if float_icon_hit(icon_x, icon_y, sx, sy) {
+                // Toggle pills expanded/collapsed.
+                let expanded = FLOAT_PILLS_EXPANDED.load(Ordering::SeqCst);
+                toggle_float_pills(hwnd, !expanded);
+                // Start drag tracking.
+                FLOAT_ICON_DRAGGING.store(true, Ordering::SeqCst);
+                let ox = sx - icon_x;
+                let oy = sy - icon_y;
+                let packed = ((ox as u64) << 32) | (oy as u64 & 0xFFFF_FFFF);
+                FLOAT_DRAG_OFFSET.store(packed, Ordering::SeqCst);
+                let _ = unsafe { SetCapture(hwnd as *mut c_void) };
+                return Some(0);
+            }
+            None
+        }
+        WM_MOUSEMOVE => {
+            if dragging {
+                let ox = (FLOAT_DRAG_OFFSET.load(Ordering::SeqCst) >> 32) as i32;
+                let oy = FLOAT_DRAG_OFFSET.load(Ordering::SeqCst) as i32;
+                let nx = sx - ox;
+                let ny = sy - oy;
+                let packed = ((nx as u64) << 32) | (ny as u64 & 0xFFFF_FFFF);
+                FLOAT_ICON_POS.store(packed, Ordering::SeqCst);
+                let pill_w = 120i32;
+                let pill_h = 28i32;
+                let gap = 8i32;
+                let base_x = nx - pill_w - gap;
+                let base_y = ny;
+                if FLOAT_PILLS_EXPANDED.load(Ordering::SeqCst) {
+                    unsafe {
+                        SetWindowPos(
+                            FLOAT_PILL_CLIPBOARD_HWND.load(Ordering::SeqCst) as *mut c_void,
+                            core::ptr::null_mut(),
+                            base_x,
+                            base_y,
+                            pill_w,
+                            pill_h,
+                            SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        SetWindowPos(
+                            FLOAT_PILL_FILES_HWND.load(Ordering::SeqCst) as *mut c_void,
+                            core::ptr::null_mut(),
+                            base_x,
+                            base_y + pill_h + gap,
+                            pill_w,
+                            pill_h,
+                            SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        SetWindowPos(
+                            FLOAT_PILL_AUDIO_HWND.load(Ordering::SeqCst) as *mut c_void,
+                            core::ptr::null_mut(),
+                            base_x,
+                            base_y + 2 * (pill_h + gap),
+                            pill_w,
+                            pill_h,
+                            SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        SetWindowPos(
+                            FLOAT_PILL_MIC_HWND.load(Ordering::SeqCst) as *mut c_void,
+                            core::ptr::null_mut(),
+                            base_x,
+                            base_y + 3 * (pill_h + gap),
+                            pill_w,
+                            pill_h,
+                            SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                // Repaint so the icon moves.
+                let _ = unsafe { InvalidateRect(hwnd as *mut c_void, core::ptr::null(), 0) };
+                return Some(0);
+            }
+            None
+        }
+        WM_LBUTTONUP => {
+            if dragging {
+                FLOAT_ICON_DRAGGING.store(false, Ordering::SeqCst);
+                let _ = unsafe { ReleaseCapture() };
+                return Some(0);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn overlay_wndproc(
     hwnd: Hwnd,
     msg: u32,
     wparam: Wparam,
     lparam: Lparam,
 ) -> Lresult {
+    // Intercept floating-icon drag/click before input messages are sent to the agent.
+    if let Some(result) = handle_float_icon(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     if let Some(result) = handle_input_message(hwnd, msg, wparam, lparam) {
         return result;
     }
@@ -718,6 +1365,31 @@ unsafe extern "system" fn overlay_wndproc(
             };
             PostQuitMessage(code);
             0
+        }
+        WM_CTLCOLORBTN => {
+            // Modern pill colors: blue when ON, dark gray when OFF, white text.
+            let btn_hwnd = lparam as *mut c_void;
+            let is_pill = [
+                FLOAT_PILL_CLIPBOARD_HWND.load(Ordering::SeqCst),
+                FLOAT_PILL_FILES_HWND.load(Ordering::SeqCst),
+                FLOAT_PILL_AUDIO_HWND.load(Ordering::SeqCst),
+                FLOAT_PILL_MIC_HWND.load(Ordering::SeqCst),
+            ]
+            .iter()
+            .any(|&h| h != 0 && h as *mut c_void == btn_hwnd);
+            if is_pill {
+                let checked = unsafe { SendMessageW(btn_hwnd, BM_GETCHECK, 0, 0) != 0 };
+                let hdc = wparam as *mut c_void;
+                let _ = unsafe { SetBkColor(hdc as *mut c_void, 0) };
+                let _ = unsafe { SetTextColor(hdc as *mut c_void, 0xFF_FF_FF) };
+                if checked {
+                    let brush = unsafe { CreateSolidBrush(0x00_78_D4) }; // Windows blue
+                    return brush as Lresult;
+                }
+                let brush = unsafe { CreateSolidBrush(0x33_33_33) }; // dark gray
+                return brush as Lresult;
+            }
+            DefWindowProcW(hwnd as *mut c_void, msg, wparam, lparam)
         }
         WM_DESTROY => {
             unregister_hotkeys(hwnd, &default_hotkeys());
@@ -831,6 +1503,12 @@ unsafe fn paint_overlay(hwnd: Hwnd) -> Lresult {
             }
         }
     }
+    // Paint the floating toggle icon on top of the frame.
+    let icon_x = (FLOAT_ICON_POS.load(Ordering::SeqCst) >> 32) as i32;
+    let icon_y = FLOAT_ICON_POS.load(Ordering::SeqCst) as i32;
+    let expanded = FLOAT_PILLS_EXPANDED.load(Ordering::SeqCst);
+    paint_float_icon(hdc, icon_x, icon_y, expanded);
+
     EndPaint(hwnd as *mut c_void, &ps);
     if let Some(code) = done_code {
         PostQuitMessage(code);
@@ -1203,6 +1881,11 @@ fn run_viewer_mic_worker(
     let started = Instant::now();
     eprintln!("[viewer] audio mic capture started (Opus 48kHz mono 20ms)");
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
+        // Mic toggle (OFF by default): when disabled, stop sending mic data.
+        if FEATURE_ACTIVE.load(Ordering::SeqCst) & Permissions::MIC == 0 {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         if grant.require(unix_ms(), epoch, Capability::Audio).is_err() {
             eprintln!("[viewer] audio mic stopped: grant no longer permits Audio");
             break;
@@ -1505,6 +2188,11 @@ async fn run_client(
     let grant = SessionGrant::from_message(&grant_msg)
         .map_err(|e| format!("invalid SessionGrant from agent: {e}"))?;
     let epoch = grant.session_epoch();
+    // Store conn/epoch/grant so audio/mic can be started lazily when toggles
+    // are flipped ON (both start OFF by default).
+    let _ = AUDIO_CONN.set(Mutex::new(Some(conn.clone())));
+    let _ = AUDIO_EPOCH.set(AtomicU64::new(epoch));
+    let _ = AUDIO_GRANT.set(Mutex::new(Some(grant.clone())));
     let mut perms: Permissions = grant.permissions();
     if let Some(early) = early_permissions {
         perms = Permissions::from_bits(perms.bits() & early.bits());
@@ -1953,65 +2641,15 @@ async fn run_client(
     // Audio plane: incoming Opus datagrams are decoded in the same datagram
     // dispatch as video and gated by the grant on every packet. Optional mic
     // capture streams Opus to the agent on an independent worker.
+    // Both start OFF by default — they are lazily created when the user
+    // toggles Audio/Mic ON via the floating pill buttons.
     let audio_granted = grant.require(unix_ms(), epoch, Capability::Audio).is_ok();
-    let mut audio_playout = if audio_granted && !cfg.no_audio {
-        match audio::AudioPlayout::new(8) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("[viewer] audio playout unavailable: {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let mut audio_player = if audio_playout.is_some() {
-        match audio::AudioPlayer::start() {
-            Ok(p) => {
-                eprintln!(
-                    "[viewer] audio playback started: device_rate={}Hz channels={}",
-                    p.device_rate(),
-                    p.device_channels()
-                );
-                Some(p)
-            }
-            Err(e) => {
-                eprintln!("[viewer] audio playback unavailable: {e}");
-                audio_playout = None;
-                None
-            }
-        }
-    } else {
-        None
-    };
     let mut audio_packets = 0u64;
     let mut audio_frames = 0u64;
     let mut audio_rejected = 0u64;
     let mut audio_revoked = false;
-    let (audio_mic_stop, _audio_mic_guard) = if cfg.audio_mic && audio_granted {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mic_conn = conn.clone();
-        let mic_grant = grant.clone();
-        let mic_stop = stop.clone();
-        match std::thread::Builder::new()
-            .name("viewer-audio-mic".into())
-            .spawn(move || run_viewer_mic_worker(mic_conn, epoch, mic_grant, mic_stop))
-        {
-            Ok(handle) => (
-                stop.clone(),
-                Some(MicGuard {
-                    stop,
-                    handle: Some(handle),
-                }),
-            ),
-            Err(e) => {
-                eprintln!("[viewer] audio mic worker failed to start: {e}");
-                (stop, None)
-            }
-        }
-    } else {
-        (Arc::new(AtomicBool::new(false)), None)
-    };
+    // Mic starts OFF — the worker is spawned lazily when the Mic pill is toggled ON.
+    // (Managed via MIC_GUARD static; no eager guard needed here.)
 
     // Incoming agent-initiated file transfers (`agent --send-file`).
     let viewer_receive_dir = cfg.receive_dir.clone().unwrap_or_else(|| {
@@ -2076,26 +2714,41 @@ async fn run_client(
             return Ok(());
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(20)), if audio_playout.is_some() => {
+            _ = tokio::time::sleep(Duration::from_millis(20)), if audio_has_playout_static() => {
                 if grant.require(unix_ms(), epoch, Capability::Audio).is_err() {
                     audio_revoked = true;
-                    audio_playout = None;
-                    if let Some(p) = audio_player.take() {
-                        eprintln!(
-                            "[viewer] audio playback stopped: grant no longer permits Audio (frames_written={})",
-                            p.frames_written()
-                        );
-                        p.stop();
+                    if let Some(playout_lock) = AUDIO_PLAYOUT.get() {
+                        if let Ok(mut playout) = playout_lock.lock() {
+                            *playout = None;
+                        }
                     }
-                    audio_mic_stop.store(true, Ordering::SeqCst);
+                    if let Some(player_lock) = AUDIO_PLAYER.get() {
+                        if let Ok(mut player) = player_lock.lock() {
+                            if let Some(p) = player.take() {
+                                eprintln!(
+                                    "[viewer] audio playback stopped: grant no longer permits Audio"
+                                );
+                                p.stop();
+                            }
+                        }
+                    }
+                    stop_mic_capture();
                     continue;
                 }
-                if let Some(playout) = audio_playout.as_mut() {
-                    if let Ok(frames) = playout.tick(unix_ms()) {
-                        audio_frames += frames.len() as u64;
-                        if let Some(player) = audio_player.as_mut() {
-                            for frame in frames {
-                                let _ = player.try_push(frame);
+                if let Some(playout_lock) = AUDIO_PLAYOUT.get() {
+                    if let Ok(mut playout) = playout_lock.lock() {
+                        if let Some(playout) = playout.as_mut() {
+                            if let Ok(frames) = playout.tick(unix_ms()) {
+                                audio_frames += frames.len() as u64;
+                                if let Some(player_lock) = AUDIO_PLAYER.get() {
+                                    if let Ok(mut player) = player_lock.lock() {
+                                        if let Some(player) = player.as_mut() {
+                                            for frame in frames {
+                                                let _ = player.try_push(frame);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2154,7 +2807,15 @@ async fn run_client(
                     Ok(b) => b,
                     Err(e) => return Err(format!("datagram channel closed: {e}")),
                 };
-                if audio_playout.is_some() {
+                // Audio toggle (OFF by default): when disabled, drop incoming
+                // audio datagrams so the viewer plays silence (zero audio).
+                let audio_active = FEATURE_ACTIVE.load(Ordering::SeqCst) & Permissions::AUDIO != 0;
+                let audio_has_playout = AUDIO_PLAYOUT
+                    .get()
+                    .and_then(|p| p.lock().ok())
+                    .map(|p| p.is_some())
+                    .unwrap_or(false);
+                if audio_has_playout && audio_active {
                     if let Ok(audio_dg) = networking::recv_audio_datagram(&bytes) {
                         if audio_dg.session_epoch != epoch {
                             audio_rejected += 1;
@@ -2163,11 +2824,19 @@ async fn run_client(
                         if grant.require(unix_ms(), epoch, Capability::Audio).is_err() {
                             audio_rejected += 1;
                             audio_revoked = true;
-                            audio_playout = None;
-                            if let Some(p) = audio_player.take() {
-                                p.stop();
+                            if let Some(playout_lock) = AUDIO_PLAYOUT.get() {
+                                if let Ok(mut playout) = playout_lock.lock() {
+                                    *playout = None;
+                                }
                             }
-                            audio_mic_stop.store(true, Ordering::SeqCst);
+                            if let Some(player_lock) = AUDIO_PLAYER.get() {
+                                if let Ok(mut player) = player_lock.lock() {
+                                    if let Some(p) = player.take() {
+                                        p.stop();
+                                    }
+                                }
+                            }
+                            stop_mic_capture();
                             continue;
                         }
                         if audio_dg.payload.is_empty()
@@ -2176,23 +2845,31 @@ async fn run_client(
                             audio_rejected += 1;
                             continue;
                         }
-                        if let Some(playout) = audio_playout.as_mut() {
-                            let packet = audio::AudioPacket {
-                                seq: audio_dg.header.seq,
-                                timestamp_us: audio_dg.header.timestamp_us,
-                                opus: audio_dg.payload,
-                            };
-                            match playout.push_packet(packet, unix_ms()) {
-                                Ok(frames) => {
-                                    audio_packets += 1;
-                                    audio_frames += frames.len() as u64;
-                                    if let Some(player) = audio_player.as_mut() {
-                                        for frame in frames {
-                                            let _ = player.try_push(frame);
+                        if let Some(playout_lock) = AUDIO_PLAYOUT.get() {
+                            if let Ok(mut playout) = playout_lock.lock() {
+                                if let Some(playout) = playout.as_mut() {
+                                    let packet = audio::AudioPacket {
+                                        seq: audio_dg.header.seq,
+                                        timestamp_us: audio_dg.header.timestamp_us,
+                                        opus: audio_dg.payload,
+                                    };
+                                    match playout.push_packet(packet, unix_ms()) {
+                                        Ok(frames) => {
+                                            audio_packets += 1;
+                                            audio_frames += frames.len() as u64;
+                                            if let Some(player_lock) = AUDIO_PLAYER.get() {
+                                                if let Ok(mut player) = player_lock.lock() {
+                                                    if let Some(player) = player.as_mut() {
+                                                        for frame in frames {
+                                                            let _ = player.try_push(frame);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
+                                        Err(_) => audio_rejected += 1,
                                     }
                                 }
-                                Err(_) => audio_rejected += 1,
                             }
                         }
                         continue;
@@ -3200,31 +3877,43 @@ fn run_connect(cfg: ClientConfig) -> i32 {
             return 1;
         }
     };
+    // Enable frosted glass / acrylic look via DWM: extend frame into client
+    // area and use immersive dark mode.
+    unsafe {
+        let margins = WinRect {
+            left: -1,
+            top: -1,
+            right: -1,
+            bottom: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd as *mut c_void, &margins as *const WinRect);
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd as *mut c_void,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const c_void,
+            core::mem::size_of::<i32>() as u32,
+        );
+    }
     FEATURE_ALLOWED.store(0, Ordering::SeqCst);
     FEATURE_ACTIVE.store(0, Ordering::SeqCst);
+    // Audio and Mic start OFF by default (no leak on connect). Clipboard is
+    // enabled only if --clipboard-sync was passed. File Transfer is always
+    // desired (gated by the host grant via FEATURE_ALLOWED).
     FEATURE_DESIRED.store(
         if cfg.clipboard_sync {
-            Permissions::CLIPBOARD
+            Permissions::CLIPBOARD | Permissions::FILE_TRANSFER
         } else {
-            0
+            Permissions::FILE_TRANSFER
         },
         Ordering::SeqCst,
     );
-    let clipboard_checkbox =
-        create_feature_checkbox(hwnd, 12, "Clipboard sync", FEATURE_CLIPBOARD_CHECKBOX_ID);
-    let files_checkbox =
-        create_feature_checkbox(hwnd, 164, "File transfer", FEATURE_FILES_CHECKBOX_ID);
-    CLIPBOARD_FEATURE_HWND.store(clipboard_checkbox, Ordering::SeqCst);
-    FILE_FEATURE_HWND.store(files_checkbox, Ordering::SeqCst);
+    // Replace inline checkboxes with a draggable floating icon that expands
+    // into pill-shaped toggle buttons for Clipboard, File Transfer, Audio, Mic.
+    create_float_icon(hwnd);
+    let icon_hwnd = FLOAT_ICON_HWND.load(Ordering::SeqCst) as Hwnd;
+    create_float_pills(hwnd, icon_hwnd);
     unsafe {
-        SendMessageW(
-            clipboard_checkbox as *mut c_void,
-            BM_SETCHECK,
-            usize::from(cfg.clipboard_sync),
-            0,
-        );
-        EnableWindow(clipboard_checkbox as *mut c_void, 0);
-        EnableWindow(files_checkbox as *mut c_void, 0);
         DragAcceptFiles(hwnd as *mut c_void, 1);
         // Fill the available work area so a native 1920x1080 desktop is shown
         // at near-native resolution instead of being squeezed into a small

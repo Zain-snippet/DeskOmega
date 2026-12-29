@@ -215,8 +215,11 @@ pub fn read_clipboard_text_with_retry(
     Err(last)
 }
 
-/// Write the clipboard, retrying transient Win32 failures with a bounded
-/// delay. Validation errors (`TooLarge`) are returned immediately.
+/// Write the clipboard, retrying only transient Win32 failures with a bounded
+/// delay. Validation errors (`TooLarge`) are returned immediately without
+/// touching the clipboard. Transient errors are `Win32` variants — typically
+/// `OpenClipboard` / `GlobalAlloc` / `GlobalLock` / `SetClipboardData` when
+/// another process briefly holds the clipboard.
 pub fn write_clipboard_text_with_retry(
     text: &str,
     attempts: usize,
@@ -228,10 +231,13 @@ pub fn write_clipboard_text_with_retry(
     for attempt in 0..attempts {
         match write_clipboard_text(text) {
             Ok(()) => return Ok(()),
-            Err(e) => last = e,
-        }
-        if attempt + 1 < attempts && !delay.is_zero() {
-            std::thread::sleep(delay);
+            Err(e @ ClipboardError::Win32(_)) => {
+                last = e;
+                if attempt + 1 < attempts && !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            Err(e) => return Err(e),
         }
     }
     Err(last)
