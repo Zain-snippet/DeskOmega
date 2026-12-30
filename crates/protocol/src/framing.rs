@@ -204,6 +204,10 @@ mod unit_tests {
                 fps: 30,
             },
             Message::RequestKeyframe { reason: 1 },
+            Message::MediaState {
+                audio: true,
+                mic: false,
+            },
             Message::ClipboardText {
                 text: "clipboard ✓".into(),
             },

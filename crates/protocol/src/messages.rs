@@ -29,6 +29,8 @@ pub mod msg_type {
     // Media / feature control messages (reliable stream)
     pub const VIDEO_CONFIG: u16 = 21;
     pub const REQUEST_KEYFRAME: u16 = 22;
+    /// Viewer -> agent: activate/deactivate loopback audio capture and mic playout.
+    pub const MEDIA_STATE: u16 = 31;
     pub const CLIPBOARD_TEXT: u16 = 40;
     pub const FILE_OFFER: u16 = 50;
     pub const FILE_CHUNK: u16 = 51;
@@ -256,6 +258,13 @@ pub enum Message {
     RequestKeyframe {
         reason: u16,
     },
+    /// Viewer -> agent activation state for the two audio planes. Both default
+    /// to `false`; the agent must stop capture/playback immediately when a
+    /// plane is turned off and transmit no audio for it.
+    MediaState {
+        audio: bool,
+        mic: bool,
+    },
     // ---- Feature planes (reliable streams, each grant-gated) ----
     ClipboardText {
         text: String,
@@ -332,6 +341,7 @@ impl Message {
             Message::AudioDatagram(_) => AUDIO_DATAGRAM,
             Message::VideoConfig { .. } => VIDEO_CONFIG,
             Message::RequestKeyframe { .. } => REQUEST_KEYFRAME,
+            Message::MediaState { .. } => MEDIA_STATE,
             Message::ClipboardText { .. } => CLIPBOARD_TEXT,
             Message::FileOffer { .. } => FILE_OFFER,
             Message::FileChunk { .. } => FILE_CHUNK,
@@ -465,6 +475,10 @@ impl Message {
                 w.u16(*fps);
             }
             Message::RequestKeyframe { reason } => w.u16(*reason),
+            Message::MediaState { audio, mic } => {
+                w.bool(*audio);
+                w.bool(*mic);
+            }
             Message::ClipboardText { text } => {
                 w.bytes_capped(text.as_bytes(), MAX_CLIPBOARD_PAYLOAD)?;
             }
@@ -689,6 +703,10 @@ impl Message {
                 fps: r.u16()?,
             },
             REQUEST_KEYFRAME => Message::RequestKeyframe { reason: r.u16()? },
+            MEDIA_STATE => Message::MediaState {
+                audio: r.bool()?,
+                mic: r.bool()?,
+            },
             CLIPBOARD_TEXT => Message::ClipboardText {
                 text: r.string_capped(MAX_CLIPBOARD_PAYLOAD)?,
             },
@@ -777,7 +795,7 @@ pub fn channel_of(code: u16) -> Channel {
     match code {
         HELLO | HELLO_ACK | AUTH_CHALLENGE | AUTH_RESPONSE | SESSION_GRANT | PERMISSION_UPDATE
         | HEARTBEAT | GOODBYE | PASSWORD_CHALLENGE | PASSWORD_RESPONSE | VIDEO_CONFIG
-        | REQUEST_KEYFRAME => Channel::Control,
+        | REQUEST_KEYFRAME | MEDIA_STATE => Channel::Control,
         KEY_EVENT | MOUSE_MOVE | MOUSE_BUTTON | MOUSE_WHEEL | INPUT_RESET => Channel::Input,
         VIDEO_DATAGRAM => Channel::Video,
         AUDIO_DATAGRAM => Channel::Audio,
@@ -796,7 +814,7 @@ pub fn max_payload_for(code: u16) -> Option<usize> {
     match code {
         HELLO | HELLO_ACK | AUTH_CHALLENGE | AUTH_RESPONSE | SESSION_GRANT | PERMISSION_UPDATE
         | HEARTBEAT | GOODBYE | PASSWORD_CHALLENGE | PASSWORD_RESPONSE | VIDEO_CONFIG
-        | REQUEST_KEYFRAME => Some(MAX_CONTROL_PAYLOAD),
+        | REQUEST_KEYFRAME | MEDIA_STATE => Some(MAX_CONTROL_PAYLOAD),
         KEY_EVENT | MOUSE_MOVE | MOUSE_BUTTON | MOUSE_WHEEL | INPUT_RESET => {
             Some(MAX_INPUT_PAYLOAD)
         }

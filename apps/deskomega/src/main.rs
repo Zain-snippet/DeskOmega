@@ -443,6 +443,7 @@ fn host_password_setup_command(agent_exe: &str, profile: &Path) -> Command {
         .arg("--unattended")
         .arg(profile)
         .arg("--allow-input")
+        .arg("--allow-audio")
         .arg("--allow-clipboard")
         .arg("--allow-file-transfer");
     cmd
@@ -1211,7 +1212,9 @@ impl AppState {
             service_status: Mutex::new("Checking…".to_string()),
             allow_input: Mutex::new(false),
             allow_clipboard: Mutex::new(false),
-            allow_file_transfer: Mutex::new(false),
+            // File transfer is enabled by default so drag-and-drop works as
+            // soon as a viewer connects; the host can still turn it off live.
+            allow_file_transfer: Mutex::new(true),
             viewer_sessions: Mutex::new(Vec::new()),
             next_viewer_id: 1,
             selected_viewer_id: Mutex::new(None),
@@ -1717,6 +1720,9 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
         "Allow file transfers (live toggle)",
         id::HOST_ALLOW_FILE_TRANSFER,
     );
+    unsafe {
+        SendMessageW(st.host_allow_file_checkbox, BM_SETCHECK, 1, 0);
+    }
     cy += 30;
 
     create_label(hwnd, lx, cy, lw, 18, "Background service:");
@@ -1948,16 +1954,19 @@ fn apply_status_probe(st: &mut AppState, probe: StatusProbe) {
         }
     }
 
-    // Update each viewer session snapshot.
+    // Update each viewer session snapshot. Take the session lock in a
+    // scoped statement: Rust keeps temporaries from an `if let` scrutinee
+    // alive for the whole block, so locking inline would self-deadlock when
+    // the body locks the same mutex again.
     for snap in probe.viewers {
-        if let Some(pos) = st
-            .viewer_sessions
-            .lock()
-            .unwrap()
-            .iter()
-            .position(|s| s.id == snap.id)
-        {
-            if let Some(session) = st.viewer_sessions.lock().unwrap().get_mut(pos) {
+        let mut old_pid = None;
+        let pos = {
+            let sessions = st.viewer_sessions.lock().unwrap();
+            sessions.iter().position(|s| s.id == snap.id)
+        };
+        if let Some(pos) = pos {
+            let mut sessions = st.viewer_sessions.lock().unwrap();
+            if let Some(session) = sessions.get_mut(pos) {
                 session.pid = snap.pid;
                 if snap.alive {
                     session.status = if snap.probe.connected {
@@ -1967,11 +1976,12 @@ fn apply_status_probe(st: &mut AppState, probe: StatusProbe) {
                     };
                 } else {
                     session.status = ViewerStatus::Disconnected;
-                    if let Some(pid) = session.pid.take() {
-                        st.proc.forget_pid(pid);
-                    }
+                    old_pid = session.pid.take();
                 }
             }
+        }
+        if let Some(pid) = old_pid {
+            st.proc.forget_pid(pid);
         }
     }
     render_status(st);
@@ -2283,6 +2293,7 @@ fn apply_host_start_outcome(hwnd: win32::HWND, outcome: HostStartOutcome) {
                     ready.allow_file_transfer,
                 );
                 cmd.arg("--allow-input")
+                    .arg("--allow-audio")
                     .arg("--allow-clipboard")
                     .arg("--clipboard-sync")
                     .arg("--allow-file-transfer")
@@ -2769,23 +2780,25 @@ unsafe extern "system" fn wndproc(
                 }
                 id::VIEWER_DISCONNECT => {
                     with_state_mut(hwnd, |st| {
-                        if let Some(id) = *st.selected_viewer_id.lock().unwrap() {
-                            if let Some(pos) = st
-                                .viewer_sessions
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .position(|s| s.id == id)
-                            {
-                                if let Some(session) = st.viewer_sessions.lock().unwrap().get(pos) {
-                                    if let Some(pid) = session.pid {
-                                        st.proc.stop_by_pid_gracefully(pid, VIEWER_OVERLAY_CLASS);
-                                    }
-                                }
-                                st.viewer_sessions.lock().unwrap().remove(pos);
+                        let selected = *st.selected_viewer_id.lock().unwrap();
+                        let Some(id) = selected else {
+                            return;
+                        };
+                        let pos = {
+                            let sessions = st.viewer_sessions.lock().unwrap();
+                            sessions.iter().position(|s| s.id == id)
+                        };
+                        if let Some(pos) = pos {
+                            let pid = {
+                                let sessions = st.viewer_sessions.lock().unwrap();
+                                sessions.get(pos).and_then(|s| s.pid)
+                            };
+                            if let Some(pid) = pid {
+                                st.proc.stop_by_pid_gracefully(pid, VIEWER_OVERLAY_CLASS);
                             }
-                            *st.selected_viewer_id.lock().unwrap() = None;
+                            st.viewer_sessions.lock().unwrap().remove(pos);
                         }
+                        *st.selected_viewer_id.lock().unwrap() = None;
                     });
                     with_state_mut(hwnd, refresh_status);
                     request_status_probe(hwnd);
@@ -3105,6 +3118,7 @@ mod tests {
             "--set-password",
             "--unattended",
             "--allow-input",
+            "--allow-audio",
             "--allow-clipboard",
             "--allow-file-transfer",
         ] {
@@ -3124,8 +3138,14 @@ mod tests {
         );
         assert_eq!(all_off & Permissions::CLIPBOARD, 0);
         assert_eq!(all_off & Permissions::FILE_TRANSFER, 0);
-        // The screen view capability is always part of the ceiling.
+        // The screen view capability is always part of the ceiling, and the
+        // viewer-controlled audio/mic planes stay in the live mask (they are
+        // OFF on the viewer side until the user toggles them).
         assert_eq!(all_off & Permissions::SCREEN_VIEW, Permissions::SCREEN_VIEW);
+        assert_eq!(
+            all_off & (Permissions::AUDIO | Permissions::MIC),
+            Permissions::AUDIO | Permissions::MIC
+        );
 
         let input_only = host_live_mask(true, false, false);
         assert_eq!(

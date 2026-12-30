@@ -40,11 +40,16 @@ pub struct AgentAudioSession {
 
 impl AgentAudioSession {
     /// Start audio workers only when the issued grant carries `Audio`.
+    /// `audio_enabled` controls loopback capture/send (agent -> viewer) and
+    /// `mic_enabled` controls incoming mic playout (viewer -> agent); both
+    /// default to `false` and are toggled by the viewer's `MediaState` message.
     pub fn start(
         conn: Connection,
         epoch: u64,
         grant: SessionGrant,
         audit: Arc<AuditLog>,
+        audio_enabled: Arc<AtomicBool>,
+        mic_enabled: Arc<AtomicBool>,
     ) -> Option<Self> {
         if !audio_granted(&grant) {
             return None;
@@ -55,16 +60,24 @@ impl AgentAudioSession {
         let send_grant = grant.clone();
         let send_audit = audit.clone();
         let send_stop = stop.clone();
+        let send_enabled = audio_enabled.clone();
         let send_thread = std::thread::Builder::new()
             .name("agent-audio-send".into())
             .spawn(move || {
-                run_send_worker(send_conn, epoch, send_grant, send_audit, send_stop);
+                run_send_worker(
+                    send_conn,
+                    epoch,
+                    send_grant,
+                    send_audit,
+                    send_stop,
+                    send_enabled,
+                );
             })
             .ok();
 
         let recv_stop = stop.clone();
         let recv_task = Some(tokio::spawn(async move {
-            run_receive_worker(conn, epoch, grant, audit, recv_stop).await;
+            run_receive_worker(conn, epoch, grant, audit, recv_stop, mic_enabled).await;
         }));
 
         Some(Self {
@@ -102,54 +115,12 @@ fn run_send_worker(
     grant: SessionGrant,
     audit: Arc<AuditLog>,
     stop: Arc<AtomicBool>,
+    audio_enabled: Arc<AtomicBool>,
 ) {
     let epoch_s = epoch.to_string();
-    let mut capture = match WasapiCapture::new_loopback() {
-        Ok(c) => c,
-        Err(e) => {
-            let reason = e.to_string();
-            eprintln!("[agent] audio send unavailable: {reason}");
-            audit.record(
-                "audio.send_unavailable",
-                &[
-                    ("session_epoch", epoch_s.as_str()),
-                    ("reason", reason.as_str()),
-                ],
-            );
-            return;
-        }
-    };
-    let mut encoder = match AudioEncoder::new() {
-        Ok(e) => e,
-        Err(e) => {
-            let reason = e.to_string();
-            eprintln!("[agent] audio encoder unavailable: {reason}");
-            audit.record(
-                "audio.send_unavailable",
-                &[
-                    ("session_epoch", epoch_s.as_str()),
-                    ("reason", reason.as_str()),
-                ],
-            );
-            return;
-        }
-    };
-    let rate_s = capture.device_sample_rate().to_string();
-    let channels_s = capture.device_channels().to_string();
-    eprintln!(
-        "[agent] audio send started: loopback device_rate={rate_s}Hz channels={channels_s} -> Opus 48kHz mono 20ms"
-    );
-    audit.record(
-        "audio.send_started",
-        &[
-            ("session_epoch", epoch_s.as_str()),
-            ("device_rate", rate_s.as_str()),
-            ("device_channels", channels_s.as_str()),
-            ("sample_rate", "48000"),
-            ("channels", "1"),
-            ("frame_samples", "960"),
-        ],
-    );
+    let mut capture: Option<WasapiCapture> = None;
+    let mut encoder: Option<AudioEncoder> = None;
+    let mut active_logged = false;
 
     let mut pending: Vec<i16> = Vec::with_capacity(AUDIO_FRAME_SAMPLES * 2);
     let mut seq: u32 = 0;
@@ -173,7 +144,70 @@ fn run_send_worker(
             permission_revoked = true;
             break;
         }
-        match capture.read_available() {
+        if !audio_enabled.load(Ordering::Relaxed) {
+            // Viewer toggled Audio OFF: release the loopback device and send
+            // nothing. The encoder/capture are recreated on the next enable.
+            if capture.take().is_some() {
+                encoder = None;
+                pending.clear();
+                active_logged = false;
+                eprintln!("[agent] audio capture stopped (Audio toggled off)");
+                audit.record("audio.send_paused", &[("session_epoch", epoch_s.as_str())]);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
+        }
+        if capture.is_none() || encoder.is_none() {
+            let cap = match WasapiCapture::new_loopback() {
+                Ok(c) => c,
+                Err(e) => {
+                    let reason = e.to_string();
+                    if send_errors < 3 {
+                        eprintln!("[agent] audio send unavailable: {reason}");
+                    }
+                    send_errors += 1;
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            };
+            let enc = match AudioEncoder::new() {
+                Ok(e) => e,
+                Err(e) => {
+                    let reason = e.to_string();
+                    if send_errors < 3 {
+                        eprintln!("[agent] audio encoder unavailable: {reason}");
+                    }
+                    send_errors += 1;
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            };
+            if !active_logged {
+                active_logged = true;
+                let rate_s = cap.device_sample_rate().to_string();
+                let channels_s = cap.device_channels().to_string();
+                eprintln!(
+                    "[agent] audio send started: loopback device_rate={rate_s}Hz channels={channels_s} -> Opus 48kHz mono 20ms"
+                );
+                audit.record(
+                    "audio.send_started",
+                    &[
+                        ("session_epoch", epoch_s.as_str()),
+                        ("device_rate", rate_s.as_str()),
+                        ("device_channels", channels_s.as_str()),
+                        ("sample_rate", "48000"),
+                        ("channels", "1"),
+                        ("frame_samples", "960"),
+                    ],
+                );
+            }
+            capture = Some(cap);
+            encoder = Some(enc);
+            pending.clear();
+        }
+        let cap = capture.as_mut().expect("capture initialized");
+        let enc = encoder.as_mut().expect("encoder initialized");
+        match cap.read_available() {
             Ok(samples) => {
                 if !samples.is_empty() {
                     pending.extend_from_slice(&samples);
@@ -196,10 +230,11 @@ fn run_send_worker(
         }
         while pending.len() >= AUDIO_FRAME_SAMPLES
             && !stop.load(Ordering::Relaxed)
+            && audio_enabled.load(Ordering::Relaxed)
             && conn.close_reason().is_none()
         {
             let frame: Vec<i16> = pending.drain(..AUDIO_FRAME_SAMPLES).collect();
-            let opus = match encoder.encode(&frame) {
+            let opus = match enc.encode(&frame) {
                 Ok(p) => p,
                 Err(e) => {
                     encode_errors += 1;
@@ -223,7 +258,7 @@ fn run_send_worker(
                             "[agent] audio packet seq={} opus_bytes={} captured_packets={}",
                             seq,
                             opus.len(),
-                            capture.packets_captured()
+                            cap.packets_captured()
                         );
                     }
                 }
@@ -246,8 +281,14 @@ fn run_send_worker(
     let packets_s = packets.to_string();
     let errors_s = (send_errors + encode_errors).to_string();
     let dropped_s = dropped_samples.to_string();
-    let capture_s = capture.packets_captured().to_string();
-    let silent_s = capture.silent_packets().to_string();
+    let capture_s = capture
+        .as_ref()
+        .map(|c| c.packets_captured().to_string())
+        .unwrap_or_else(|| "0".to_string());
+    let silent_s = capture
+        .as_ref()
+        .map(|c| c.silent_packets().to_string())
+        .unwrap_or_else(|| "0".to_string());
     let revoked_s = if permission_revoked { "true" } else { "false" };
     eprintln!(
         "[agent] audio send stopped: packets={packets} errors={} dropped_samples={dropped_samples} permission_revoked={revoked_s}",
@@ -273,6 +314,7 @@ async fn run_receive_worker(
     grant: SessionGrant,
     audit: Arc<AuditLog>,
     stop: Arc<AtomicBool>,
+    mic_enabled: Arc<AtomicBool>,
 ) {
     let epoch_s = epoch.to_string();
     let mut playout = match AudioPlayout::new(8) {
@@ -297,6 +339,7 @@ async fn run_receive_worker(
     let mut rejected: u64 = 0;
     let mut playback_dropped: u64 = 0;
     let mut permission_denied = false;
+    let mut mic_was_enabled = false;
 
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
         tokio::select! {
@@ -310,6 +353,25 @@ async fn run_receive_worker(
                     permission_denied = true;
                     break;
                 }
+                if !mic_enabled.load(Ordering::Relaxed) {
+                    if mic_was_enabled {
+                        mic_was_enabled = false;
+                        if let Some(p) = player.take() {
+                            p.stop();
+                            eprintln!("[agent] mic playback stopped (Mic toggled off)");
+                        }
+                        if let Ok(fresh) = AudioPlayout::new(8) {
+                            playout = fresh;
+                        }
+                        playback_attempted = false;
+                        audit.record(
+                            "audio.playback_paused",
+                            &[("session_epoch", epoch_s.as_str())],
+                        );
+                    }
+                    continue;
+                }
+                mic_was_enabled = true;
                 if let Ok(frames) = playout.tick(unix_ms()) {
                     dispatch_frames(&mut player, frames, &mut playback_dropped);
                 }
@@ -329,6 +391,13 @@ async fn run_receive_worker(
                     permission_denied = true;
                     break;
                 }
+                if !mic_enabled.load(Ordering::Relaxed) {
+                    // Viewer mic is OFF: discard any in-flight mic datagrams and
+                    // do not start playback.
+                    rejected += 1;
+                    continue;
+                }
+                mic_was_enabled = true;
                 let audio_dg = match networking::recv_audio_datagram(&bytes) {
                     Ok(a) => a,
                     Err(_) => {

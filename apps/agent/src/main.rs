@@ -1711,11 +1711,17 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
     // Audio plane (Opus over QUIC DATAGRAMs) starts only when the issued grant
     // carries the explicit Audio capability; workers re-check the grant on
     // every packet/tick so expiry stops capture and playback immediately.
+    // Both planes stay idle (no capture, no playback, zero datagrams) until the
+    // viewer sends MediaState { audio: true / mic: true }.
+    let audio_enabled = Arc::new(AtomicBool::new(false));
+    let mic_enabled = Arc::new(AtomicBool::new(false));
     let audio_session = audio_plane::AgentAudioSession::start(
         conn.clone(),
         epoch,
         grant.clone(),
         policy.audit.clone(),
+        audio_enabled.clone(),
+        mic_enabled.clone(),
     );
     if audio_session.is_some() {
         eprintln!("[agent] audio plane enabled for session (Capability::Audio granted)");
@@ -2096,6 +2102,29 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                         close = true;
                     }
                 }
+            }
+            Message::MediaState { audio, mic } => {
+                // Viewer-side Audio/Mic toggles. Only allowed inside the
+                // issued grant; a disabled/expired/revoked capability can
+                // never be activated. One-way message: no reply stream write.
+                let audio_ok = grant
+                    .require(now, frame_epoch, security::Capability::Audio)
+                    .is_ok();
+                let mic_ok = grant
+                    .require(now, frame_epoch, security::Capability::Mic)
+                    .is_ok();
+                audio_enabled.store(audio && audio_ok, Ordering::SeqCst);
+                mic_enabled.store(mic && mic_ok, Ordering::SeqCst);
+                eprintln!(
+                    "[agent] media state from viewer: audio={} mic={} (grant audio={} mic={})",
+                    audio && audio_ok,
+                    mic && mic_ok,
+                    audio_ok,
+                    mic_ok
+                );
+                reply = Message::Heartbeat { seq: 0 };
+                close = false;
+                send_reply = false;
             }
             Message::SessionGrant(_) => {
                 // Grants are issued only by the authenticated receiving endpoint.
@@ -2695,7 +2724,9 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                         Ok(()) => {
                             reply = Message::Heartbeat { seq: 0 };
                             close = false;
-                            send_reply = !matches!(&other, Message::MouseMove { .. });
+                            // Input is sent one-way by the viewer (no reply
+                            // stream, no per-event round trip).
+                            send_reply = false;
                         }
                         Err(e) => {
                             reply = Message::Goodbye {
@@ -2709,11 +2740,9 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                         Ok(()) => {
                             reply = Message::Heartbeat { seq: 0 };
                             close = false;
-                            // Mouse positions are latency-sensitive and already
-                            // pass the same grant, epoch, and sequence
-                            // validation. Avoid making each move wait for a
-                            // response round trip.
-                            send_reply = !matches!(&other, Message::MouseMove { .. });
+                            // Input is latency-sensitive: the viewer sends
+                            // every input event one-way, so never write a reply.
+                            send_reply = false;
                         }
                         Err(e) => {
                             eprintln!("[agent] input rejected (type {}): {e}", other.type_code());
@@ -3290,7 +3319,9 @@ impl Config {
             p |= Permissions::KEYBOARD_INPUT | Permissions::MOUSE_INPUT;
         }
         if self.allow_audio {
-            p |= Permissions::AUDIO;
+            // Audio (agent loopback -> viewer) and Mic (viewer -> agent
+            // playback) are granted together by the single audio opt-in.
+            p |= Permissions::AUDIO | Permissions::MIC;
         }
         if self.allow_clipboard {
             p |= Permissions::CLIPBOARD;

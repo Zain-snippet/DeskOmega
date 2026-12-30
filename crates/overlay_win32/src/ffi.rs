@@ -23,8 +23,10 @@ pub const WS_EX_TOPMOST: isize = 0x0000_0008;
 pub const WS_EX_TRANSPARENT: isize = 0x0000_0020;
 pub const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
 pub const WS_EX_LAYERED: isize = 0x0008_0000;
+pub const WS_EX_NOACTIVATE: isize = 0x0800_0000;
 
 // Layered window attribute flags
+pub const LWA_COLORKEY: u32 = 0x0000_0001;
 pub const LWA_ALPHA: u32 = 0x0000_0002;
 
 // Display affinity (capture exclusion) values
@@ -67,6 +69,8 @@ pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_MOUSEACTIVATE: u32 = 0x0021;
+pub const MA_NOACTIVATE: u32 = 3;
 pub const WM_NCHITTEST: u32 = 0x0084;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
@@ -76,6 +80,7 @@ pub const WM_TIMER: u32 = 0x0113;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
@@ -200,6 +205,22 @@ pub const SWP_NOACTIVATE: u32 = 0x0010;
 // Hit-test codes
 pub const HTCAPTION: u32 = 2;
 pub const HTCLIENT: u32 = 1;
+/// `HTTRANSPARENT` is `-1` (returned as `Lresult`), letting clicks fall
+/// through transparent regions of a layered window to the window beneath.
+pub const HTTRANSPARENT: Lresult = -1;
+
+/// `CombineRgn` mode: union of both regions.
+pub const RGN_OR: i32 = 2;
+/// `CreatePen` style: solid line.
+pub const PS_SOLID: i32 = 0;
+/// Font constants for modern Segoe UI labels.
+pub const FW_SEMIBOLD: i32 = 600;
+pub const FW_NORMAL: i32 = 400;
+pub const DEFAULT_CHARSET: u32 = 1;
+pub const OUT_DEFAULT_PRECIS: u32 = 0;
+pub const CLIP_DEFAULT_PRECIS: u32 = 0;
+pub const CLEARTYPE_QUALITY: u32 = 5;
+pub const DEFAULT_PITCH: u32 = 0;
 
 // SetWindowPos flags
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
@@ -367,6 +388,8 @@ extern "system" {
     pub fn GetMessageExtraInfo() -> isize;
     pub fn SetProcessDPIAware() -> i32;
     pub fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut WinRect) -> i32;
+    pub fn ClientToScreen(hwnd: *mut c_void, lp_point: *mut Point) -> i32;
+    pub fn ScreenToClient(hwnd: *mut c_void, lp_point: *mut Point) -> i32;
     pub fn LoadCursorW(hinstance: Hmodule, lp_cursor_name: *const u16) -> Hcursor;
     pub fn BeginPaint(hwnd: *mut c_void, lp_paint: *mut PaintStruct) -> Hdc;
     pub fn EndPaint(hwnd: *mut c_void, lp_paint: *const PaintStruct) -> i32;
@@ -391,6 +414,7 @@ extern "system" {
         lprc: *const WinRect,
         fu_format: u32,
     ) -> i32;
+    pub fn FillRect(hdc: Hdc, lprc: *const WinRect, hbr: Hbrush) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -444,6 +468,35 @@ extern "system" {
         cy_ellipse: i32,
     ) -> Hbrush;
     pub fn SetWindowRgn(hwnd: *mut c_void, rgn: Hbrush, redraw: i32) -> i32;
+    pub fn RoundRect(
+        hdc: Hdc,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        width: i32,
+        height: i32,
+    ) -> i32;
+    pub fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+    pub fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike_out: u32,
+        charset: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face_name: *const u16,
+    ) -> *mut c_void;
+    pub fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *mut c_void;
+    pub fn CombineRgn(dest: *mut c_void, src1: *mut c_void, src2: *mut c_void, mode: i32) -> i32;
+    pub fn GetCursorPos(point: *mut Point) -> i32;
 }
 
 #[link(name = "shell32")]

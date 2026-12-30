@@ -900,8 +900,31 @@ mod windows_setup {
         }
     }
 
+    fn remove_tree(path: &Path) {
+        if path.symlink_metadata().is_err() {
+            return;
+        }
+        if fs::remove_dir_all(path).is_ok() {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if child.is_dir() {
+                    remove_tree(&child);
+                } else if fs::remove_file(&child).is_err() {
+                    schedule_delete(&child);
+                }
+            }
+        }
+        if fs::remove_dir(path).is_err() {
+            schedule_delete(path);
+        }
+    }
+
     fn uninstall() -> Result<(), String> {
         let dir = install_dir()?;
+        log_event("uninstall: removing DeskOmega, its service, data, logs and sessions");
         let service = dir.join("system_service.exe");
         if service.is_file() {
             let _ = run_hidden(
@@ -923,6 +946,9 @@ mod windows_setup {
                 OsStr::new("name=DeskOmega Remote Desktop"),
             ],
         );
+        // Stop every DeskOmega process owned by this install so files/data are
+        // unlocked before removal (best effort; removal falls back to reboot).
+        let _ = stop_existing_processes(&dir, true);
         let _ = run_hidden(
             "taskkill.exe",
             &[
@@ -958,7 +984,37 @@ mod windows_setup {
                 schedule_delete(&dir);
             }
         }
-        // Per-user session profiles and logs are intentionally preserved.
+        // Remove ALL DeskOmega user/system data: shared ProgramData (profiles,
+        // logs, sessions, service audits), per-user Local/Roaming data for the
+        // current account, and every other profile's DeskOmega folders.
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Ok(data) = data_dir() {
+            roots.push(data);
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            roots.push(PathBuf::from(local).join("DeskOmega"));
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            roots.push(PathBuf::from(roaming).join("DeskOmega"));
+        }
+        let users_root = std::env::var_os("SystemDrive")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\"))
+            .join("Users");
+        if let Ok(entries) = fs::read_dir(&users_root) {
+            for entry in entries.flatten() {
+                let profile = entry.path();
+                roots.push(profile.join(r"AppData\Local\DeskOmega"));
+                roots.push(profile.join(r"AppData\Roaming\DeskOmega"));
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        for root in roots {
+            if root.is_dir() {
+                remove_tree(&root);
+            }
+        }
         Ok(())
     }
 
@@ -1025,9 +1081,10 @@ mod windows_setup {
         let result = if is_uninstall { uninstall() } else { install() };
         match result {
             Ok(()) if is_uninstall => {
-                log_event("uninstall complete");
+                // The per-user DeskOmega data folder (including setup.log) was
+                // deleted by uninstall(); do not log again or it recreates it.
                 message(
-                    "DeskOmega has been removed. Your per-user settings and logs were preserved.",
+                    "DeskOmega has been completely removed, including all settings, logs, sessions, and profiles.",
                     false,
                 );
             }
