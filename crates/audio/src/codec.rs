@@ -6,7 +6,8 @@
 //! without bound.
 
 use crate::{AudioError, MAX_OPUS_PACKET};
-use opus1::{Application, Channels, OpusDecoder, OpusEncoder, SampleRate};
+use core::num::NonZeroU32;
+use opus1::{Application, Bitrate, Channels, OpusDecoder, OpusEncoder, SampleRate};
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: usize = 1;
@@ -22,8 +23,16 @@ pub struct AudioEncoder {
 
 impl AudioEncoder {
     pub fn new() -> Result<Self, AudioError> {
-        let inner = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
+        let mut inner = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Audio)
             .map_err(|e| AudioError::Codec(format!("encoder init: {e:?}")))?;
+        // Dedicated music/general audio mode at a fixed 96 kbps with high
+        // complexity and constrained VBR keeps system audio and music clean
+        // and the datagram size stable without bursts.
+        if let Some(bitrate) = NonZeroU32::new(96_000) {
+            inner.set_bitrate(Bitrate::BitsPerSecond(bitrate));
+        }
+        let _ = inner.set_complexity(8);
+        inner.set_vbr_constraint(true);
         Ok(Self {
             inner,
             out: vec![0u8; MAX_OPUS_PACKET],

@@ -14,6 +14,8 @@ pub mod codec;
 pub mod player;
 pub mod playout;
 #[cfg(windows)]
+pub mod receiver;
+#[cfg(windows)]
 pub mod wasapi;
 
 pub use codec::{
@@ -22,6 +24,8 @@ pub use codec::{
 #[cfg(windows)]
 pub use player::{AudioPlayer, PLAYBACK_QUEUE_FRAMES};
 pub use playout::{AudioPlayout, JITTER_HOLD_MS, MAX_CONCEAL_FRAMES};
+#[cfg(windows)]
+pub use receiver::{AudioReceiver, RECEIVE_STREAMS};
 #[cfg(windows)]
 pub use wasapi::{WasapiCapture, WasapiPlayback};
 

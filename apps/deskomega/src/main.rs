@@ -84,6 +84,8 @@ use std::mem;
 #[cfg(windows)]
 use std::net::{Ipv4Addr, UdpSocket};
 #[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
@@ -555,6 +557,8 @@ impl ProcessManager {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW for background helpers
         let child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
         self.finish_spawn(child)
     }
@@ -563,6 +567,8 @@ impl ProcessManager {
     /// so an unexpected exit can be explained in the UI).
     fn spawn_logged(&self, mut cmd: Command, log_path: Option<&Path>) -> Result<u32, String> {
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW for background helpers
         match log_path.and_then(|p| std::fs::File::create(p).ok()) {
             Some(file) => {
                 cmd.stderr(Stdio::from(file));
@@ -588,6 +594,8 @@ impl ProcessManager {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // viewer UI is its own window; never show a console
         let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(stdin_data);

@@ -854,15 +854,25 @@ fn resolve_codec(requested: Option<Codec>) -> Codec {
     if let Some(c) = requested {
         return c;
     }
-    let probes = decoder::probe_decoders();
-    let hevc_decodable = probes
-        .iter()
-        .any(|p| p.codec == Codec::Hevc && !p.decoders.is_empty());
-    if hevc_decodable {
-        Codec::Hevc
-    } else {
-        Codec::H264
+    // A codec must be usable at both ends. The old auto path checked only
+    // viewer decoder availability, then the shared worker exited if the host
+    // had no encoder MFT for that codec (leaving the viewer connected/blank).
+    let decoders = decoder::probe_decoders();
+    let encoders = encoder::probe_mft_codecs();
+    for codec in [Codec::Hevc, Codec::H264] {
+        let decodable = decoders
+            .iter()
+            .any(|p| p.codec == codec && !p.decoders.is_empty());
+        let encodable = encoders.iter().any(|p| {
+            p.codec == codec && (!p.hardware_mfts.is_empty() || !p.software_mfts.is_empty())
+        });
+        if decodable && encodable {
+            return codec;
+        }
     }
+    // Keep a deterministic choice so the worker can report its precise MFT
+    // activation error instead of silently stalling during codec discovery.
+    Codec::H264
 }
 
 /// Blocking capture -> encode -> QUIC DATAGRAM worker for one connection.
@@ -945,7 +955,6 @@ fn run_shared_video_worker(
     force_keyframe: Arc<AtomicBool>,
     policy: Arc<Policy>,
 ) {
-    let codec = resolve_codec(policy.codec);
     let mut capture = match DxgiCapture::new() {
         Ok(c) => c,
         Err(e) => {
@@ -953,16 +962,31 @@ fn run_shared_video_worker(
             return;
         }
     };
-    let mut encoder = match MftEncoder::new(codec) {
+    let preferred = resolve_codec(policy.codec);
+    let mut encoder = match MftEncoder::new(preferred) {
         Ok(e) => e,
+        Err(first) if policy.codec.is_none() && preferred != Codec::H264 => {
+            eprintln!(
+                "[agent] video worker: {} encoder activation failed ({first}); trying H.264",
+                preferred.as_str()
+            );
+            match MftEncoder::new(Codec::H264) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("[agent] video worker: no compatible encoder available: {e}");
+                    return;
+                }
+            }
+        }
         Err(e) => {
             eprintln!(
                 "[agent] video worker: no {} encoder available: {e}",
-                codec.as_str()
+                preferred.as_str()
             );
             return;
         }
     };
+    let codec = encoder.codec();
     encoder.set_fps(policy.fps);
     if policy.bitrate_bps > 0 {
         encoder.set_bitrate(policy.bitrate_bps);
@@ -1708,23 +1732,27 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
         eprintln!("[agent] video disabled by --no-video");
     }
 
-    // Audio plane (Opus over QUIC DATAGRAMs) starts only when the issued grant
-    // carries the explicit Audio capability; workers re-check the grant on
-    // every packet/tick so expiry stops capture and playback immediately.
-    // Both planes stay idle (no capture, no playback, zero datagrams) until the
-    // viewer sends MediaState { audio: true / mic: true }.
-    let audio_enabled = Arc::new(AtomicBool::new(false));
-    let mic_enabled = Arc::new(AtomicBool::new(false));
+    // Audio planes (Opus over QUIC DATAGRAMs) start only when the issued grant
+    // carries the explicit Audio/Mic capabilities; workers re-check the grant
+    // on every packet/tick so expiry stops capture and playback immediately.
+    // All four planes stay idle (no capture, no playback, zero datagrams)
+    // until the viewer sends MediaState with the matching flag enabled.
+    let user_audio_enabled = Arc::new(AtomicBool::new(false));
+    let user_mic_enabled = Arc::new(AtomicBool::new(false));
+    let admin_audio_enabled = Arc::new(AtomicBool::new(false));
+    let admin_mic_enabled = Arc::new(AtomicBool::new(false));
     let audio_session = audio_plane::AgentAudioSession::start(
         conn.clone(),
         epoch,
         grant.clone(),
         policy.audit.clone(),
-        audio_enabled.clone(),
-        mic_enabled.clone(),
+        user_audio_enabled.clone(),
+        user_mic_enabled.clone(),
+        admin_audio_enabled.clone(),
+        admin_mic_enabled.clone(),
     );
     if audio_session.is_some() {
-        eprintln!("[agent] audio plane enabled for session (Capability::Audio granted)");
+        eprintln!("[agent] audio plane enabled for session (Capability::Audio grant)");
     }
 
     // Phase 11: isolated tunnel gate + outbound pump. Every tunnel open, data
@@ -2103,9 +2131,14 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                     }
                 }
             }
-            Message::MediaState { audio, mic } => {
-                // Viewer-side Audio/Mic toggles. Only allowed inside the
-                // issued grant; a disabled/expired/revoked capability can
+            Message::MediaState {
+                user_audio,
+                user_mic,
+                admin_audio,
+                admin_mic,
+            } => {
+                // Viewer-side per-role Audio/Mic toggles. Only allowed inside
+                // the issued grant; a disabled/expired/revoked capability can
                 // never be activated. One-way message: no reply stream write.
                 let audio_ok = grant
                     .require(now, frame_epoch, security::Capability::Audio)
@@ -2113,12 +2146,16 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 let mic_ok = grant
                     .require(now, frame_epoch, security::Capability::Mic)
                     .is_ok();
-                audio_enabled.store(audio && audio_ok, Ordering::SeqCst);
-                mic_enabled.store(mic && mic_ok, Ordering::SeqCst);
+                user_audio_enabled.store(user_audio && audio_ok, Ordering::SeqCst);
+                user_mic_enabled.store(user_mic && mic_ok, Ordering::SeqCst);
+                admin_audio_enabled.store(admin_audio && audio_ok, Ordering::SeqCst);
+                admin_mic_enabled.store(admin_mic && mic_ok, Ordering::SeqCst);
                 eprintln!(
-                    "[agent] media state from viewer: audio={} mic={} (grant audio={} mic={})",
-                    audio && audio_ok,
-                    mic && mic_ok,
+                    "[agent] media state from viewer: user_audio={} user_mic={} admin_audio={} admin_mic={} (grant audio={} mic={})",
+                    user_audio && audio_ok,
+                    user_mic && mic_ok,
+                    admin_audio && audio_ok,
+                    admin_mic && mic_ok,
                     audio_ok,
                     mic_ok
                 );

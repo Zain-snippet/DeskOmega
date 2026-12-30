@@ -168,9 +168,15 @@ pub struct VideoHeader {
     pub timestamp_us: u64,
 }
 
+/// Audio stream kinds carried inside an Opus audio datagram.
+/// `0` = system/loopback audio, `1` = microphone capture.
+pub const AUDIO_STREAM_SYSTEM: u8 = 0;
+pub const AUDIO_STREAM_MIC: u8 = 1;
+
 /// Audio datagram header (QUIC DATAGRAM channel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioHeader {
+    pub stream: u8,
     pub seq: u32,
     pub timestamp_us: u64,
     pub opus_len: u16,
@@ -258,12 +264,16 @@ pub enum Message {
     RequestKeyframe {
         reason: u16,
     },
-    /// Viewer -> agent activation state for the two audio planes. Both default
-    /// to `false`; the agent must stop capture/playback immediately when a
-    /// plane is turned off and transmit no audio for it.
+    /// Viewer -> agent activation state for the four audio planes, split by
+    /// role: `user_*` is the remote host's audio/mic captured for the viewer,
+    /// `admin_*` is the viewer's audio/mic sent to the host. All default to
+    /// `false`; turning a plane off stops capture/playback immediately and
+    /// the sender must transmit no datagrams for it.
     MediaState {
-        audio: bool,
-        mic: bool,
+        user_audio: bool,
+        user_mic: bool,
+        admin_audio: bool,
+        admin_mic: bool,
     },
     // ---- Feature planes (reliable streams, each grant-gated) ----
     ClipboardText {
@@ -459,6 +469,7 @@ impl Message {
                 w.u64(h.timestamp_us);
             }
             Message::AudioDatagram(h) => {
+                w.u8(h.stream);
                 w.u32(h.seq);
                 w.u64(h.timestamp_us);
                 w.u16(h.opus_len);
@@ -475,9 +486,16 @@ impl Message {
                 w.u16(*fps);
             }
             Message::RequestKeyframe { reason } => w.u16(*reason),
-            Message::MediaState { audio, mic } => {
-                w.bool(*audio);
-                w.bool(*mic);
+            Message::MediaState {
+                user_audio,
+                user_mic,
+                admin_audio,
+                admin_mic,
+            } => {
+                w.bool(*user_audio);
+                w.bool(*user_mic);
+                w.bool(*admin_audio);
+                w.bool(*admin_mic);
             }
             Message::ClipboardText { text } => {
                 w.bytes_capped(text.as_bytes(), MAX_CLIPBOARD_PAYLOAD)?;
@@ -687,10 +705,12 @@ impl Message {
                 })
             }
             AUDIO_DATAGRAM => {
+                let stream = r.u8()?;
                 let seq = r.u32()?;
                 let timestamp_us = r.u64()?;
                 let opus_len = r.u16()?;
                 Message::AudioDatagram(AudioHeader {
+                    stream,
                     seq,
                     timestamp_us,
                     opus_len,
@@ -704,8 +724,10 @@ impl Message {
             },
             REQUEST_KEYFRAME => Message::RequestKeyframe { reason: r.u16()? },
             MEDIA_STATE => Message::MediaState {
-                audio: r.bool()?,
-                mic: r.bool()?,
+                user_audio: r.bool()?,
+                user_mic: r.bool()?,
+                admin_audio: r.bool()?,
+                admin_mic: r.bool()?,
             },
             CLIPBOARD_TEXT => Message::ClipboardText {
                 text: r.string_capped(MAX_CLIPBOARD_PAYLOAD)?,

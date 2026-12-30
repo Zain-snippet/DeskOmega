@@ -35,11 +35,15 @@ pub struct AudioDatagram {
 /// `[protocol frame: AudioDatagram(header)][raw Opus bytes]`.
 pub fn encode_audio_datagram(
     session_epoch: u64,
+    stream: u8,
     seq: u32,
     timestamp_us: u64,
     opus: &[u8],
 ) -> Result<Vec<u8>, ProtocolError> {
     if opus.is_empty() {
+        return Err(ProtocolError::InvalidLength);
+    }
+    if stream > 1 {
         return Err(ProtocolError::InvalidLength);
     }
     if opus.len() > MAX_AUDIO_PAYLOAD {
@@ -50,6 +54,7 @@ pub fn encode_audio_datagram(
     }
     let opus_len = u16::try_from(opus.len()).map_err(|_| ProtocolError::InvalidLength)?;
     let header = AudioHeader {
+        stream,
         seq,
         timestamp_us,
         opus_len,
@@ -84,6 +89,9 @@ pub fn decode_audio_datagram(bytes: &[u8]) -> Result<AudioDatagram, ProtocolErro
         Message::AudioDatagram(h) => h,
         _ => return Err(ProtocolError::InvalidMessageType(frame_header.msg_type)),
     };
+    if header.stream > 1 {
+        return Err(ProtocolError::InvalidLength);
+    }
     let payload = &bytes[header_len..];
     if payload.is_empty() {
         return Err(ProtocolError::InvalidLength);
@@ -302,16 +310,18 @@ mod tests {
 
     #[test]
     fn audio_datagram_roundtrip_and_bounds() {
-        let dg = encode_audio_datagram(9, 42, 1_234_567, b"opus-packet").unwrap();
+        let dg = encode_audio_datagram(9, 1, 42, 1_234_567, b"opus-packet").unwrap();
         let dec = decode_audio_datagram(&dg).unwrap();
         assert_eq!(dec.session_epoch, 9);
+        assert_eq!(dec.header.stream, 1);
         assert_eq!(dec.header.seq, 42);
         assert_eq!(dec.header.timestamp_us, 1_234_567);
         assert_eq!(dec.header.opus_len as usize, 11);
         assert_eq!(dec.payload, b"opus-packet");
         // Empty and oversize packets are rejected before framing.
-        assert!(encode_audio_datagram(9, 1, 0, &[]).is_err());
-        assert!(encode_audio_datagram(9, 1, 0, &vec![0u8; MAX_AUDIO_PAYLOAD + 1]).is_err());
+        assert!(encode_audio_datagram(9, 0, 1, 0, &[]).is_err());
+        assert!(encode_audio_datagram(9, 2, 1, 0, b"x").is_err());
+        assert!(encode_audio_datagram(9, 0, 1, 0, &vec![0u8; MAX_AUDIO_PAYLOAD + 1]).is_err());
         // Truncated opus payload / mismatched opus_len rejected on decode.
         assert!(decode_audio_datagram(&dg[..dg.len() - 1]).is_err());
         assert!(decode_audio_datagram(&[0u8; 4]).is_err());

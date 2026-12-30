@@ -387,11 +387,12 @@ pub fn recv_video_datagram(bytes: &[u8]) -> Result<protocol::VideoDatagram, Netw
 pub fn send_audio_packet(
     conn: &Connection,
     session_epoch: u64,
+    stream: u8,
     seq: u32,
     timestamp_us: u64,
     opus: &[u8],
 ) -> Result<(), NetworkingError> {
-    let datagram = protocol::encode_audio_datagram(session_epoch, seq, timestamp_us, opus)?;
+    let datagram = protocol::encode_audio_datagram(session_epoch, stream, seq, timestamp_us, opus)?;
     conn.send_datagram(bytes::Bytes::copy_from_slice(&datagram))
         .map_err(|e| NetworkingError::Stream(format!("send_datagram(audio): {e}")))
 }

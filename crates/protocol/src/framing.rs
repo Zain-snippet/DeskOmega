@@ -193,6 +193,7 @@ mod unit_tests {
                 timestamp_us: 123456,
             }),
             Message::AudioDatagram(AudioHeader {
+                stream: 0,
                 seq: 6,
                 timestamp_us: 654321,
                 opus_len: 240,
@@ -205,8 +206,10 @@ mod unit_tests {
             },
             Message::RequestKeyframe { reason: 1 },
             Message::MediaState {
-                audio: true,
-                mic: false,
+                user_audio: true,
+                user_mic: false,
+                admin_audio: true,
+                admin_mic: false,
             },
             Message::ClipboardText {
                 text: "clipboard ✓".into(),

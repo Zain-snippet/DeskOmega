@@ -64,10 +64,14 @@ const BN_CLICKED: u16 = 0;
 const MAX_DROP_FILES: usize = 64;
 
 /// IDs for the floating dock's pill buttons.
-const FLOAT_PILL_CLIPBOARD_ID: u32 = 101;
-const FLOAT_PILL_FILES_ID: u32 = 102;
-const FLOAT_PILL_AUDIO_ID: u32 = 103;
-const FLOAT_PILL_MIC_ID: u32 = 104;
+const FLOAT_PILL_USER_AUDIO_ID: u32 = 101;
+const FLOAT_PILL_USER_MIC_ID: u32 = 102;
+const FLOAT_PILL_ADMIN_AUDIO_ID: u32 = 103;
+const FLOAT_PILL_ADMIN_MIC_ID: u32 = 104;
+const FLOAT_PILL_CLIPBOARD_ID: u32 = 105;
+const FLOAT_PILL_FILES_ID: u32 = 106;
+const ADMIN_AUDIO: u16 = 1 << 14;
+const ADMIN_MIC: u16 = 1 << 15;
 
 /// Opacity for the collapsed floating toggle icon (75 %).
 const FLOAT_ICON_ALPHA: u8 = 191;
@@ -76,15 +80,16 @@ const FLOAT_DOCK_ALPHA: u8 = 232;
 /// Window class for the layered floating dock.
 const FLOAT_CLASS_NAME: &str = "DeskOmegaFloatDock";
 
-/// Dock geometry (logical pixels): two stacked pills on each side of the icon.
+/// Dock geometry (logical pixels): User audio/mic on the left; four controller
+/// controls in two compact columns on the right.
 const FLOAT_ICON_SIZE: i32 = 44;
 const FLOAT_PILL_W: i32 = 134;
 const FLOAT_PILL_H: i32 = 36;
 const FLOAT_GAP: i32 = 8;
 const FLOAT_MARGIN: i32 = 5;
-const FLOAT_DOCK_W: i32 = FLOAT_PILL_W * 2 + FLOAT_ICON_SIZE + FLOAT_GAP * 2 + FLOAT_MARGIN * 2;
+const FLOAT_DOCK_W: i32 = FLOAT_PILL_W * 3 + FLOAT_ICON_SIZE + FLOAT_GAP * 3 + FLOAT_MARGIN * 2;
 const FLOAT_DOCK_H: i32 = FLOAT_PILL_H * 2 + FLOAT_GAP + FLOAT_MARGIN * 2;
-const FLOAT_DOCK_ICON_CX: i32 = FLOAT_DOCK_W / 2;
+const FLOAT_DOCK_ICON_CX: i32 = FLOAT_MARGIN + FLOAT_PILL_W + FLOAT_GAP + FLOAT_ICON_SIZE / 2;
 const FLOAT_DOCK_ICON_CY: i32 = FLOAT_DOCK_H / 2;
 /// Magenta color key painted behind the icon/pills; those pixels are made
 /// fully transparent by `LWA_COLORKEY` so only the rounded shapes show.
@@ -108,7 +113,7 @@ static FEATURE_ACTIVE: AtomicU16 = AtomicU16::new(0);
 /// Viewer-local checkbox preference (survives a temporary host permission
 /// disable so re-enabling resumes automatically without reconnecting).
 static FEATURE_DESIRED: AtomicU16 = AtomicU16::new(0);
-/// MediaState currently requested by the viewer (AUDIO / MIC bits).
+/// User-side incoming Audio/Mic state requested by the viewer.
 static MEDIA_STATE_REQUESTED: AtomicU16 = AtomicU16::new(0);
 /// Outbound one-way MediaState channel (viewer -> agent activation).
 static MEDIA_STATE_TX: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Message>>>> =
@@ -128,12 +133,10 @@ static FLOAT_DOCK_DRAG_OFFSET: AtomicU64 = AtomicU64::new(0);
 static FLOAT_DOCK_PRESS_POS: AtomicU64 = AtomicU64::new(0);
 /// Currently hovered control index (-1 none, 0 icon, 1..4 pills).
 static FLOAT_DOCK_HOVER: AtomicIsize = AtomicIsize::new(-1);
-/// Lazily-created audio playout (set when Audio toggle is turned ON).
-static AUDIO_PLAYOUT: OnceLock<Mutex<Option<audio::AudioPlayout>>> = OnceLock::new();
-/// Lazily-created audio player (set when Audio toggle is turned ON).
-static AUDIO_PLAYER: OnceLock<Mutex<Option<audio::AudioPlayer>>> = OnceLock::new();
+/// Lazily-created, independently buffered receiver for host audio streams.
+static AUDIO_RECEIVER: OnceLock<Mutex<Option<audio::AudioReceiver>>> = OnceLock::new();
 /// Mic worker guard (set when Mic toggle is turned ON).
-static MIC_GUARD: OnceLock<Mutex<Option<MicGuard>>> = OnceLock::new();
+static MIC_GUARD: OnceLock<Mutex<[Option<MicGuard>; 2]>> = OnceLock::new();
 /// Stored QUIC connection for lazy mic/audio startup.
 static AUDIO_CONN: OnceLock<Mutex<Option<quinn::Connection>>> = OnceLock::new();
 /// Stored session epoch for lazy mic/audio startup.
@@ -164,23 +167,16 @@ fn audio_grant_slot() -> MutexGuard<'static, Option<SessionGrant>> {
         .unwrap_or_else(|p| p.into_inner())
 }
 
-fn audio_playout_slot() -> MutexGuard<'static, Option<audio::AudioPlayout>> {
-    AUDIO_PLAYOUT
+fn audio_receiver_slot() -> MutexGuard<'static, Option<audio::AudioReceiver>> {
+    AUDIO_RECEIVER
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|p| p.into_inner())
 }
 
-fn audio_player_slot() -> MutexGuard<'static, Option<audio::AudioPlayer>> {
-    AUDIO_PLAYER
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-}
-
-fn mic_guard_slot() -> MutexGuard<'static, Option<MicGuard>> {
+fn mic_guard_slot() -> MutexGuard<'static, [Option<MicGuard>; 2]> {
     MIC_GUARD
-        .get_or_init(|| Mutex::new(None))
+        .get_or_init(|| Mutex::new([None, None]))
         .lock()
         .unwrap_or_else(|p| p.into_inner())
 }
@@ -188,10 +184,12 @@ fn mic_guard_slot() -> MutexGuard<'static, Option<MicGuard>> {
 /// Host/grant revoked Audio/Mic mid-session: stop workers immediately, turn
 /// the viewer toggles off, and tell the agent to stop streaming/capturing.
 fn revoke_media_features() {
-    FEATURE_DESIRED.fetch_and(!(Permissions::AUDIO | Permissions::MIC), Ordering::SeqCst);
-    FEATURE_ACTIVE.fetch_and(!(Permissions::AUDIO | Permissions::MIC), Ordering::SeqCst);
+    let audio_bits = Permissions::AUDIO | Permissions::MIC | ADMIN_AUDIO | ADMIN_MIC;
+    FEATURE_DESIRED.fetch_and(!audio_bits, Ordering::SeqCst);
+    FEATURE_ACTIVE.fetch_and(!audio_bits, Ordering::SeqCst);
     stop_audio_playback();
-    stop_mic_capture();
+    stop_mic_capture(0);
+    stop_mic_capture(1);
     send_media_state_from_flags();
     invalidate_float_dock();
 }
@@ -201,9 +199,13 @@ fn revoke_media_features() {
 fn clear_audio_session_state() {
     FEATURE_ACTIVE.store(0, Ordering::SeqCst);
     FEATURE_ALLOWED.store(0, Ordering::SeqCst);
-    FEATURE_DESIRED.fetch_and(!(Permissions::AUDIO | Permissions::MIC), Ordering::SeqCst);
+    FEATURE_DESIRED.fetch_and(
+        !(Permissions::AUDIO | Permissions::MIC | ADMIN_AUDIO | ADMIN_MIC),
+        Ordering::SeqCst,
+    );
     stop_audio_playback();
-    stop_mic_capture();
+    stop_mic_capture(0);
+    stop_mic_capture(1);
     *audio_conn_slot() = None;
     *audio_epoch_slot() = 0;
     *audio_grant_slot() = None;
@@ -450,13 +452,20 @@ fn invalidate_float_dock() {
 /// means the agent must not capture, play back, or transmit any audio data.
 fn send_media_state_from_flags() {
     let active = FEATURE_ACTIVE.load(Ordering::SeqCst);
-    let audio = active & Permissions::AUDIO != 0;
-    let mic = active & Permissions::MIC != 0;
-    let bits =
-        (if audio { Permissions::AUDIO } else { 0 }) | (if mic { Permissions::MIC } else { 0 });
+    let user_audio = active & Permissions::AUDIO != 0;
+    let user_mic = active & Permissions::MIC != 0;
+    let admin_audio = active & ADMIN_AUDIO != 0;
+    let admin_mic = active & ADMIN_MIC != 0;
+    let bits = (if user_audio { Permissions::AUDIO } else { 0 })
+        | (if user_mic { Permissions::MIC } else { 0 });
     MEDIA_STATE_REQUESTED.store(bits, Ordering::SeqCst);
     if let Some(tx) = media_state_slot().as_ref() {
-        let _ = tx.send(Message::MediaState { audio, mic });
+        let _ = tx.send(Message::MediaState {
+            user_audio,
+            user_mic,
+            admin_audio,
+            admin_mic,
+        });
     }
 }
 
@@ -468,33 +477,50 @@ fn feature_enabled(bit: u16) -> bool {
 /// desired mask. Audio/Mic worker transitions are applied lazily here, and
 /// the resulting media state is sent to the agent (both OFF by default).
 fn recompute_features() {
-    const MANAGED: u16 =
-        Permissions::CLIPBOARD | Permissions::FILE_TRANSFER | Permissions::AUDIO | Permissions::MIC;
+    const MANAGED: u16 = Permissions::CLIPBOARD
+        | Permissions::FILE_TRANSFER
+        | Permissions::AUDIO
+        | Permissions::MIC
+        | ADMIN_AUDIO
+        | ADMIN_MIC;
     let allowed = FEATURE_ALLOWED.load(Ordering::SeqCst);
     let desired = FEATURE_DESIRED.load(Ordering::SeqCst);
     let mut active = desired & allowed & MANAGED;
     let prev = FEATURE_ACTIVE.swap(active, Ordering::SeqCst);
 
-    let audio_was = prev & Permissions::AUDIO != 0;
-    let audio_now = active & Permissions::AUDIO != 0;
-    if audio_now && !audio_was {
-        if !start_audio_playback() {
-            FEATURE_DESIRED.fetch_and(!Permissions::AUDIO, Ordering::SeqCst);
-            active &= !Permissions::AUDIO;
+    let playback_bits = Permissions::AUDIO | Permissions::MIC;
+    let playback_was = prev & playback_bits != 0;
+    let playback_now = active & playback_bits != 0;
+    for (index, bit) in [(0, Permissions::AUDIO), (1, Permissions::MIC)] {
+        if prev & bit != 0 && active & bit == 0 {
+            if let Some(receiver) = audio_receiver_slot().as_mut() {
+                receiver.reset_stream(index);
+            }
         }
-    } else if !audio_now && audio_was {
+    }
+    if playback_now && !playback_was {
+        if !start_audio_playback() {
+            FEATURE_DESIRED.fetch_and(!playback_bits, Ordering::SeqCst);
+            active &= !playback_bits;
+        }
+    } else if !playback_now && playback_was {
         stop_audio_playback();
     }
 
-    let mic_was = prev & Permissions::MIC != 0;
-    let mic_now = active & Permissions::MIC != 0;
-    if mic_now && !mic_was {
-        if !start_mic_capture() {
-            FEATURE_DESIRED.fetch_and(!Permissions::MIC, Ordering::SeqCst);
-            active &= !Permissions::MIC;
+    for (bit, stream, microphone, capability) in [
+        (ADMIN_AUDIO, 0, false, Capability::Audio),
+        (ADMIN_MIC, 1, true, Capability::Mic),
+    ] {
+        let was = prev & bit != 0;
+        let now = active & bit != 0;
+        if now && !was {
+            if !start_mic_capture(stream, microphone, capability) {
+                FEATURE_DESIRED.fetch_and(!bit, Ordering::SeqCst);
+                active &= !bit;
+            }
+        } else if !now && was {
+            stop_mic_capture(stream);
         }
-    } else if !mic_now && mic_was {
-        stop_mic_capture();
     }
 
     FEATURE_ACTIVE.store(active, Ordering::SeqCst);
@@ -503,7 +529,14 @@ fn recompute_features() {
 }
 
 fn update_feature_controls(_hwnd: Hwnd, permissions: u16) {
-    FEATURE_ALLOWED.store(permissions, Ordering::SeqCst);
+    let mut allowed = permissions;
+    if permissions & Permissions::AUDIO != 0 {
+        allowed |= ADMIN_AUDIO;
+    }
+    if permissions & Permissions::MIC != 0 {
+        allowed |= ADMIN_MIC;
+    }
+    FEATURE_ALLOWED.store(allowed, Ordering::SeqCst);
     recompute_features();
 }
 
@@ -528,10 +561,12 @@ fn set_feature_toggle(bit: u16, enabled: bool, label: &str) {
 
 fn handle_feature_toggle(_hwnd: Hwnd, command_id: u32, _control: Hwnd) {
     let (bit, label) = match command_id {
+        FLOAT_PILL_USER_AUDIO_ID => (Permissions::AUDIO, "user audio"),
+        FLOAT_PILL_USER_MIC_ID => (Permissions::MIC, "user mic"),
+        FLOAT_PILL_ADMIN_AUDIO_ID => (ADMIN_AUDIO, "controller audio"),
+        FLOAT_PILL_ADMIN_MIC_ID => (ADMIN_MIC, "controller mic"),
         FLOAT_PILL_CLIPBOARD_ID => (Permissions::CLIPBOARD, "clipboard"),
         FLOAT_PILL_FILES_ID => (Permissions::FILE_TRANSFER, "file transfer"),
-        FLOAT_PILL_AUDIO_ID => (Permissions::AUDIO, "audio"),
-        FLOAT_PILL_MIC_ID => (Permissions::MIC, "mic"),
         _ => return,
     };
     let on = FEATURE_ACTIVE.load(Ordering::SeqCst) & bit != 0;
@@ -550,72 +585,61 @@ fn grant_allows(capability: Capability) -> bool {
 /// Lazily create audio playout + player when the Audio toggle is turned ON.
 /// Returns `true` when playback is active (or was already running).
 fn start_audio_playback() -> bool {
-    if !grant_allows(Capability::Audio) {
-        eprintln!("[viewer] audio playback: host grant does not permit Audio");
+    let active = FEATURE_ACTIVE.load(Ordering::SeqCst);
+    let user_audio = active & Permissions::AUDIO != 0;
+    let user_mic = active & Permissions::MIC != 0;
+    if (user_audio && !grant_allows(Capability::Audio))
+        || (user_mic && !grant_allows(Capability::Mic))
+    {
+        eprintln!("[viewer] audio playback: host grant does not permit the selected user stream");
         return false;
     }
-    let has_playout = audio_playout_slot().is_some();
-    let has_player = audio_player_slot().is_some();
-    if has_playout && has_player {
+    if audio_receiver_slot().is_some() {
         return true; // already running
     }
-    let playout = match audio::AudioPlayout::new(8) {
+    let mut receiver = match audio::AudioReceiver::new() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("[viewer] audio playout unavailable: {e}");
+            eprintln!("[viewer] audio receiver unavailable: {e}");
             return false;
         }
     };
-    let player = match audio::AudioPlayer::start() {
-        Ok(p) => {
-            eprintln!(
-                "[viewer] audio playback started: device_rate={}Hz channels={}",
-                p.device_rate(),
-                p.device_channels()
-            );
-            p
-        }
-        Err(e) => {
-            eprintln!("[viewer] audio playback unavailable: {e}");
-            return false;
-        }
-    };
-    *audio_playout_slot() = Some(playout);
-    if let Some(old) = audio_player_slot().replace(player) {
-        old.stop();
+    if let Err(e) = receiver.ensure_playback() {
+        eprintln!("[viewer] audio playback unavailable: {e}");
+        return false;
     }
+    *audio_receiver_slot() = Some(receiver);
     eprintln!("[viewer] audio playback enabled");
     true
 }
 
 /// Stop audio playback and release resources when the Audio toggle is OFF.
 fn stop_audio_playback() {
-    *audio_playout_slot() = None;
-    if let Some(player) = audio_player_slot().take() {
-        player.stop();
+    if let Some(mut receiver) = audio_receiver_slot().take() {
+        receiver.stop_playback();
     }
     eprintln!("[viewer] audio playback disabled");
 }
 
 /// Returns true if an audio playout has been lazily created (Audio toggle ON).
 fn audio_has_playout_static() -> bool {
-    audio_playout_slot().is_some()
+    audio_receiver_slot().is_some()
 }
 
 /// Lazily spawn mic capture worker when the Mic toggle is turned ON.
 /// Returns `true` when the worker is running (or was already running).
-fn start_mic_capture() -> bool {
-    if !grant_allows(Capability::Mic) {
-        eprintln!("[viewer] mic capture: host grant does not permit Mic");
+fn start_mic_capture(stream: usize, microphone: bool, capability: Capability) -> bool {
+    if !grant_allows(capability) {
+        eprintln!("[viewer] controller capture: host grant does not permit the selected stream");
         return false;
     }
-    if mic_guard_slot().is_some() {
+    if mic_guard_slot()[stream].is_some() {
         return true; // already running
     }
     let conn = match audio_conn_slot().clone() {
         Some(c) => c,
         None => {
-            eprintln!("[viewer] mic capture: no connection available");
+            eprintln!("[viewer] controller capture: no connection available");
             return false;
         }
     };
@@ -623,7 +647,7 @@ fn start_mic_capture() -> bool {
     let grant = match audio_grant_slot().clone() {
         Some(g) => g,
         None => {
-            eprintln!("[viewer] mic capture: no grant available");
+            eprintln!("[viewer] controller capture: no grant available");
             return false;
         }
     };
@@ -631,16 +655,23 @@ fn start_mic_capture() -> bool {
     let mic_stop = stop.clone();
     let mic_grant = grant.clone();
     match std::thread::Builder::new()
-        .name("viewer-audio-mic".into())
-        .spawn(move || run_viewer_mic_worker(conn, epoch, mic_grant, mic_stop))
+        .name(
+            if microphone {
+                "viewer-mic"
+            } else {
+                "viewer-loopback"
+            }
+            .into(),
+        )
+        .spawn(move || run_viewer_mic_worker(conn, epoch, mic_grant, mic_stop, stream, microphone))
     {
         Ok(handle) => {
             let guard = MicGuard {
                 stop,
                 handle: Some(handle),
             };
-            *mic_guard_slot() = Some(guard);
-            eprintln!("[viewer] mic capture enabled");
+            mic_guard_slot()[stream] = Some(guard);
+            eprintln!("[viewer] controller capture enabled (stream={stream})");
             true
         }
         Err(e) => {
@@ -651,8 +682,8 @@ fn start_mic_capture() -> bool {
 }
 
 /// Stop mic capture when the Mic toggle is turned OFF.
-fn stop_mic_capture() {
-    if let Some(g) = mic_guard_slot().take() {
+fn stop_mic_capture(stream: usize) {
+    if let Some(g) = mic_guard_slot()[stream].take() {
         drop(g); // MicGuard::Drop sets stop flag and joins thread
     }
     eprintln!("[viewer] mic capture disabled");
@@ -800,8 +831,16 @@ unsafe extern "system" fn float_dock_wndproc(
                     FLOAT_DOCK_DRAG_MOVED.store(true, Ordering::SeqCst);
                 }
                 let (ox, oy) = unpack_point(FLOAT_DOCK_DRAG_OFFSET.load(Ordering::SeqCst));
-                let nx = screen.x - ox;
-                let ny = screen.y - oy;
+                let mut nx = screen.x - ox;
+                let mut ny = screen.y - oy;
+                let owner = FLOAT_DOCK_MAIN_HWND.load(Ordering::SeqCst);
+                if owner != 0 {
+                    let mut bounds = WinRect::zeroed();
+                    if GetWindowRect(owner as *mut c_void, &mut bounds) != 0 {
+                        nx = nx.clamp(bounds.left, (bounds.right - FLOAT_DOCK_W).max(bounds.left));
+                        ny = ny.clamp(bounds.top, (bounds.bottom - FLOAT_DOCK_H).max(bounds.top));
+                    }
+                }
                 SetWindowPos(
                     hwnd as *mut c_void,
                     core::ptr::null_mut(),
@@ -835,13 +874,15 @@ unsafe extern "system" fn float_dock_wndproc(
                     FLOAT_DOCK_DRAGGING.store(true, Ordering::SeqCst);
                     let _ = SetCapture(hwnd as *mut c_void);
                 }
-                1..=4 => {
+                1..=6 => {
                     // Pill clicked: toggle the corresponding feature.
                     let (bit, label) = match hit {
-                        1 => (Permissions::CLIPBOARD, "clipboard"),
-                        2 => (Permissions::FILE_TRANSFER, "file transfer"),
-                        3 => (Permissions::AUDIO, "audio"),
-                        4 => (Permissions::MIC, "mic"),
+                        1 => (Permissions::AUDIO, "user audio"),
+                        2 => (Permissions::MIC, "user mic"),
+                        3 => (ADMIN_AUDIO, "controller audio"),
+                        4 => (ADMIN_MIC, "controller mic"),
+                        5 => (Permissions::CLIPBOARD, "clipboard"),
+                        6 => (Permissions::FILE_TRANSFER, "file transfer"),
                         _ => (0, ""),
                     };
                     if bit != 0 {
@@ -889,34 +930,39 @@ unsafe extern "system" fn float_dock_wndproc(
     }
 }
 
-/// Pill rectangles shared by painting and hit-testing:
-/// Clipboard / File Transfer stacked left of the icon, Audio / Mic on the right.
-fn dock_pill_rects() -> [(i32, i32, i32, i32); 4] {
+/// Pill rectangles shared by painting and hit-testing; the icon separates the
+/// user controls from the controller controls.
+fn dock_pill_rects() -> [(i32, i32, i32, i32); 6] {
     let left = FLOAT_MARGIN;
-    let right = FLOAT_DOCK_W - FLOAT_MARGIN - FLOAT_PILL_W;
+    let admin = left + FLOAT_PILL_W + FLOAT_GAP + FLOAT_ICON_SIZE + FLOAT_GAP;
+    let admin_tools = admin + FLOAT_PILL_W + FLOAT_GAP;
     let top = FLOAT_MARGIN;
     let bottom = FLOAT_MARGIN + FLOAT_PILL_H + FLOAT_GAP;
     [
         (left, top, FLOAT_PILL_W, FLOAT_PILL_H),
         (left, bottom, FLOAT_PILL_W, FLOAT_PILL_H),
-        (right, top, FLOAT_PILL_W, FLOAT_PILL_H),
-        (right, bottom, FLOAT_PILL_W, FLOAT_PILL_H),
+        (admin, top, FLOAT_PILL_W, FLOAT_PILL_H),
+        (admin, bottom, FLOAT_PILL_W, FLOAT_PILL_H),
+        (admin_tools, top, FLOAT_PILL_W, FLOAT_PILL_H),
+        (admin_tools, bottom, FLOAT_PILL_W, FLOAT_PILL_H),
     ]
 }
 
-const DOCK_PILLS: [(u32, u16, &str); 4] = [
+const DOCK_PILLS: [(u32, u16, &str); 6] = [
+    (FLOAT_PILL_USER_AUDIO_ID, Permissions::AUDIO, "User · Audio"),
+    (FLOAT_PILL_USER_MIC_ID, Permissions::MIC, "User · Mic"),
+    (FLOAT_PILL_ADMIN_AUDIO_ID, ADMIN_AUDIO, "Admin · Audio"),
+    (FLOAT_PILL_ADMIN_MIC_ID, ADMIN_MIC, "Admin · Mic"),
     (FLOAT_PILL_CLIPBOARD_ID, Permissions::CLIPBOARD, "Clipboard"),
     (
         FLOAT_PILL_FILES_ID,
         Permissions::FILE_TRANSFER,
         "File Transfer",
     ),
-    (FLOAT_PILL_AUDIO_ID, Permissions::AUDIO, "Audio"),
-    (FLOAT_PILL_MIC_ID, Permissions::MIC, "Mic"),
 ];
 
 /// Determine which control is under client coords (cx, cy):
-/// 0 = icon, 1 = clipboard pill, 2 = file transfer pill, 3 = audio pill, 4 = mic pill, -1 = none.
+/// 0 = icon, 1..=6 pills, -1 = none.
 fn hit_test_dock(cx: i32, cy: i32) -> isize {
     // Icon is a circle centered at (ICON_CX, ICON_CY).
     let dx = cx - FLOAT_DOCK_ICON_CX;
@@ -1368,6 +1414,30 @@ unsafe extern "system" fn overlay_wndproc(
             // Repaint the current frame into the resized client area.
             if render_active() {
                 InvalidateRect(hwnd as *mut c_void, core::ptr::null(), 0);
+            }
+            let dock = FLOAT_DOCK_HWND.load(Ordering::SeqCst);
+            if dock != 0 {
+                let mut owner = WinRect::zeroed();
+                let mut current = WinRect::zeroed();
+                if GetWindowRect(hwnd as *mut c_void, &mut owner) != 0
+                    && GetWindowRect(dock as *mut c_void, &mut current) != 0
+                {
+                    let x = current
+                        .left
+                        .clamp(owner.left, (owner.right - FLOAT_DOCK_W).max(owner.left));
+                    let y = current
+                        .top
+                        .clamp(owner.top, (owner.bottom - FLOAT_DOCK_H).max(owner.top));
+                    SetWindowPos(
+                        dock as *mut c_void,
+                        core::ptr::null_mut(),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
             }
             0
         }
@@ -1887,8 +1957,14 @@ fn run_viewer_mic_worker(
     epoch: u64,
     grant: SessionGrant,
     stop: Arc<AtomicBool>,
+    stream: usize,
+    microphone: bool,
 ) {
-    let mut capture = match audio::WasapiCapture::new_microphone() {
+    let mut capture = match if microphone {
+        audio::WasapiCapture::new_microphone()
+    } else {
+        audio::WasapiCapture::new_loopback()
+    } {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[viewer] audio mic unavailable: {e}");
@@ -1909,15 +1985,22 @@ fn run_viewer_mic_worker(
     let mut sent = 0u64;
     let mut errors = 0u64;
     let started = Instant::now();
-    eprintln!("[viewer] audio mic capture started (Opus 48kHz mono 20ms)");
+    let feature_bit = if microphone { ADMIN_MIC } else { ADMIN_AUDIO };
+    let capability = if microphone {
+        Capability::Mic
+    } else {
+        Capability::Audio
+    };
+    eprintln!("[viewer] controller audio capture started (stream={stream}, Opus 48kHz mono 20ms)");
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
-        // Mic toggle (OFF by default): when disabled, stop sending mic data.
-        if FEATURE_ACTIVE.load(Ordering::SeqCst) & Permissions::MIC == 0 {
+        // This worker serves one controller-side audio plane and stays silent
+        // whenever its matching pill is disabled.
+        if FEATURE_ACTIVE.load(Ordering::SeqCst) & feature_bit == 0 {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
-        if grant.require(unix_ms(), epoch, Capability::Mic).is_err() {
-            eprintln!("[viewer] audio mic stopped: grant no longer permits Mic");
+        if grant.require(unix_ms(), epoch, capability).is_err() {
+            eprintln!("[viewer] controller audio stopped: grant no longer permits stream={stream}");
             break;
         }
         match capture.read_available() {
@@ -1955,7 +2038,7 @@ fn run_viewer_mic_worker(
                 continue;
             }
             let ts = started.elapsed().as_micros() as u64;
-            match networking::send_audio_packet(&conn, epoch, seq, ts, &opus) {
+            match networking::send_audio_packet(&conn, epoch, stream as u8, seq, ts, &opus) {
                 Ok(()) => {
                     seq = seq.wrapping_add(1);
                     sent += 1;
@@ -2742,21 +2825,18 @@ async fn run_client(
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(20)), if audio_has_playout_static() => {
-                if grant.require(unix_ms(), epoch, Capability::Audio).is_err() {
+                let active = FEATURE_ACTIVE.load(Ordering::SeqCst);
+                let streams = [active & Permissions::AUDIO != 0, active & Permissions::MIC != 0];
+                let grant_ok = (!streams[0] || grant.require(unix_ms(), epoch, Capability::Audio).is_ok())
+                    && (!streams[1] || grant.require(unix_ms(), epoch, Capability::Mic).is_ok());
+                if !grant_ok {
                     audio_revoked = true;
-                    eprintln!("[viewer] audio playback stopped: grant no longer permits Audio");
+                    eprintln!("[viewer] audio playback stopped: grant no longer permits the selected user stream");
                     revoke_media_features();
                     continue;
                 }
-                if let Some(playout) = audio_playout_slot().as_mut() {
-                    if let Ok(frames) = playout.tick(unix_ms()) {
-                        audio_frames += frames.len() as u64;
-                        if let Some(player) = audio_player_slot().as_mut() {
-                            for frame in frames {
-                                let _ = player.try_push(frame);
-                            }
-                        }
-                    }
+                if let Some(receiver) = audio_receiver_slot().as_mut() {
+                    audio_frames += receiver.tick(unix_ms(), streams) as u64;
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
@@ -2812,22 +2892,18 @@ async fn run_client(
                     Ok(b) => b,
                     Err(e) => return Err(format!("datagram channel closed: {e}")),
                 };
-                // Audio toggle (OFF by default): when disabled, drop incoming
-                // audio datagrams so the viewer plays silence (zero audio).
-                let audio_active = FEATURE_ACTIVE.load(Ordering::SeqCst) & Permissions::AUDIO != 0;
-                let audio_has_playout = audio_has_playout_static();
                 if let Ok(audio_dg) = networking::recv_audio_datagram(&bytes) {
-                    // Audio datagrams are recognized by their own type tag;
-                    // when the Audio toggle is off (or no playout is set up)
-                    // drop them silently instead of treating them as video.
-                    if !audio_active || !audio_has_playout {
-                        continue;
-                    }
+                    let (stream, feature, capability) = match audio_dg.header.stream {
+                        protocol::AUDIO_STREAM_SYSTEM => (0, Permissions::AUDIO, Capability::Audio),
+                        protocol::AUDIO_STREAM_MIC => (1, Permissions::MIC, Capability::Mic),
+                        _ => continue,
+                    };
+                    if !feature_enabled(feature) || !audio_has_playout_static() { continue; }
                     if audio_dg.session_epoch != epoch {
                         audio_rejected += 1;
                         continue;
                     }
-                    if grant.require(unix_ms(), epoch, Capability::Audio).is_err() {
+                    if grant.require(unix_ms(), epoch, capability).is_err() {
                         audio_rejected += 1;
                         audio_revoked = true;
                         revoke_media_features();
@@ -2839,21 +2915,15 @@ async fn run_client(
                         audio_rejected += 1;
                         continue;
                     }
-                    if let Some(playout) = audio_playout_slot().as_mut() {
+                    if let Some(receiver) = audio_receiver_slot().as_mut() {
                         let packet = audio::AudioPacket {
                             seq: audio_dg.header.seq,
                             timestamp_us: audio_dg.header.timestamp_us,
                             opus: audio_dg.payload,
                         };
-                        match playout.push_packet(packet, unix_ms()) {
-                            Ok(frames) => {
+                        match receiver.push_packet(stream, packet, unix_ms()) {
+                            Ok(_) => {
                                 audio_packets += 1;
-                                audio_frames += frames.len() as u64;
-                                if let Some(player) = audio_player_slot().as_mut() {
-                                    for frame in frames {
-                                        let _ = player.try_push(frame);
-                                    }
-                                }
                             }
                             Err(_) => audio_rejected += 1,
                         }
