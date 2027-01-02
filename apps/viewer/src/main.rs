@@ -99,14 +99,16 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
 const DOCK_ICON_BG: u32 = rgb(30, 32, 44);
-const DOCK_ICON_RING: u32 = rgb(0, 120, 212);
-const DOCK_PILL_IDLE: u32 = rgb(40, 44, 58);
-const DOCK_PILL_HOVER: u32 = rgb(58, 64, 84);
-const DOCK_PILL_ON: u32 = rgb(0, 120, 212);
-const DOCK_PILL_ON_HOVER: u32 = rgb(28, 142, 232);
-const DOCK_PILL_BORDER: u32 = rgb(92, 98, 120);
-const DOCK_PILL_ON_BORDER: u32 = rgb(120, 190, 255);
-const DOCK_TEXT: u32 = rgb(245, 247, 252);
+const DOCK_ICON_RING: u32 = rgb(202, 207, 212);
+const DOCK_PILL_IDLE: u32 = rgb(248, 249, 250);
+const DOCK_PILL_HOVER: u32 = rgb(232, 235, 238);
+const DOCK_PILL_ON: u32 = rgb(48, 54, 60);
+const DOCK_PILL_ON_HOVER: u32 = rgb(68, 75, 82);
+const DOCK_PILL_BORDER: u32 = rgb(210, 214, 218);
+const DOCK_PILL_ON_BORDER: u32 = rgb(90, 98, 106);
+const DOCK_TEXT: u32 = rgb(34, 38, 42);
+const DOCK_TEXT_ON: u32 = rgb(250, 251, 252);
+const FLOAT_ANIMATION_TIMER: usize = 2;
 
 static FEATURE_ALLOWED: AtomicU16 = AtomicU16::new(0);
 static FEATURE_ACTIVE: AtomicU16 = AtomicU16::new(0);
@@ -133,6 +135,7 @@ static FLOAT_DOCK_DRAG_OFFSET: AtomicU64 = AtomicU64::new(0);
 static FLOAT_DOCK_PRESS_POS: AtomicU64 = AtomicU64::new(0);
 /// Currently hovered control index (-1 none, 0 icon, 1..4 pills).
 static FLOAT_DOCK_HOVER: AtomicIsize = AtomicIsize::new(-1);
+static FLOAT_DOCK_PROGRESS: AtomicU16 = AtomicU16::new(0);
 /// Lazily-created, independently buffered receiver for host audio streams.
 static AUDIO_RECEIVER: OnceLock<Mutex<Option<audio::AudioReceiver>>> = OnceLock::new();
 /// Mic worker guard (set when Mic toggle is turned ON).
@@ -547,6 +550,18 @@ fn set_feature_toggle(bit: u16, enabled: bool, label: &str) {
         return;
     }
     if enabled {
+        // The output loopback endpoint also hears remote audio played here.
+        // Keep system audio one-way at a time to prevent a captured echo.
+        let opposite = if bit == ADMIN_AUDIO {
+            Permissions::AUDIO
+        } else if bit == Permissions::AUDIO {
+            ADMIN_AUDIO
+        } else {
+            0
+        };
+        if opposite != 0 {
+            FEATURE_DESIRED.fetch_and(!opposite, Ordering::SeqCst);
+        }
         FEATURE_DESIRED.fetch_or(bit, Ordering::SeqCst);
     } else {
         FEATURE_DESIRED.fetch_and(!bit, Ordering::SeqCst);
@@ -902,19 +917,37 @@ unsafe extern "system" fn float_dock_wndproc(
                     // Plain click on the icon: expand/collapse the pill dock.
                     let expanded = !FLOAT_DOCK_EXPANDED.load(Ordering::SeqCst);
                     FLOAT_DOCK_EXPANDED.store(expanded, Ordering::SeqCst);
-                    SetLayeredWindowAttributes(
-                        hwnd as *mut c_void,
-                        FLOAT_COLOR_KEY,
-                        if expanded {
-                            FLOAT_DOCK_ALPHA
-                        } else {
-                            FLOAT_ICON_ALPHA
-                        },
-                        LWA_COLORKEY | LWA_ALPHA,
-                    );
+                    let _ = SetTimer(hwnd as *mut c_void, FLOAT_ANIMATION_TIMER, 15, None);
                     FLOAT_DOCK_HOVER.store(-1, Ordering::SeqCst);
                     InvalidateRect(hwnd as *mut c_void, core::ptr::null(), 0);
                 }
+            }
+            0
+        }
+        WM_TIMER if wparam == FLOAT_ANIMATION_TIMER => {
+            let target = if FLOAT_DOCK_EXPANDED.load(Ordering::SeqCst) {
+                10
+            } else {
+                0
+            };
+            let current = FLOAT_DOCK_PROGRESS.load(Ordering::SeqCst);
+            let next = if current < target {
+                current + 1
+            } else {
+                current.saturating_sub(1)
+            };
+            FLOAT_DOCK_PROGRESS.store(next, Ordering::SeqCst);
+            let alpha = FLOAT_ICON_ALPHA as u16
+                + ((FLOAT_DOCK_ALPHA - FLOAT_ICON_ALPHA) as u16 * next / 10);
+            SetLayeredWindowAttributes(
+                hwnd as *mut c_void,
+                FLOAT_COLOR_KEY,
+                alpha as u8,
+                LWA_COLORKEY | LWA_ALPHA,
+            );
+            InvalidateRect(hwnd as *mut c_void, core::ptr::null(), 0);
+            if next == target {
+                KillTimer(hwnd as *mut c_void, FLOAT_ANIMATION_TIMER);
             }
             0
         }
@@ -972,7 +1005,9 @@ fn hit_test_dock(cx: i32, cy: i32) -> isize {
         return 0;
     }
     // Pills are only present when expanded.
-    if !FLOAT_DOCK_EXPANDED.load(Ordering::SeqCst) {
+    if !FLOAT_DOCK_EXPANDED.load(Ordering::SeqCst)
+        || FLOAT_DOCK_PROGRESS.load(Ordering::SeqCst) < 10
+    {
         return -1;
     }
     for (i, (px, py, pw, ph)) in dock_pill_rects().iter().enumerate() {
@@ -1084,15 +1119,25 @@ unsafe fn paint_float_dock(hwnd: Hwnd) {
     );
 
     // Pill toggles when expanded.
-    if FLOAT_DOCK_EXPANDED.load(Ordering::SeqCst) {
+    if FLOAT_DOCK_PROGRESS.load(Ordering::SeqCst) > 0 {
         if !ui_font.is_null() {
             SelectObject(hdc, ui_font);
         }
         let rects = dock_pill_rects();
         let active = FEATURE_ACTIVE.load(Ordering::SeqCst);
+        let progress = FLOAT_DOCK_PROGRESS.load(Ordering::SeqCst) as f32 / 10.0;
+        let eased = progress * progress * (3.0 - 2.0 * progress);
+        let (cx, cy) = (FLOAT_DOCK_ICON_CX, FLOAT_DOCK_ICON_CY);
         for (i, ((px, py, pw, ph), (_, bit, label))) in
             rects.iter().zip(DOCK_PILLS.iter()).enumerate()
         {
+            let x = cx + ((*px - cx) as f32 * eased).round() as i32;
+            let y = cy + ((*py - cy) as f32 * eased).round() as i32;
+            let w = (*pw as f32 * eased).round() as i32;
+            let h = (*ph as f32 * eased).round() as i32;
+            if w < 3 || h < 3 {
+                continue;
+            }
             let on = active & *bit != 0;
             let hovered = hover == (i as isize + 1);
             let (fill, border) = match (on, hovered) {
@@ -1106,7 +1151,7 @@ unsafe fn paint_float_dock(hwnd: Hwnd) {
             if !pen.is_null() && !brush.is_null() {
                 let old_p = SelectObject(hdc, pen);
                 let old_b = SelectObject(hdc, brush);
-                let _ = RoundRect(hdc, *px, *py, *px + pw, *py + ph, *ph, *ph);
+                let _ = RoundRect(hdc, x, y, x + w, y + h, h, h);
                 SelectObject(hdc, old_p);
                 SelectObject(hdc, old_b);
             }
@@ -1117,13 +1162,13 @@ unsafe fn paint_float_dock(hwnd: Hwnd) {
                 DeleteObject(brush);
             }
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, DOCK_TEXT);
+            SetTextColor(hdc, if on { DOCK_TEXT_ON } else { DOCK_TEXT });
             let text: Vec<u16> = label.encode_utf16().collect();
             let pill_rect = WinRect {
-                left: *px,
-                top: *py,
-                right: *px + pw,
-                bottom: *py + ph,
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
             };
             let _ = DrawTextW(
                 hdc,
@@ -1552,6 +1597,93 @@ unsafe fn draw_frame_buffered(hdc: Hdc, hwnd: Hwnd, frame: &FrameBuf) {
     }
 }
 
+/// Small neutral session card keeps the live desktop readable while making
+/// connection state and the viewer identity easy to recognize.
+unsafe fn paint_session_hud(hdc: Hdc) {
+    let rect = WinRect {
+        left: 18,
+        top: 16,
+        right: 330,
+        bottom: 70,
+    };
+    let pen = CreatePen(PS_SOLID, 1, rgb(215, 219, 223));
+    let brush = CreateSolidBrush(rgb(249, 250, 251));
+    if pen.is_null() || brush.is_null() {
+        if !pen.is_null() {
+            DeleteObject(pen);
+        }
+        if !brush.is_null() {
+            DeleteObject(brush);
+        }
+        return;
+    }
+    let old_pen = SelectObject(hdc, pen);
+    let old_brush = SelectObject(hdc, brush);
+    let _ = RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 14, 14);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+
+    let status_brush = CreateSolidBrush(rgb(42, 168, 105));
+    if !status_brush.is_null() {
+        let old = SelectObject(hdc, status_brush);
+        let _ = Ellipse(hdc, 34, 34, 44, 44);
+        SelectObject(hdc, old);
+        DeleteObject(status_brush);
+    }
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, rgb(28, 32, 36));
+    let title_font = create_ui_font(-16, FW_SEMIBOLD);
+    let body_font = create_ui_font(-12, FW_NORMAL);
+    let old_font = if !title_font.is_null() {
+        SelectObject(hdc, title_font)
+    } else {
+        core::ptr::null_mut()
+    };
+    let title: Vec<u16> = "DeskOmega".encode_utf16().collect();
+    let title_rect = WinRect {
+        left: 54,
+        top: 22,
+        right: 184,
+        bottom: 46,
+    };
+    let _ = DrawTextW(
+        hdc,
+        title.as_ptr(),
+        title.len() as i32,
+        &title_rect,
+        DT_VCENTER | DT_SINGLELINE,
+    );
+    if !body_font.is_null() {
+        SelectObject(hdc, body_font);
+    }
+    SetTextColor(hdc, rgb(95, 101, 108));
+    let subtitle: Vec<u16> = "Connected · remote desktop".encode_utf16().collect();
+    let subtitle_rect = WinRect {
+        left: 54,
+        top: 43,
+        right: 310,
+        bottom: 63,
+    };
+    let _ = DrawTextW(
+        hdc,
+        subtitle.as_ptr(),
+        subtitle.len() as i32,
+        &subtitle_rect,
+        DT_VCENTER | DT_SINGLELINE,
+    );
+    if !old_font.is_null() {
+        SelectObject(hdc, old_font);
+    }
+    if !body_font.is_null() {
+        DeleteObject(body_font);
+    }
+    if !title_font.is_null() {
+        DeleteObject(title_font);
+    }
+}
+
 /// Paint the latest decoded frame, counting distinct painted generations for
 /// automated `--frames N` runs. Frame storage is shared cheaply so painting
 /// never holds the render mutex or blocks the network/decoder worker.
@@ -1568,6 +1700,7 @@ unsafe fn paint_overlay(hwnd: Hwnd) -> Lresult {
     let mut done_code: Option<i32> = None;
     if let Some((frame, generation)) = snapshot {
         draw_frame_buffered(hdc, hwnd, &frame);
+        paint_session_hud(hdc);
         let mut bmp_to_save = None;
         {
             let mut st = render_state();
@@ -3923,8 +4056,13 @@ fn run_connect(cfg: ClientConfig) -> i32 {
             h.clamp(540, 1000).min(sh.max(540)),
         )
     };
-    let hwnd = match window::create_app_window(CLASS_NAME, "DeskOmega Viewer", want_w, want_h, true)
-    {
+    let hwnd = match window::create_app_window(
+        CLASS_NAME,
+        "DeskOmega · Remote desktop",
+        want_w,
+        want_h,
+        true,
+    ) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("[viewer] failed to create viewer window: {e}");
@@ -3942,7 +4080,7 @@ fn run_connect(cfg: ClientConfig) -> i32 {
             bottom: -1,
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd as *mut c_void, &margins as *const WinRect);
-        let dark: i32 = 1;
+        let dark: i32 = 0;
         let _ = DwmSetWindowAttribute(
             hwnd as *mut c_void,
             DWMWA_USE_IMMERSIVE_DARK_MODE,

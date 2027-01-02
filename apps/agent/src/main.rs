@@ -2146,13 +2146,17 @@ async fn handle_connection(conn: Connection, policy: Arc<Policy>) {
                 let mic_ok = grant
                     .require(now, frame_epoch, security::Capability::Mic)
                     .is_ok();
-                user_audio_enabled.store(user_audio && audio_ok, Ordering::SeqCst);
+                // Both loopback captures can hear the other endpoint's played
+                // stream. Controller-to-host audio wins when both are asked
+                // for, so the received host stream is not echoed back.
+                let user_audio_active = user_audio && audio_ok && !admin_audio;
+                user_audio_enabled.store(user_audio_active, Ordering::SeqCst);
                 user_mic_enabled.store(user_mic && mic_ok, Ordering::SeqCst);
                 admin_audio_enabled.store(admin_audio && audio_ok, Ordering::SeqCst);
                 admin_mic_enabled.store(admin_mic && mic_ok, Ordering::SeqCst);
                 eprintln!(
                     "[agent] media state from viewer: user_audio={} user_mic={} admin_audio={} admin_mic={} (grant audio={} mic={})",
-                    user_audio && audio_ok,
+                    user_audio_active,
                     user_mic && mic_ok,
                     admin_audio && audio_ok,
                     admin_mic && mic_ok,
