@@ -147,6 +147,8 @@ extern "system" {
     pub fn GetClientRect(hwnd: HWND, lp_rect: *mut [i32; 4]) -> i32;
     pub fn FillRect(hdc: HDC, lprc: *const c_void, hbr: HBRUSH) -> i32;
     pub fn FrameRect(hdc: HDC, lprc: *const c_void, hbr: HBRUSH) -> i32;
+    pub fn TextOutW(hdc: HDC, x: i32, y: i32, text: *const u16, count: i32) -> i32;
+    pub fn SelectObject(hdc: HDC, object: isize) -> isize;
     pub fn EnumChildWindows(
         hwnd_parent: HWND,
         lp_enum_func: unsafe extern "system" fn(HWND, isize) -> i32,

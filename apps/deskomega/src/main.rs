@@ -1183,8 +1183,20 @@ fn paint_main_cards(hwnd: win32::HWND) {
                     rc.as_ptr() as *const win32::c_void,
                     main_background_brush(),
                 );
+                let header = [12, 12, w - 12, 72];
+                FillRect(hdc, header.as_ptr() as *const win32::c_void, card_brush());
+                let old_font = win32::SelectObject(hdc, heading_font());
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, 0x0027_2B2F);
+                let brand = to_wide("DeskOmega");
+                win32::TextOutW(hdc, 30, 20, brand.as_ptr(), (brand.len() - 1) as i32);
+                win32::SelectObject(hdc, ui_font());
+                SetTextColor(hdc, 0x0066_6E_75);
+                let tagline = to_wide("Remote access, made simple");
+                win32::TextOutW(hdc, 31, 44, tagline.as_ptr(), (tagline.len() - 1) as i32);
+                win32::SelectObject(hdc, old_font);
                 let pad = 12;
-                let top = 12;
+                let top = 82;
                 let gap = 10;
                 let mid = w / 2;
                 let left = [pad, top, mid - gap / 2, h - pad];
@@ -1201,6 +1213,21 @@ fn paint_main_cards(hwnd: win32::HWND) {
         }
         EndPaint(hwnd, &ps);
     }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn offset_child_controls(child: win32::HWND, _lparam: isize) -> i32 {
+    const SWP_NOSIZE_LOCAL: u32 = 0x0001;
+    win32::SetWindowPos(
+        child,
+        0,
+        0,
+        70,
+        0,
+        0,
+        SWP_NOSIZE_LOCAL | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    1
 }
 
 #[cfg(windows)]
@@ -1839,6 +1866,10 @@ fn build_ui(hwnd: win32::HWND, st: &mut AppState) {
     if !st.remembered_peers.is_empty() {
         select_remembered_peer(hwnd);
     }
+
+    // The branded masthead creates a clear top-level hierarchy while retaining
+    // the existing workflows and controls below it.
+    unsafe { EnumChildWindows(hwnd, offset_child_controls, 0) };
 
     // Reflect current status immediately.
     refresh_status(st);
