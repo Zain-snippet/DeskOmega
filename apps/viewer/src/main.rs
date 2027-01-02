@@ -80,17 +80,17 @@ const FLOAT_DOCK_ALPHA: u8 = 232;
 /// Window class for the layered floating dock.
 const FLOAT_CLASS_NAME: &str = "DeskOmegaFloatDock";
 
-/// Dock geometry (logical pixels): User audio/mic on the left; four controller
-/// controls in two compact columns on the right.
-const FLOAT_ICON_SIZE: i32 = 44;
-const FLOAT_PILL_W: i32 = 134;
-const FLOAT_PILL_H: i32 = 36;
+/// Compact radial fan, following the supplied frontend reference. Four
+/// controller actions sit above the center icon and two user actions below.
+const FLOAT_ICON_SIZE: i32 = 52;
+const FLOAT_PILL_W: i32 = 106;
+const FLOAT_PILL_H: i32 = 34;
 const FLOAT_GAP: i32 = 8;
-const FLOAT_MARGIN: i32 = 5;
-const FLOAT_DOCK_W: i32 = FLOAT_PILL_W * 3 + FLOAT_ICON_SIZE + FLOAT_GAP * 3 + FLOAT_MARGIN * 2;
-const FLOAT_DOCK_H: i32 = FLOAT_PILL_H * 2 + FLOAT_GAP + FLOAT_MARGIN * 2;
-const FLOAT_DOCK_ICON_CX: i32 = FLOAT_MARGIN + FLOAT_PILL_W + FLOAT_GAP + FLOAT_ICON_SIZE / 2;
-const FLOAT_DOCK_ICON_CY: i32 = FLOAT_DOCK_H / 2;
+const FLOAT_MARGIN: i32 = 6;
+const FLOAT_DOCK_W: i32 = FLOAT_PILL_W * 4 + FLOAT_GAP * 3 + FLOAT_MARGIN * 2;
+const FLOAT_DOCK_H: i32 = 198;
+const FLOAT_DOCK_ICON_CX: i32 = FLOAT_DOCK_W / 2;
+const FLOAT_DOCK_ICON_CY: i32 = 98;
 /// Magenta color key painted behind the icon/pills; those pixels are made
 /// fully transparent by `LWA_COLORKEY` so only the rounded shapes show.
 const FLOAT_COLOR_KEY: u32 = 0x00FF_00FF;
@@ -102,10 +102,10 @@ const DOCK_ICON_BG: u32 = rgb(30, 32, 44);
 const DOCK_ICON_RING: u32 = rgb(202, 207, 212);
 const DOCK_PILL_IDLE: u32 = rgb(248, 249, 250);
 const DOCK_PILL_HOVER: u32 = rgb(232, 235, 238);
-const DOCK_PILL_ON: u32 = rgb(48, 54, 60);
-const DOCK_PILL_ON_HOVER: u32 = rgb(68, 75, 82);
+const DOCK_PILL_ON: u32 = rgb(43, 100, 235);
+const DOCK_PILL_ON_HOVER: u32 = rgb(31, 83, 211);
 const DOCK_PILL_BORDER: u32 = rgb(210, 214, 218);
-const DOCK_PILL_ON_BORDER: u32 = rgb(90, 98, 106);
+const DOCK_PILL_ON_BORDER: u32 = rgb(27, 78, 194);
 const DOCK_TEXT: u32 = rgb(34, 38, 42);
 const DOCK_TEXT_ON: u32 = rgb(250, 251, 252);
 const FLOAT_ANIMATION_TIMER: usize = 2;
@@ -892,12 +892,12 @@ unsafe extern "system" fn float_dock_wndproc(
                 1..=6 => {
                     // Pill clicked: toggle the corresponding feature.
                     let (bit, label) = match hit {
-                        1 => (Permissions::AUDIO, "user audio"),
-                        2 => (Permissions::MIC, "user mic"),
-                        3 => (ADMIN_AUDIO, "controller audio"),
-                        4 => (ADMIN_MIC, "controller mic"),
-                        5 => (Permissions::CLIPBOARD, "clipboard"),
-                        6 => (Permissions::FILE_TRANSFER, "file transfer"),
+                        1 => (ADMIN_AUDIO, "controller audio"),
+                        2 => (ADMIN_MIC, "controller mic"),
+                        3 => (Permissions::CLIPBOARD, "clipboard"),
+                        4 => (Permissions::FILE_TRANSFER, "file transfer"),
+                        5 => (Permissions::AUDIO, "user audio"),
+                        6 => (Permissions::MIC, "user mic"),
                         _ => (0, ""),
                     };
                     if bit != 0 {
@@ -966,24 +966,42 @@ unsafe extern "system" fn float_dock_wndproc(
 /// Pill rectangles shared by painting and hit-testing; the icon separates the
 /// user controls from the controller controls.
 fn dock_pill_rects() -> [(i32, i32, i32, i32); 6] {
-    let left = FLOAT_MARGIN;
-    let admin = left + FLOAT_PILL_W + FLOAT_GAP + FLOAT_ICON_SIZE + FLOAT_GAP;
-    let admin_tools = admin + FLOAT_PILL_W + FLOAT_GAP;
-    let top = FLOAT_MARGIN;
-    let bottom = FLOAT_MARGIN + FLOAT_PILL_H + FLOAT_GAP;
+    let top = 24;
+    let bottom = 142;
+    let center_x = FLOAT_DOCK_W / 2;
+    let first_top = FLOAT_MARGIN;
+    let first_user = center_x - FLOAT_PILL_W - FLOAT_GAP / 2;
     [
-        (left, top, FLOAT_PILL_W, FLOAT_PILL_H),
-        (left, bottom, FLOAT_PILL_W, FLOAT_PILL_H),
-        (admin, top, FLOAT_PILL_W, FLOAT_PILL_H),
-        (admin, bottom, FLOAT_PILL_W, FLOAT_PILL_H),
-        (admin_tools, top, FLOAT_PILL_W, FLOAT_PILL_H),
-        (admin_tools, bottom, FLOAT_PILL_W, FLOAT_PILL_H),
+        (first_top, top, FLOAT_PILL_W, FLOAT_PILL_H),
+        (
+            first_top + FLOAT_PILL_W + FLOAT_GAP,
+            top,
+            FLOAT_PILL_W,
+            FLOAT_PILL_H,
+        ),
+        (
+            first_top + (FLOAT_PILL_W + FLOAT_GAP) * 2,
+            top,
+            FLOAT_PILL_W,
+            FLOAT_PILL_H,
+        ),
+        (
+            first_top + (FLOAT_PILL_W + FLOAT_GAP) * 3,
+            top,
+            FLOAT_PILL_W,
+            FLOAT_PILL_H,
+        ),
+        (first_user, bottom, FLOAT_PILL_W, FLOAT_PILL_H),
+        (
+            first_user + FLOAT_PILL_W + FLOAT_GAP,
+            bottom,
+            FLOAT_PILL_W,
+            FLOAT_PILL_H,
+        ),
     ]
 }
 
 const DOCK_PILLS: [(u32, u16, &str); 6] = [
-    (FLOAT_PILL_USER_AUDIO_ID, Permissions::AUDIO, "User · Audio"),
-    (FLOAT_PILL_USER_MIC_ID, Permissions::MIC, "User · Mic"),
     (FLOAT_PILL_ADMIN_AUDIO_ID, ADMIN_AUDIO, "Admin · Audio"),
     (FLOAT_PILL_ADMIN_MIC_ID, ADMIN_MIC, "Admin · Mic"),
     (FLOAT_PILL_CLIPBOARD_ID, Permissions::CLIPBOARD, "Clipboard"),
@@ -992,6 +1010,8 @@ const DOCK_PILLS: [(u32, u16, &str); 6] = [
         Permissions::FILE_TRANSFER,
         "File Transfer",
     ),
+    (FLOAT_PILL_USER_AUDIO_ID, Permissions::AUDIO, "User · Audio"),
+    (FLOAT_PILL_USER_MIC_ID, Permissions::MIC, "User · Mic"),
 ];
 
 /// Determine which control is under client coords (cx, cy):
@@ -1062,7 +1082,7 @@ unsafe fn paint_float_dock(hwnd: Hwnd) {
 
     let hover = FLOAT_DOCK_HOVER.load(Ordering::SeqCst);
     let ui_font = create_ui_font(-14, FW_SEMIBOLD);
-    let icon_font = create_ui_font(-20, FW_SEMIBOLD);
+    let icon_font = create_ui_font(-23, FW_SEMIBOLD);
 
     // Icon circle (centered in the dock).
     let icon_r = FLOAT_ICON_SIZE / 2;
@@ -1095,15 +1115,16 @@ unsafe fn paint_float_dock(hwnd: Hwnd) {
         DeleteObject(icon_brush);
     }
 
-    // White "D" glyph in the icon.
+    // Use the supplied Ω brand mark as the center control. Clicking this
+    // center target reverses the fan animation and folds every action inward.
     let old_font = if !icon_font.is_null() {
         SelectObject(hdc, icon_font)
     } else {
         core::ptr::null_mut()
     };
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, DOCK_TEXT);
-    let glyph: Vec<u16> = "D".encode_utf16().collect();
+    SetTextColor(hdc, DOCK_TEXT_ON);
+    let glyph: Vec<u16> = "Ω".encode_utf16().collect();
     let icon_rect = WinRect {
         left: icon_x,
         top: icon_y,
@@ -1123,6 +1144,35 @@ unsafe fn paint_float_dock(hwnd: Hwnd) {
         if !ui_font.is_null() {
             SelectObject(hdc, ui_font);
         }
+        let admin_header: Vec<u16> = "ADMIN / CONTROLLER".encode_utf16().collect();
+        let admin_header_rect = WinRect {
+            left: FLOAT_MARGIN,
+            top: 5,
+            right: FLOAT_DOCK_W - FLOAT_MARGIN,
+            bottom: 20,
+        };
+        SetTextColor(hdc, DOCK_TEXT);
+        let _ = DrawTextW(
+            hdc,
+            admin_header.as_ptr(),
+            admin_header.len() as i32,
+            &admin_header_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        let user_header: Vec<u16> = "USER".encode_utf16().collect();
+        let user_header_rect = WinRect {
+            left: FLOAT_MARGIN,
+            top: 179,
+            right: FLOAT_DOCK_W - FLOAT_MARGIN,
+            bottom: 196,
+        };
+        let _ = DrawTextW(
+            hdc,
+            user_header.as_ptr(),
+            user_header.len() as i32,
+            &user_header_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
         let rects = dock_pill_rects();
         let active = FEATURE_ACTIVE.load(Ordering::SeqCst);
         let progress = FLOAT_DOCK_PROGRESS.load(Ordering::SeqCst) as f32 / 10.0;
